@@ -196,6 +196,17 @@ fn lanczos_kernel(x: f64, radius: f64) -> f64 {
     sinc_x * window
 }
 
+/// Strip interior NUL (`\0`) bytes and trim surrounding whitespace before
+/// passing text to C-FFI TTS backends (`sherpa-onnx` uses `CString::new().unwrap()`).
+#[must_use]
+pub(crate) fn sanitize_tts_text(text: &str) -> String {
+    if text.contains('\0') {
+        text.replace('\0', "").trim().to_owned()
+    } else {
+        text.trim().to_owned()
+    }
+}
+
 /// CI-safe mock [`TtsEngine`] that records spoken text chunks and emits deterministic 16 kHz PCM.
 #[derive(Debug, Clone)]
 pub struct MockTts {
@@ -242,11 +253,11 @@ impl TtsEngine for MockTts {
         on_chunk: &mut dyn FnMut(&[f32]) -> Result<(), VoiceError>,
     ) -> Result<(), VoiceError> {
         cancel.check()?;
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
+        let cleaned = sanitize_tts_text(text);
+        if cleaned.is_empty() {
             return Ok(());
         }
-        self.spoken.push(trimmed.to_owned());
+        self.spoken.push(cleaned);
 
         let total_chunks = self.chunks_per_utterance.max(1);
         let chunk_len = self.chunk_samples.max(1);
@@ -275,7 +286,7 @@ mod sherpa {
     };
 
     use crate::traits::{CancelToken, VoiceError};
-    use crate::tts::{KokoroTtsConfig, TtsEngine, resample_to_16khz};
+    use crate::tts::{KokoroTtsConfig, TtsEngine, resample_to_16khz, sanitize_tts_text};
 
     fn path_string(path: &Path) -> String {
         path.to_string_lossy().into_owned()
@@ -351,8 +362,8 @@ mod sherpa {
             on_chunk: &mut dyn FnMut(&[f32]) -> Result<(), VoiceError>,
         ) -> Result<(), VoiceError> {
             cancel.check()?;
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
+            let cleaned = sanitize_tts_text(text);
+            if cleaned.is_empty() {
                 return Ok(());
             }
 
@@ -366,7 +377,7 @@ mod sherpa {
             let audio = self
                 .tts
                 .generate_with_config(
-                    trimmed,
+                    &cleaned,
                     &gen_cfg,
                     Some(move |_samples: &[f32], _progress: f32| !cancel_cb.is_cancelled()),
                 )
@@ -400,9 +411,10 @@ pub use sherpa::SherpaKokoroTts;
 #[cfg(test)]
 mod tests {
     use std::f32::consts::PI;
+    use std::ffi::CString;
     use std::path::Path;
 
-    use super::{KokoroTtsConfig, MockTts, TtsEngine, resample_to_16khz};
+    use super::{KokoroTtsConfig, MockTts, TtsEngine, resample_to_16khz, sanitize_tts_text};
     use crate::traits::{CancelToken, VoiceError};
 
     #[test]
@@ -447,6 +459,34 @@ mod tests {
         assert!(matches!(err, VoiceError::Cancelled));
         assert_eq!(chunks_seen, 2);
         assert_eq!(tts.spoken(), &["Testing barge-in.".to_owned()]);
+    }
+
+    #[test]
+    fn sanitize_tts_text_strips_nul_bytes_for_ffi_safety() {
+        let cleaned = sanitize_tts_text("  Hello\0, soft\0wake!\0  ");
+        assert_eq!(cleaned, "Hello, softwake!");
+        assert!(CString::new(cleaned).is_ok());
+
+        assert_eq!(sanitize_tts_text("\0 \0"), "");
+
+        let mut tts = MockTts::new(1, 160);
+        let cancel = CancelToken::new();
+        let mut chunks = 0usize;
+        tts.synthesize_16khz("\0\0  ", &cancel, &mut |_| {
+            chunks += 1;
+            Ok(())
+        })
+        .expect("nul-only input is skipped");
+        assert_eq!(chunks, 0);
+        assert_eq!(tts.spoken(), Vec::<String>::new());
+
+        tts.synthesize_16khz("Hi\0 there", &cancel, &mut |_| {
+            chunks += 1;
+            Ok(())
+        })
+        .expect("embedded nul stripped");
+        assert_eq!(chunks, 1);
+        assert_eq!(tts.spoken(), &["Hi there".to_owned()]);
     }
 
     #[test]
