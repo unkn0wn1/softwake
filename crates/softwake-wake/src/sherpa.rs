@@ -16,10 +16,10 @@ use sherpa_onnx::{
     OnlineTransducerModelConfig,
 };
 
-use crate::bpe::{build_keywords_buf, parse_token_pieces};
+use crate::bpe::{UnigramModel, build_keywords_buf, parse_token_pieces};
 use crate::models::{
-    KWS_DECODER_FILENAME, KWS_ENCODER_FILENAME, KWS_JOINER_FILENAME, KWS_TOKENS_FILENAME,
-    kws_model_dir,
+    KWS_BPE_MODEL_FILENAME, KWS_DECODER_FILENAME, KWS_ENCODER_FILENAME, KWS_JOINER_FILENAME,
+    KWS_TOKENS_FILENAME, kws_model_dir,
 };
 use crate::phrases::DefaultPhrases;
 use crate::thresholds::KwsThresholds;
@@ -77,7 +77,25 @@ impl SherpaKwsDetector {
             return Err(KwsError::EmptyTokenTable(paths.tokens));
         }
 
-        let keywords_buf = build_keywords_buf(&pieces, &phrases)?;
+        let keywords_buf = if let Some(bpe_path) = &paths.bpe_model {
+            let bpe_bytes = fs::read(bpe_path).map_err(|source| KwsError::BpeModelLoadFailed {
+                path: bpe_path.clone(),
+                source,
+            })?;
+            let unigram = UnigramModel::from_bytes(&bpe_bytes, &pieces)?;
+            tracing::debug!(
+                path = %bpe_path.display(),
+                vocab_size = unigram.len(),
+                "encoding KWS keywords with SentencePiece Unigram Viterbi bpe.model"
+            );
+            unigram.build_keywords_buf(&phrases)?
+        } else {
+            tracing::debug!(
+                dir = %model_dir.display(),
+                "bpe.model absent; falling back to greedy longest-piece BPE encoding"
+            );
+            build_keywords_buf(&pieces, &phrases)?
+        };
 
         let config = KeywordSpotterConfig {
             model_config: OnlineModelConfig {
@@ -228,6 +246,7 @@ struct ModelPaths {
     decoder: PathBuf,
     joiner: PathBuf,
     tokens: PathBuf,
+    bpe_model: Option<PathBuf>,
 }
 
 impl ModelPaths {
@@ -266,11 +285,14 @@ impl ModelPaths {
                 missing: KWS_TOKENS_FILENAME,
             });
         }
+        let bpe_model_path = model_dir.join(KWS_BPE_MODEL_FILENAME);
+        let bpe_model = bpe_model_path.is_file().then_some(bpe_model_path);
         Ok(Self {
             encoder,
             decoder,
             joiner,
             tokens,
+            bpe_model,
         })
     }
 }
@@ -309,8 +331,36 @@ fn find_model_file(dir: &Path, prefix: &str, canonical_name: &str) -> Option<Pat
 
 #[cfg(test)]
 mod tests {
-    use super::SherpaKwsDetector;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{ModelPaths, SherpaKwsDetector};
+    use crate::models::{
+        KWS_BPE_MODEL_FILENAME, KWS_DECODER_FILENAME, KWS_ENCODER_FILENAME, KWS_JOINER_FILENAME,
+        KWS_TOKENS_FILENAME,
+    };
     use crate::{DefaultPhrases, KwsError, KwsThresholds, ThresholdError};
+
+    fn temp_model_dir(tag: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("softwake-sherpa-{tag}-{}-{n}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    fn seed_dummy_kws_files(dir: &std::path::Path) {
+        fs::write(dir.join(KWS_ENCODER_FILENAME), b"dummy").expect("encoder");
+        fs::write(dir.join(KWS_DECODER_FILENAME), b"dummy").expect("decoder");
+        fs::write(dir.join(KWS_JOINER_FILENAME), b"dummy").expect("joiner");
+        fs::write(
+            dir.join(KWS_TOKENS_FILENAME),
+            "<blk> 0\n▁HE 1\nY 2\n▁SO 3\nF 4\nT 5\nW 6\nA 7\nKE 8\n",
+        )
+        .expect("tokens");
+    }
 
     #[test]
     fn rejects_threshold_below_floor_before_loading_models() {
@@ -349,5 +399,37 @@ mod tests {
         )
         .expect_err("stop-word must be rejected");
         assert!(matches!(err, KwsError::InvalidPhrase(_)));
+    }
+
+    #[test]
+    fn model_paths_discovers_optional_bpe_model() {
+        let dir = temp_model_dir("discover");
+        seed_dummy_kws_files(&dir);
+
+        let without = ModelPaths::discover(&dir).expect("discover without bpe.model");
+        assert!(without.bpe_model.is_none());
+
+        let bpe_path = dir.join(KWS_BPE_MODEL_FILENAME);
+        fs::write(&bpe_path, b"placeholder").expect("write bpe.model");
+        let with = ModelPaths::discover(&dir).expect("discover with bpe.model");
+        assert_eq!(with.bpe_model, Some(bpe_path));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_bpe_model_returns_error_loudly_instead_of_falling_back() {
+        let dir = temp_model_dir("corrupt-bpe");
+        seed_dummy_kws_files(&dir);
+        fs::write(dir.join(KWS_BPE_MODEL_FILENAME), [0x80_u8; 11]).expect("write corrupt bpe");
+
+        let phrases =
+            DefaultPhrases::from_raw(["hey softwake"], Vec::<&str>::new(), Vec::<&str>::new())
+                .expect("valid phrase");
+        let err = SherpaKwsDetector::try_new(&dir, phrases, KwsThresholds::default())
+            .expect_err("corrupt bpe.model must fail loudly");
+        assert!(matches!(err, KwsError::InvalidBpeModel { .. }));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
