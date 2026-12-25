@@ -1,188 +1,260 @@
-//! KWS trigger thresholds for sherpa-onnx keyword spotting.
+//! Strict KWS trigger threshold validation for `sherpa-onnx`.
 //!
-//! Lower values fire more easily. Softwake defaults are looser than sherpa's
-//! stock 0.25 so short wake/sleep words survive real mics and accents.
-//! Operators can override via `softwake.json` / env (daemon wires that in).
+//! Enforces a hard floor ([`MIN_KWS_THRESHOLD`] = `0.25`, default `0.35`) so
+//! noisy loose triggers (`#0.05` / `#0.10`) cannot re-enter the pipeline.
 
-/// Default global trigger threshold (multi-word phrases).
-pub const DEFAULT_GLOBAL_THRESHOLD: f32 = 0.15;
+/// Lowest permitted KWS trigger threshold.
+pub const MIN_KWS_THRESHOLD: f32 = 0.25;
 
-/// Default per-keyword threshold for short single words (`#0.10`).
-pub const DEFAULT_SHORT_THRESHOLD: f32 = 0.10;
+/// Default Phase-1 KWS trigger threshold.
+pub const DEFAULT_KWS_THRESHOLD: f32 = 0.35;
 
-/// Probe stream threshold for `-vv` near-miss logging.
-///
-/// sherpa's Rust API does not expose below-fire scores. A second stream at
-/// this floor reports keywords that almost fired so operators can tune.
-pub const DEFAULT_PROBE_THRESHOLD: f32 = 0.05;
+/// Highest permitted KWS trigger threshold.
+pub const MAX_KWS_THRESHOLD: f32 = 0.95;
 
-/// Lowest accepted configured threshold (global / short fire).
-pub const MIN_THRESHOLD: f32 = 0.05;
+/// Lowest permitted `sherpa-onnx` keyword boosting score.
+pub const MIN_KEYWORDS_SCORE: f32 = 1.0;
 
-/// Lowest probe / near-miss floor (may sit below [`MIN_THRESHOLD`]).
-pub const MIN_PROBE_THRESHOLD: f32 = 0.01;
+/// Default `sherpa-onnx` keyword boosting score.
+pub const DEFAULT_KEYWORDS_SCORE: f32 = 1.5;
 
-/// Step used to keep probe strictly below the easiest fire threshold.
-pub const PROBE_FIRE_GAP: f32 = 0.01;
+/// Highest permitted `sherpa-onnx` keyword boosting score.
+pub const MAX_KEYWORDS_SCORE: f32 = 5.0;
 
-/// Highest accepted configured threshold.
-pub const MAX_THRESHOLD: f32 = 0.50;
+/// Validation error for KWS thresholds or boosting score.
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+pub enum ThresholdError {
+    /// Value was `NaN` or infinite.
+    #[error("{field} must be a finite number")]
+    NonFinite {
+        /// Name of the invalid parameter.
+        field: &'static str,
+    },
+    /// Value fell below the enforced floor.
+    #[error("{field} ({value:.3}) is below minimum floor ({floor:.3})")]
+    BelowFloor {
+        /// Name of the invalid parameter.
+        field: &'static str,
+        /// Rejected value.
+        value: f32,
+        /// Enforced minimum.
+        floor: f32,
+    },
+    /// Value exceeded the enforced ceiling.
+    #[error("{field} ({value:.3}) exceeds maximum ceiling ({ceiling:.3})")]
+    AboveCeiling {
+        /// Name of the invalid parameter.
+        field: &'static str,
+        /// Rejected value.
+        value: f32,
+        /// Enforced maximum.
+        ceiling: f32,
+    },
+}
 
-/// Extra ease for the active profile name / `hey <name>` (subtracted from short).
-///
-/// Bare names like `sally` score weaker than product tokens like `softwake` at
-/// the same short threshold (`GigaSpeech` KWS). Cap so we never go below
-/// [`MIN_NAME_THRESHOLD`].
-pub const NAME_THRESHOLD_EASE: f32 = 0.05;
-
-/// Floor for profile-name per-keyword thresholds.
-pub const MIN_NAME_THRESHOLD: f32 = 0.03;
-
-/// Trigger thresholds passed into the sherpa keyword spotter.
+/// Validated `sherpa-onnx` keyword spotter trigger settings.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KwsThresholds {
-    /// Global `keywords_threshold` for multi-word phrases.
-    pub global: f32,
-    /// Per-keyword `#threshold` for [`crate::is_short_single_word`] phrases.
-    pub short: f32,
-    /// Probe-stream threshold used only for near-miss diagnostics.
-    pub probe: f32,
+    /// Global `keywords_threshold` (`>= MIN_KWS_THRESHOLD`).
+    pub threshold: f32,
+    /// Global `keywords_score` boosting factor (`>= MIN_KEYWORDS_SCORE`).
+    pub boosting_score: f32,
 }
 
 impl Default for KwsThresholds {
     fn default() -> Self {
         Self {
-            global: DEFAULT_GLOBAL_THRESHOLD,
-            short: DEFAULT_SHORT_THRESHOLD,
-            probe: DEFAULT_PROBE_THRESHOLD,
+            threshold: DEFAULT_KWS_THRESHOLD,
+            boosting_score: DEFAULT_KEYWORDS_SCORE,
         }
     }
 }
 
 impl KwsThresholds {
-    /// Build from raw floats, clamping each into [`MIN_THRESHOLD`]..=[`MAX_THRESHOLD`].
+    /// Validate and construct [`KwsThresholds`].
     ///
-    /// `short` is also capped at `global` so short words stay easier (or equal).
-    /// `probe` stays **strictly below** `short` (gap [`PROBE_FIRE_GAP`]) so a
-    /// near-miss cannot tie the fire stream when Settings sets them equal.
+    /// # Errors
+    ///
+    /// Returns [`ThresholdError`] when `threshold` is outside
+    /// `[MIN_KWS_THRESHOLD, MAX_KWS_THRESHOLD]` or `boosting_score` is outside
+    /// `[MIN_KEYWORDS_SCORE, MAX_KEYWORDS_SCORE]`.
+    pub fn new(threshold: f32, boosting_score: f32) -> Result<Self, ThresholdError> {
+        let threshold = validate_threshold(threshold)?;
+        let boosting_score = validate_boosting_score(boosting_score)?;
+        Ok(Self {
+            threshold,
+            boosting_score,
+        })
+    }
+
+    /// Validate `threshold` and pair it with [`DEFAULT_KEYWORDS_SCORE`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ThresholdError`] if `threshold` violates the strict floor or ceiling.
+    pub fn with_threshold(threshold: f32) -> Result<Self, ThresholdError> {
+        Self::new(threshold, DEFAULT_KEYWORDS_SCORE)
+    }
+
+    /// Re-validate an existing value (guards against direct field mutation).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ThresholdError`] when either field violates bounds.
+    pub fn validate(self) -> Result<Self, ThresholdError> {
+        Self::new(self.threshold, self.boosting_score)
+    }
+
+    /// Clamp raw values into the legal `[MIN, MAX]` bounds.
+    ///
+    /// Non-finite inputs fall back to defaults.
     #[must_use]
-    pub fn clamped(global: f32, short: f32, probe: f32) -> Self {
-        let global = clamp_threshold(global);
-        let short = clamp_threshold(short).min(global);
-        let probe_cap = (short - PROBE_FIRE_GAP).max(MIN_PROBE_THRESHOLD);
-        let probe = clamp_probe(probe).min(probe_cap);
+    pub fn clamped(threshold: f32, boosting_score: f32) -> Self {
+        let threshold = if threshold.is_finite() {
+            threshold.clamp(MIN_KWS_THRESHOLD, MAX_KWS_THRESHOLD)
+        } else {
+            DEFAULT_KWS_THRESHOLD
+        };
+        let boosting_score = if boosting_score.is_finite() {
+            boosting_score.clamp(MIN_KEYWORDS_SCORE, MAX_KEYWORDS_SCORE)
+        } else {
+            DEFAULT_KEYWORDS_SCORE
+        };
         Self {
-            global,
-            short,
-            probe,
+            threshold,
+            boosting_score,
         }
     }
-
-    /// Per-keyword threshold for the active profile name and `hey <name>`.
-    ///
-    /// Easier than [`Self::short`] so profile wakes (e.g. `sally`) keep up with
-    /// product tokens (`softwake`) without relaxing every short word.
-    #[must_use]
-    pub fn name_threshold(self) -> f32 {
-        (self.short - NAME_THRESHOLD_EASE)
-            .max(MIN_NAME_THRESHOLD)
-            .min(self.short)
-    }
-
-    /// Convert milli-units (150 = 0.15) into thresholds.
-    #[must_use]
-    pub fn from_milli(global_milli: u16, short_milli: u16) -> Self {
-        Self::clamped(
-            f32::from(global_milli) / 1000.0,
-            f32::from(short_milli) / 1000.0,
-            DEFAULT_PROBE_THRESHOLD,
-        )
-    }
-
-    /// Format the short-word `#threshold` suffix (e.g. `" #0.10"`).
-    #[must_use]
-    pub fn short_suffix(self) -> String {
-        format!(" #{:.2}", self.short)
-    }
-
-    /// Format the profile-name `#threshold` suffix.
-    #[must_use]
-    pub fn name_suffix(self) -> String {
-        format!(" #{:.2}", self.name_threshold())
-    }
-
-    /// Format the probe `#threshold` suffix.
-    #[must_use]
-    pub fn probe_suffix(self) -> String {
-        format!(" #{:.2}", self.probe)
-    }
 }
 
-fn clamp_threshold(value: f32) -> f32 {
+/// Validate a standalone KWS trigger threshold against [`MIN_KWS_THRESHOLD`].
+///
+/// # Errors
+///
+/// Returns [`ThresholdError`] when `value` is non-finite, below
+/// [`MIN_KWS_THRESHOLD`], or above [`MAX_KWS_THRESHOLD`].
+pub fn validate_threshold(value: f32) -> Result<f32, ThresholdError> {
     if !value.is_finite() {
-        return DEFAULT_GLOBAL_THRESHOLD;
+        return Err(ThresholdError::NonFinite { field: "threshold" });
     }
-    value.clamp(MIN_THRESHOLD, MAX_THRESHOLD)
+    if value < MIN_KWS_THRESHOLD {
+        return Err(ThresholdError::BelowFloor {
+            field: "threshold",
+            value,
+            floor: MIN_KWS_THRESHOLD,
+        });
+    }
+    if value > MAX_KWS_THRESHOLD {
+        return Err(ThresholdError::AboveCeiling {
+            field: "threshold",
+            value,
+            ceiling: MAX_KWS_THRESHOLD,
+        });
+    }
+    Ok(value)
 }
 
-fn clamp_probe(value: f32) -> f32 {
+fn validate_boosting_score(value: f32) -> Result<f32, ThresholdError> {
     if !value.is_finite() {
-        return DEFAULT_PROBE_THRESHOLD;
+        return Err(ThresholdError::NonFinite {
+            field: "boosting_score",
+        });
     }
-    value.clamp(MIN_PROBE_THRESHOLD, MAX_THRESHOLD)
+    if value < MIN_KEYWORDS_SCORE {
+        return Err(ThresholdError::BelowFloor {
+            field: "boosting_score",
+            value,
+            floor: MIN_KEYWORDS_SCORE,
+        });
+    }
+    if value > MAX_KEYWORDS_SCORE {
+        return Err(ThresholdError::AboveCeiling {
+            field: "boosting_score",
+            value,
+            ceiling: MAX_KEYWORDS_SCORE,
+        });
+    }
+    Ok(value)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_GLOBAL_THRESHOLD, DEFAULT_PROBE_THRESHOLD, DEFAULT_SHORT_THRESHOLD, KwsThresholds,
-        MAX_THRESHOLD, MIN_NAME_THRESHOLD, MIN_THRESHOLD,
+        DEFAULT_KEYWORDS_SCORE, DEFAULT_KWS_THRESHOLD, KwsThresholds, MAX_KEYWORDS_SCORE,
+        MAX_KWS_THRESHOLD, MIN_KEYWORDS_SCORE, MIN_KWS_THRESHOLD, ThresholdError,
+        validate_threshold,
     };
 
     #[test]
-    fn defaults_match_product_numbers() {
+    fn defaults_respect_phase1_floor() {
         let t = KwsThresholds::default();
-        assert!((t.global - DEFAULT_GLOBAL_THRESHOLD).abs() < f32::EPSILON);
-        assert!((t.short - DEFAULT_SHORT_THRESHOLD).abs() < f32::EPSILON);
-        assert!((t.probe - DEFAULT_PROBE_THRESHOLD).abs() < f32::EPSILON);
-        assert!(t.short <= t.global);
-        assert!(t.probe < t.short);
-        assert!((t.name_threshold() - 0.05).abs() < 0.000_1);
+        assert!((t.threshold - DEFAULT_KWS_THRESHOLD).abs() < f32::EPSILON);
+        assert!((t.boosting_score - DEFAULT_KEYWORDS_SCORE).abs() < f32::EPSILON);
+        assert!(t.threshold >= MIN_KWS_THRESHOLD);
+        assert!(t.validate().is_ok());
     }
 
     #[test]
-    fn probe_stays_strictly_below_fire_when_settings_tie() {
-        let t = KwsThresholds::clamped(0.05, 0.05, 0.05);
-        assert!((t.global - 0.05).abs() < f32::EPSILON);
-        assert!((t.short - 0.05).abs() < f32::EPSILON);
-        assert!(t.probe < t.short, "probe={} short={}", t.probe, t.short);
-        assert!((t.probe - 0.04).abs() < 0.000_1);
-        // Name ease at the fire floor still helps profile wakes.
-        assert!(t.name_threshold() < t.short);
-        assert!((t.name_threshold() - MIN_NAME_THRESHOLD).abs() < 0.000_1);
+    fn rejects_thresholds_below_min_floor() {
+        for bad in [0.0, 0.05, 0.10, 0.15, 0.24, 0.249] {
+            let err = validate_threshold(bad).expect_err("must reject below 0.25");
+            assert_eq!(
+                err,
+                ThresholdError::BelowFloor {
+                    field: "threshold",
+                    value: bad,
+                    floor: MIN_KWS_THRESHOLD,
+                }
+            );
+            assert!(KwsThresholds::with_threshold(bad).is_err());
+        }
+        assert!(validate_threshold(MIN_KWS_THRESHOLD).is_ok());
+        assert!(validate_threshold(0.35).is_ok());
+        assert!(validate_threshold(MAX_KWS_THRESHOLD).is_ok());
     }
 
     #[test]
-    fn from_milli_round_trips_common_values() {
-        let t = KwsThresholds::from_milli(150, 100);
-        assert!((t.global - 0.15).abs() < 0.000_1);
-        assert!((t.short - 0.10).abs() < 0.000_1);
+    fn rejects_non_finite_and_out_of_range_values() {
+        assert_eq!(
+            validate_threshold(f32::NAN),
+            Err(ThresholdError::NonFinite { field: "threshold" })
+        );
+        assert_eq!(
+            validate_threshold(f32::INFINITY),
+            Err(ThresholdError::NonFinite { field: "threshold" })
+        );
+        assert!(matches!(
+            validate_threshold(0.99),
+            Err(ThresholdError::AboveCeiling { .. })
+        ));
+        assert!(matches!(
+            KwsThresholds::new(0.35, 0.5),
+            Err(ThresholdError::BelowFloor {
+                field: "boosting_score",
+                ..
+            })
+        ));
+        assert!(matches!(
+            KwsThresholds::new(0.35, 10.0),
+            Err(ThresholdError::AboveCeiling {
+                field: "boosting_score",
+                ..
+            })
+        ));
     }
 
     #[test]
-    fn clamp_enforces_order_and_bounds() {
-        let t = KwsThresholds::clamped(0.01, 0.40, 0.90);
-        assert!((t.global - MIN_THRESHOLD).abs() < f32::EPSILON);
-        assert!(t.short <= t.global);
-        assert!(t.probe < t.short);
-        let high = KwsThresholds::clamped(0.9, 0.9, 0.9);
-        assert!((high.global - MAX_THRESHOLD).abs() < f32::EPSILON);
-    }
+    fn clamped_never_drops_below_floor() {
+        let low = KwsThresholds::clamped(0.05, 0.1);
+        assert!((low.threshold - MIN_KWS_THRESHOLD).abs() < f32::EPSILON);
+        assert!((low.boosting_score - MIN_KEYWORDS_SCORE).abs() < f32::EPSILON);
 
-    #[test]
-    fn suffixes_use_two_decimal_places() {
-        let t = KwsThresholds::default();
-        assert_eq!(t.short_suffix(), " #0.10");
-        assert_eq!(t.probe_suffix(), " #0.05");
+        let high = KwsThresholds::clamped(2.0, 20.0);
+        assert!((high.threshold - MAX_KWS_THRESHOLD).abs() < f32::EPSILON);
+        assert!((high.boosting_score - MAX_KEYWORDS_SCORE).abs() < f32::EPSILON);
+
+        let nan = KwsThresholds::clamped(f32::NAN, f32::NEG_INFINITY);
+        assert!((nan.threshold - DEFAULT_KWS_THRESHOLD).abs() < f32::EPSILON);
+        assert!((nan.boosting_score - DEFAULT_KEYWORDS_SCORE).abs() < f32::EPSILON);
     }
 }

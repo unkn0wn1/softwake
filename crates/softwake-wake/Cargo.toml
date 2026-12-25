@@ -4,12 +4,14 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 rust-version.workspace = true
-description = "Local wake and sleep phrase detection."
+description = "Always-on local Sleep Gate: Silero VAD v5 and tightened sherpa-onnx KWS."
 
 [features]
-# Links sherpa-onnx and loads KWS weights when present under XDG.
-# Not enabled in CI (no ONNX download, no microphone).
-sherpa-kws = ["dep:sherpa-onnx"]
+# Links sherpa-onnx for local CPU Silero VAD v5 and Zipformer KWS.
+# Not enabled in default CI (no ONNX download, no microphone).
+sherpa-local = ["dep:sherpa-onnx"]
+# Backwards-compatible alias preserved for downstream crates.
+sherpa-kws = ["sherpa-local"]
 
 [dependencies]
 thiserror.workspace = true
