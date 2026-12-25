@@ -4,9 +4,25 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 rust-version.workspace = true
-description = "Audio capture and playback boundary (16 kHz mono 10 ms frames)."
+description = "Cross-platform full-duplex audio I/O, WebRTC AEC3, and procedural earcons (16 kHz mono 10 ms frames)."
+
+[features]
+default = []
+# Enable native audio I/O via cpal on Linux/BSD (requires libasound2-dev / pkg-config).
+# On Windows (WASAPI) and macOS (CoreAudio), cpal is compiled unconditionally.
+cpal-native = ["dep:cpal"]
 
 [dependencies]
+aec3.workspace = true
+ringbuf.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+cpal_platform = { package = "cpal", version = "0.18" }
+
+[target.'cfg(not(any(target_os = "windows", target_os = "macos")))'.dependencies]
+cpal = { workspace = true, optional = true }
 
 [lints]
 workspace = true

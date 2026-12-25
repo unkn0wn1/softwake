@@ -29,10 +29,12 @@ jobs:
       # Secret Service client inside the keyring crate. A stock ubuntu-latest
       # image does not already provide these. Do not install gnome-keyring,
       # kwallet, or libsecret.
-      - name: Install UI system libraries
+      - name: Install UI and audio system libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            libasound2-dev \
+            pkg-config \
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
@@ -46,11 +48,15 @@ jobs:
 
       - name: Clippy
         # assert_is_empty is new on stable 1.99; allow until a workspace cleanup PR.
-        run: cargo clippy --workspace --all-targets -- -D warnings -A clippy::assert_is_empty
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings -A clippy::assert_is_empty
+          cargo clippy -p softwake-audio --features cpal-native --all-targets -- -D warnings -A clippy::assert_is_empty
 
       - name: Test
         # Bound wall clock so a stuck test cannot burn the runner.
-        run: timeout 10m cargo test --workspace
+        run: |
+          timeout 10m cargo test --workspace
+          timeout 5m cargo test -p softwake-audio --features cpal-native
 
       - name: Build
         run: cargo build --workspace --all-targets
