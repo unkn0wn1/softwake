@@ -292,7 +292,7 @@ pub fn xai_auth_status() -> Result<XaiAuthUiStatus, String> {
 pub struct XaiDeviceStartUi {
     /// Short human-readable verification code displayed to the user.
     pub user_code: String,
-    /// Validated `https://auth.x.ai` verification URL.
+    /// Validated `https://auth.x.ai` or `https://accounts.x.ai` verification URL.
     pub verification_url: String,
     /// Server-requested poll interval in seconds.
     pub interval_sec: u64,
@@ -458,12 +458,12 @@ pub fn xai_oauth_sign_out(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Open a validated `https://auth.x.ai` verification URL in the user's system browser.
+/// Open a validated `https://auth.x.ai` or `https://accounts.x.ai` verification URL in the user's system browser.
 ///
 /// # Errors
 ///
-/// Returns an error if `url` fails the strict `https://auth.x.ai` allowlist or
-/// launching the OS browser fails.
+/// Returns an error if `url` fails the strict `https://auth.x.ai` / `https://accounts.x.ai`
+/// allowlist or launching the OS browser fails.
 #[tauri::command]
 #[allow(
     clippy::needless_pass_by_value,

@@ -127,7 +127,7 @@ pub struct DeviceCodeStart {
     pub device_code: String,
     /// Short human-readable code displayed to the user.
     pub user_code: String,
-    /// Validated `https://auth.x.ai` verification URL (`verification_uri_complete` or `verification_uri`).
+    /// Validated `https://auth.x.ai` or `https://accounts.x.ai` verification URL (`verification_uri_complete` or `verification_uri`).
     pub verification_url: String,
     /// Poll interval in seconds (default 5).
     pub interval_sec: u64,
@@ -172,7 +172,8 @@ pub fn now_unix_ms() -> u64 {
 
 /// Strict allowlist check for xAI OAuth verification URLs.
 ///
-/// Accepts strictly `https://auth.x.ai` or `https://auth.x.ai/...` with a
+/// Accepts strictly `https://auth.x.ai`, `https://auth.x.ai/...`,
+/// `https://accounts.x.ai`, or `https://accounts.x.ai/...` with a
 /// lowercase host and no port, userinfo, whitespace, backslash, or control
 /// characters.
 ///
@@ -180,6 +181,8 @@ pub fn now_unix_ms() -> u64 {
 ///
 /// Returns [`VoiceError::Auth`] if `url` violates the allowlist.
 pub fn validate_xai_verification_url(url: &str) -> Result<&str, VoiceError> {
+    const ALLOWED_ORIGINS: [&str; 2] = [XAI_OAUTH_ISSUER, "https://accounts.x.ai"];
+
     if url.is_empty()
         || url
             .chars()
@@ -189,9 +192,12 @@ pub fn validate_xai_verification_url(url: &str) -> Result<&str, VoiceError> {
             "xAI verification URL contains forbidden characters".to_owned(),
         ));
     }
-    let Some(rest) = url.strip_prefix(XAI_OAUTH_ISSUER) else {
+    let Some(rest) = ALLOWED_ORIGINS
+        .iter()
+        .find_map(|origin| url.strip_prefix(origin))
+    else {
         return Err(VoiceError::Auth(
-            "xAI verification URL must use https://auth.x.ai".to_owned(),
+            "xAI verification URL must use https://auth.x.ai or https://accounts.x.ai".to_owned(),
         ));
     };
     if rest.is_empty() || rest.starts_with('/') {
@@ -564,11 +570,19 @@ mod tests {
     }
 
     #[test]
-    fn verification_url_allowlist_accepts_only_auth_x_ai() {
-        assert!(validate_xai_verification_url("https://auth.x.ai").is_ok());
-        assert!(
-            validate_xai_verification_url("https://auth.x.ai/activate?user_code=ABCD-EFGH").is_ok()
-        );
+    fn verification_url_allowlist_accepts_auth_and_accounts_x_ai() {
+        for ok in [
+            "https://auth.x.ai",
+            "https://auth.x.ai/activate?user_code=ABCD-EFGH",
+            "https://accounts.x.ai",
+            "https://accounts.x.ai/oauth2/device",
+            "https://accounts.x.ai/oauth2/device?user_code=ABCD-1234",
+        ] {
+            assert_eq!(
+                validate_xai_verification_url(ok).expect("expected valid verification URL"),
+                ok
+            );
+        }
 
         for bad in [
             "",
@@ -580,12 +594,68 @@ mod tests {
             "https://auth.x.ai/activate\nLocation: evil",
             "https://auth.x.ai/activate evil",
             "https://auth.x.ai\\evil",
+            "http://accounts.x.ai/oauth2/device",
+            "https://ACCOUNTS.X.AI/oauth2/device",
+            "https://accounts.x.ai.evil.com/oauth2/device",
+            "https://evilaccounts.x.ai/oauth2/device",
+            "https://accounts.x.ai:443/oauth2/device",
+            "https://user@accounts.x.ai/oauth2/device",
+            "https://accounts.x.ai@evil.com/oauth2/device",
+            "https://accounts.x.ai/oauth2/device\nLocation: evil",
+            "https://accounts.x.ai/oauth2/device evil",
+            "https://accounts.x.ai\\evil",
         ] {
             assert!(
                 validate_xai_verification_url(bad).is_err(),
                 "expected rejection for {bad:?}"
             );
         }
+
+        let err = validate_xai_verification_url("http://accounts.x.ai/oauth2/device")
+            .expect_err("expected scheme rejection")
+            .to_string();
+        assert!(
+            err.contains("https://auth.x.ai or https://accounts.x.ai"),
+            "unexpected error message: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_device_start_accepts_live_accounts_x_ai_payload() {
+        let start = parse_device_start(
+            &json!({
+                "device_code": "dc-live",
+                "user_code": "ABCD-1234",
+                "verification_uri": "https://accounts.x.ai/oauth2/device",
+                "verification_uri_complete": "https://accounts.x.ai/oauth2/device?user_code=ABCD-1234",
+                "interval": 5,
+                "expires_in": 600
+            }),
+            20_000,
+        )
+        .expect("live accounts.x.ai payload should parse");
+        assert_eq!(start.device_code, "dc-live");
+        assert_eq!(start.user_code, "ABCD-1234");
+        assert_eq!(
+            start.verification_url,
+            "https://accounts.x.ai/oauth2/device?user_code=ABCD-1234"
+        );
+        assert_eq!(start.interval_sec, 5);
+        assert_eq!(start.expires_at_ms, 620_000);
+
+        let fallback = parse_device_start(
+            &json!({
+                "device_code": "dc-live-fallback",
+                "user_code": "EFGH-5678",
+                "verification_uri": "https://accounts.x.ai/oauth2/device"
+            }),
+            5_000,
+        )
+        .expect("fallback accounts.x.ai verification_uri should parse");
+        assert_eq!(
+            fallback.verification_url,
+            "https://accounts.x.ai/oauth2/device"
+        );
     }
 
     #[test]
