@@ -48,8 +48,18 @@
         <button id="btn-sleep" type="button">Sleep</button>
         <button id="btn-hibernate" type="button">Hibernate</button>
         <button id="btn-resume" type="button">Resume</button>
-        <button id="btn-mute" type="button">Mute Mic</button>
-        <button id="btn-reload-soul" type="button">Reload Soul</button>
+        <button id="btn-mute" class="btn-span-2" type="button">Mute Mic</button>
+      </section>
+
+      <section class="card">
+        <h2 class="section-title">Soul Pack</h2>
+        <div id="soul-dir-value" class="mono-path" title="Resolved soul directory">—</div>
+        <p id="soul-ok" class="inline-ok" hidden></p>
+        <p id="soul-error" class="inline-error" hidden></p>
+        <div class="card-actions">
+          <button id="btn-open-soul-folder" type="button">Open Soul Folder</button>
+          <button id="btn-reload-soul" type="button">Reload Soul</button>
+        </div>
       </section>
 
       <section class="card">
@@ -86,6 +96,104 @@
           <button id="btn-apply-backend" class="btn-primary" type="button">
             Apply Backend
           </button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2 class="section-title">Barge-In</h2>
+        <label class="checkbox-row">
+          <input id="barge-in-enabled" type="checkbox" checked />
+          <span>Enable speaker barge-in</span>
+        </label>
+        <div class="slider-row" id="barge-in-rms-row">
+          <div class="slider-header">
+            <label class="label" for="barge-in-rms">RMS floor (<code>min_rms</code>)</label>
+            <span id="barge-in-rms-val" class="slider-value">0.015</span>
+          </div>
+          <input
+            id="barge-in-rms"
+            type="range"
+            min="0.005"
+            max="0.100"
+            step="0.005"
+            value="0.015"
+          />
+        </div>
+        <div class="slider-row" id="barge-in-ms-row">
+          <div class="slider-header">
+            <label class="label" for="barge-in-ms">Hold duration (<code>hold_ms</code>)</label>
+            <span id="barge-in-ms-val" class="slider-value">200 ms</span>
+          </div>
+          <input
+            id="barge-in-ms"
+            type="range"
+            min="50"
+            max="1000"
+            step="25"
+            value="200"
+          />
+        </div>
+        <div class="slider-row" id="barge-in-threshold-row">
+          <div class="slider-header">
+            <label class="label" for="barge-in-threshold">VAD threshold (<code>vad_threshold</code>)</label>
+            <span id="barge-in-threshold-val" class="slider-value">0.65</span>
+          </div>
+          <input
+            id="barge-in-threshold"
+            type="range"
+            min="0.30"
+            max="0.95"
+            step="0.05"
+            value="0.65"
+          />
+        </div>
+        <p id="barge-in-ok" class="inline-ok" hidden></p>
+        <p id="barge-in-error" class="inline-error" hidden></p>
+        <div class="card-actions">
+          <button id="btn-apply-barge-in" class="btn-primary" type="button">Apply</button>
+          <button id="btn-reset-barge-in" type="button">Reset Defaults</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2 class="section-title">Wake, Sleep &amp; Hibernate Phrases</h2>
+        <p class="hint">
+          One phrase per line. Single words must be ≥ 6 letters and cannot be stop-words (e.g. hi, sleep).
+        </p>
+        <label class="field">
+          <span class="label">Wake phrases</span>
+          <textarea
+            id="phrases-wake"
+            rows="2"
+            spellcheck="false"
+            placeholder="hey softwake"
+          ></textarea>
+        </label>
+        <label class="field">
+          <span class="label">Sleep phrases</span>
+          <textarea
+            id="phrases-sleep"
+            rows="2"
+            spellcheck="false"
+            placeholder="softwake sleep"
+          ></textarea>
+        </label>
+        <label class="field">
+          <span class="label">Hibernate phrases</span>
+          <textarea
+            id="phrases-hibernate"
+            rows="2"
+            spellcheck="false"
+            placeholder="softwake hibernate"
+          ></textarea>
+        </label>
+        <p id="phrases-ok" class="inline-ok" hidden></p>
+        <p id="phrases-error" class="inline-error" hidden></p>
+        <div class="card-actions">
+          <button id="btn-apply-phrases" class="btn-primary" type="button">
+            Apply &amp; Reload KWS
+          </button>
+          <button id="btn-reset-phrases" type="button">Reset Defaults</button>
         </div>
       </section>
 

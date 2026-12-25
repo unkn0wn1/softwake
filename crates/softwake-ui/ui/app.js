@@ -17,6 +17,11 @@ const btnSleep = document.getElementById("btn-sleep");
 const btnHibernate = document.getElementById("btn-hibernate");
 const btnResume = document.getElementById("btn-resume");
 const btnMute = document.getElementById("btn-mute");
+
+const soulDirValue = document.getElementById("soul-dir-value");
+const soulOk = document.getElementById("soul-ok");
+const soulError = document.getElementById("soul-error");
+const btnOpenSoulFolder = document.getElementById("btn-open-soul-folder");
 const btnReloadSoul = document.getElementById("btn-reload-soul");
 
 const btnHudMini = document.getElementById("btn-hud-mini");
@@ -27,6 +32,29 @@ const backendSelect = document.getElementById("backend-select");
 const xaiVoiceSelect = document.getElementById("xai-voice-select");
 const btnApplyBackend = document.getElementById("btn-apply-backend");
 
+const bargeInEnabled = document.getElementById("barge-in-enabled");
+const bargeInRmsRow = document.getElementById("barge-in-rms-row");
+const bargeInRms = document.getElementById("barge-in-rms");
+const bargeInRmsVal = document.getElementById("barge-in-rms-val");
+const bargeInMsRow = document.getElementById("barge-in-ms-row");
+const bargeInMs = document.getElementById("barge-in-ms");
+const bargeInMsVal = document.getElementById("barge-in-ms-val");
+const bargeInThresholdRow = document.getElementById("barge-in-threshold-row");
+const bargeInThreshold = document.getElementById("barge-in-threshold");
+const bargeInThresholdVal = document.getElementById("barge-in-threshold-val");
+const bargeInOk = document.getElementById("barge-in-ok");
+const bargeInError = document.getElementById("barge-in-error");
+const btnApplyBargeIn = document.getElementById("btn-apply-barge-in");
+const btnResetBargeIn = document.getElementById("btn-reset-barge-in");
+
+const phrasesWake = document.getElementById("phrases-wake");
+const phrasesSleep = document.getElementById("phrases-sleep");
+const phrasesHibernate = document.getElementById("phrases-hibernate");
+const phrasesOk = document.getElementById("phrases-ok");
+const phrasesError = document.getElementById("phrases-error");
+const btnApplyPhrases = document.getElementById("btn-apply-phrases");
+const btnResetPhrases = document.getElementById("btn-reset-phrases");
+
 const xaiAuthBadge = document.getElementById("xai-auth-badge");
 const xaiAuthDetail = document.getElementById("xai-auth-detail");
 const xaiOauthBox = document.getElementById("xai-oauth-box");
@@ -36,10 +64,27 @@ const xaiOauthStatus = document.getElementById("xai-oauth-status");
 const btnXaiSignin = document.getElementById("btn-xai-signin");
 const btnXaiSignout = document.getElementById("btn-xai-signout");
 
+const DEFAULT_BARGE_IN = {
+  enabled: true,
+  hold_ms: 200,
+  min_rms: 0.015,
+  vad_threshold: 0.65,
+};
+
+const DEFAULT_PHRASES = {
+  wake: ["hey softwake"],
+  sleep: ["softwake sleep", "go to sleep"],
+  hibernate: ["softwake hibernate"],
+};
+
 let lastStatus = null;
 let backendDirty = false;
+let bargeInDirty = false;
+let phrasesDirty = false;
+let currentAecDelayMs = null;
 let currentVerificationUrl = null;
 let oauthPollTimer = null;
+const inlineTimers = new Map();
 
 function setError(message) {
   if (!message) {
@@ -49,6 +94,109 @@ function setError(message) {
   }
   errorBanner.hidden = false;
   errorBanner.textContent = String(message);
+}
+
+function clearInlineTimer(key) {
+  const existing = inlineTimers.get(key);
+  if (existing !== undefined) {
+    clearTimeout(existing);
+    inlineTimers.delete(key);
+  }
+}
+
+function showInlineOk(okEl, errEl, key, message) {
+  clearInlineTimer(key);
+  errEl.hidden = true;
+  errEl.textContent = "";
+  okEl.textContent = String(message);
+  okEl.hidden = false;
+  const timer = setTimeout(() => {
+    okEl.hidden = true;
+    okEl.textContent = "";
+    inlineTimers.delete(key);
+  }, 3200);
+  inlineTimers.set(key, timer);
+}
+
+function showInlineError(okEl, errEl, key, message) {
+  clearInlineTimer(key);
+  okEl.hidden = true;
+  okEl.textContent = "";
+  errEl.textContent = String(message);
+  errEl.hidden = false;
+}
+
+function clearInlineFeedback(okEl, errEl, key) {
+  clearInlineTimer(key);
+  okEl.hidden = true;
+  okEl.textContent = "";
+  errEl.hidden = true;
+  errEl.textContent = "";
+}
+
+function syncSoulDir(dir) {
+  if (typeof dir === "string" && dir.trim().length > 0) {
+    const trimmed = dir.trim();
+    soulDirValue.textContent = trimmed;
+    soulDirValue.title = trimmed;
+  }
+}
+
+function updateBargeInReadouts() {
+  bargeInRmsVal.textContent = Number(bargeInRms.value).toFixed(3);
+  bargeInMsVal.textContent = `${Math.round(Number(bargeInMs.value))} ms`;
+  bargeInThresholdVal.textContent = Number(bargeInThreshold.value).toFixed(2);
+  const disabled = !bargeInEnabled.checked;
+  bargeInRms.disabled = disabled;
+  bargeInMs.disabled = disabled;
+  bargeInThreshold.disabled = disabled;
+  bargeInRmsRow.classList.toggle("is-disabled", disabled);
+  bargeInMsRow.classList.toggle("is-disabled", disabled);
+  bargeInThresholdRow.classList.toggle("is-disabled", disabled);
+}
+
+function applyBargeInToInputs(bargeIn) {
+  bargeInEnabled.checked = Boolean(bargeIn.enabled);
+  bargeInRms.value = String(
+    typeof bargeIn.min_rms === "number" ? bargeIn.min_rms : DEFAULT_BARGE_IN.min_rms,
+  );
+  bargeInMs.value = String(
+    typeof bargeIn.hold_ms === "number" ? bargeIn.hold_ms : DEFAULT_BARGE_IN.hold_ms,
+  );
+  bargeInThreshold.value = String(
+    typeof bargeIn.vad_threshold === "number"
+      ? bargeIn.vad_threshold
+      : DEFAULT_BARGE_IN.vad_threshold,
+  );
+  updateBargeInReadouts();
+}
+
+function syncBargeInFromDaemon(bargeIn) {
+  if (!bargeIn) return;
+  currentAecDelayMs =
+    typeof bargeIn.aec_delay_ms === "number" ? bargeIn.aec_delay_ms : null;
+  if (bargeInDirty) return;
+  applyBargeInToInputs(bargeIn);
+}
+
+function applyPhrasesToInputs(phrases) {
+  phrasesWake.value = Array.isArray(phrases.wake) ? phrases.wake.join("\n") : "";
+  phrasesSleep.value = Array.isArray(phrases.sleep) ? phrases.sleep.join("\n") : "";
+  phrasesHibernate.value = Array.isArray(phrases.hibernate)
+    ? phrases.hibernate.join("\n")
+    : "";
+}
+
+function syncPhrasesFromDaemon(phrases) {
+  if (!phrases || phrasesDirty) return;
+  applyPhrasesToInputs(phrases);
+}
+
+function parsePhraseLines(raw) {
+  return String(raw || "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
 }
 
 function renderPhase(phase) {
@@ -99,10 +247,23 @@ function renderStatus(status) {
   btnHibernate.disabled = status.state === "hibernate";
   btnResume.disabled = status.state !== "hibernate";
   btnMute.textContent = status.mic_muted ? "Unmute Mic" : "Mute Mic";
+
+  if (status.soul_dir) {
+    syncSoulDir(status.soul_dir);
+  }
+  if (status.barge_in) {
+    syncBargeInFromDaemon(status.barge_in);
+  }
+  if (status.phrases) {
+    syncPhrasesFromDaemon(status.phrases);
+  }
 }
 
 function renderSetup(setup) {
   if (!setup) return;
+  if (setup.soul_dir) {
+    syncSoulDir(setup.soul_dir);
+  }
   if (setup.ready) {
     setupValue.textContent = "ready";
   } else if (Array.isArray(setup.missing_models) && setup.missing_models.length > 0) {
@@ -219,7 +380,53 @@ btnResume.addEventListener("click", () => runCommand("resume"));
 btnMute.addEventListener("click", () =>
   runCommand("set_mic_mute", { muted: !(lastStatus && lastStatus.mic_muted) }),
 );
-btnReloadSoul.addEventListener("click", () => runCommand("reload_soul"));
+
+btnOpenSoulFolder.addEventListener("click", async () => {
+  if (!invoke) return;
+  btnOpenSoulFolder.disabled = true;
+  try {
+    const openedPath = await invoke("open_soul_folder");
+    if (typeof openedPath === "string" && openedPath.length > 0) {
+      syncSoulDir(openedPath);
+    }
+    showInlineOk(soulOk, soulError, "soul", "Opened soul folder");
+  } catch (err) {
+    showInlineError(soulOk, soulError, "soul", err);
+  } finally {
+    btnOpenSoulFolder.disabled = false;
+  }
+});
+
+btnReloadSoul.addEventListener("click", async () => {
+  if (!invoke) return;
+  btnReloadSoul.disabled = true;
+  try {
+    const status = await invoke("reload_soul");
+    setError(null);
+    renderStatus(status);
+    if (status?.soul && !status.soul.ok) {
+      showInlineError(
+        soulOk,
+        soulError,
+        "soul",
+        status.soul.reason || "Soul pack invalid",
+      );
+    } else if (status?.soul_reload_pending) {
+      showInlineOk(
+        soulOk,
+        soulError,
+        "soul",
+        "Reload queued (applies on next wake)",
+      );
+    } else {
+      showInlineOk(soulOk, soulError, "soul", "Soul pack reloaded");
+    }
+  } catch (err) {
+    showInlineError(soulOk, soulError, "soul", err);
+  } finally {
+    btnReloadSoul.disabled = false;
+  }
+});
 
 btnHudMini.addEventListener("click", async () => {
   if (!invoke) return;
@@ -275,6 +482,90 @@ btnApplyBackend.addEventListener("click", async () => {
   } finally {
     btnApplyBackend.disabled = false;
   }
+});
+
+function markBargeInDirty() {
+  bargeInDirty = true;
+  updateBargeInReadouts();
+  clearInlineFeedback(bargeInOk, bargeInError, "barge-in");
+}
+
+bargeInEnabled.addEventListener("change", markBargeInDirty);
+bargeInRms.addEventListener("input", markBargeInDirty);
+bargeInMs.addEventListener("input", markBargeInDirty);
+bargeInThreshold.addEventListener("input", markBargeInDirty);
+
+async function submitBargeIn() {
+  if (!invoke) return;
+  const payload = {
+    enabled: bargeInEnabled.checked,
+    hold_ms: Math.round(Number(bargeInMs.value)),
+    min_rms: Number(bargeInRms.value),
+    vad_threshold: Number(bargeInThreshold.value),
+  };
+  if (typeof currentAecDelayMs === "number") {
+    payload.aec_delay_ms = currentAecDelayMs;
+  }
+  btnApplyBargeIn.disabled = true;
+  btnResetBargeIn.disabled = true;
+  try {
+    const status = await invoke("set_barge_in", { bargeIn: payload });
+    bargeInDirty = false;
+    setError(null);
+    renderStatus(status);
+    showInlineOk(bargeInOk, bargeInError, "barge-in", "Saved");
+  } catch (err) {
+    showInlineError(bargeInOk, bargeInError, "barge-in", err);
+  } finally {
+    btnApplyBargeIn.disabled = false;
+    btnResetBargeIn.disabled = false;
+  }
+}
+
+btnApplyBargeIn.addEventListener("click", submitBargeIn);
+btnResetBargeIn.addEventListener("click", async () => {
+  bargeInDirty = true;
+  applyBargeInToInputs(DEFAULT_BARGE_IN);
+  await submitBargeIn();
+});
+
+function markPhrasesDirty() {
+  phrasesDirty = true;
+  clearInlineFeedback(phrasesOk, phrasesError, "phrases");
+}
+
+phrasesWake.addEventListener("input", markPhrasesDirty);
+phrasesSleep.addEventListener("input", markPhrasesDirty);
+phrasesHibernate.addEventListener("input", markPhrasesDirty);
+
+async function submitPhrases() {
+  if (!invoke) return;
+  const payload = {
+    wake: parsePhraseLines(phrasesWake.value),
+    sleep: parsePhraseLines(phrasesSleep.value),
+    hibernate: parsePhraseLines(phrasesHibernate.value),
+  };
+  btnApplyPhrases.disabled = true;
+  btnResetPhrases.disabled = true;
+  try {
+    const status = await invoke("set_phrases", { phrases: payload });
+    phrasesDirty = false;
+    setError(null);
+    renderStatus(status);
+    showInlineOk(phrasesOk, phrasesError, "phrases", "Saved & KWS reloaded");
+  } catch (err) {
+    showInlineError(phrasesOk, phrasesError, "phrases", err);
+  } finally {
+    btnApplyPhrases.disabled = false;
+    btnResetPhrases.disabled = false;
+  }
+}
+
+btnApplyPhrases.addEventListener("click", submitPhrases);
+btnResetPhrases.addEventListener("click", async () => {
+  phrasesDirty = true;
+  applyPhrasesToInputs(DEFAULT_PHRASES);
+  await submitPhrases();
 });
 
 btnXaiSignin.addEventListener("click", async () => {
@@ -359,11 +650,27 @@ async function init() {
         });
       } else if (ev.event === "turn_phase_changed") {
         renderPhase(ev.phase);
+      } else if (ev.event === "settings_changed") {
+        if (lastStatus) {
+          lastStatus = {
+            ...lastStatus,
+            barge_in: ev.barge_in || lastStatus.barge_in,
+            phrases: ev.phrases || lastStatus.phrases,
+          };
+        }
+        if (ev.barge_in) {
+          syncBargeInFromDaemon(ev.barge_in);
+        }
+        if (ev.phrases) {
+          syncPhrasesFromDaemon(ev.phrases);
+        }
       } else if (ev.event === "error") {
         setError(ev.message);
       }
     });
   }
+
+  updateBargeInReadouts();
 
   if (invoke) {
     invoke("app_build_info")

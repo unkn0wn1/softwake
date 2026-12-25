@@ -118,14 +118,27 @@ softwaked logout xai
 # Start directly in xAI S2S mode with verbose logs and chosen voice (eve|ara|rex|sal|leo)
 softwaked serve --verbose --backend xai-s2s --xai-voice eve
 
-# Tune AEC3 / playback barge-in gating (or disable barge-in while keeping KWS sleep active)
-softwaked serve --backend xai-s2s --barge-in-ms 300 --barge-in-rms 0.03 --barge-in-threshold 0.75 --aec-delay-ms 40
-softwaked serve --backend xai-s2s --no-barge-in
+# Tune AEC3 / playback barge-in gating (defaults: --barge-in-rms 0.015 --barge-in-ms 200 --barge-in-threshold 0.65)
+softwaked serve --backend xai-s2s --barge-in-rms 0.015 --barge-in-ms 200 --barge-in-threshold 0.65 --aec-delay-ms 40
+softwaked serve --backend xai-s2s --no-barge-in   # or --barge-in to force-enable over config.json
+
+# Override wake, sleep, and hibernate phrases on startup (repeatable flags)
+softwaked serve --wake-phrase "hey softwake" --sleep-phrase "softwake sleep" --hibernate-phrase "softwake hibernate"
 
 # Switch backends live via CLI (or from the Controls window)
 softwaked ctl backend xai-s2s --voice ara
 softwaked ctl backend local
 ```
+
+---
+
+## Persistent Configuration & Custom Phrases
+
+Barge-in and phrase settings persist atomically in `$XDG_CONFIG_HOME/softwake/config.json` (Windows: `%APPDATA%\softwake\config.json`). Startup precedence is strictly **`defaults -> config.json -> CLI flags`**:
+
+- **Barge-in defaults:** enabled (`--barge-in` / `--no-barge-in`), `--barge-in-rms 0.015`, `--barge-in-ms 200`, `--barge-in-threshold 0.65`, and optional `--aec-delay-ms`.
+- **Configurable phrases:** Pass repeatable `--wake-phrase`, `--sleep-phrase`, and `--hibernate-phrase` flags or edit them live in the Controls window to validate, hot-reload the local KWS engine, and save to `config.json`.
+- **Strict phrase validation (`validate_phrase`):** At least one wake phrase and one sleep phrase are required, cross-list duplicates are rejected, and single-word phrases must be ≥ 6 letters and cannot be stop-words (e.g., `hi`, `sleep`).
 
 ---
 
@@ -138,7 +151,7 @@ Launch `softwaked serve` and `softwake-ui`:
 - **Status & quick actions:** Left status toggle switches `Sleep <-> Awake` (or `Resume` from `Hibernate`) with expressive state colors and animated pulse rings (`Listening`, `Thinking`, `Speaking`); right icons toggle mic mute, expand to Full HUD, or hide to the system tray.
 - **Drag persistence (Windows/X11 vs Wayland):** Drag the pill or HUD header anywhere on screen. On Windows and Linux X11, coordinates and mode persist atomically to `$XDG_CONFIG_HOME/softwake/hud-position.json` (clamped to monitor bounds, bottom-right anchored across mode toggles). On Linux Wayland, compositor-managed placement is respected gracefully without errors while persisting your chosen mode (`mini` / `full`).
 - **System tray:** Left-click the tray icon to hide/restore the bar in its current mode; right-click for `Show Mini-Bar`, `Show Full HUD`, `Hide Bar`, `Wake`, `Sleep`, `Controls…`, and `Quit`.
-- **Controls window:** Switch awake backends (`local` / `xai-s2s`) and xAI voice (`eve`, `ara`, `rex`, `sal`, `leo`), toggle HUD view, and run xAI Device-Code OAuth sign-in / sign-out directly from the desktop UI.
+- **Controls window:** Switch awake backends (`local` / `xai-s2s`) and xAI voice (`eve`, `ara`, `rex`, `sal`, `leo`), toggle HUD view, view the resolved soul directory with **Open Soul Folder** and **Reload Soul**, tune playback **Barge-In** sliders (`min_rms`, `hold_ms`, `vad_threshold`), edit and live-reload **Wake, Sleep & Hibernate Phrases**, and run xAI Device-Code OAuth sign-in / sign-out directly from the desktop UI.
 
 ### CLI Controls
 

@@ -98,6 +98,9 @@ pub fn run() {
             commands::xai_oauth_poll,
             commands::xai_oauth_sign_out,
             commands::open_xai_verification_url,
+            commands::set_barge_in,
+            commands::set_phrases,
+            commands::open_soul_folder,
         ])
         .setup(|app| {
             ensure_daemon::ensure_daemon_running();
@@ -524,6 +527,9 @@ mod tests {
         "xai_oauth_poll",
         "xai_oauth_sign_out",
         "open_xai_verification_url",
+        "set_barge_in",
+        "set_phrases",
+        "open_soul_folder",
     ];
 
     const PERMISSIONS: &[&str] = &[
@@ -548,6 +554,9 @@ mod tests {
         "allow-xai-oauth-poll",
         "allow-xai-oauth-sign-out",
         "allow-open-xai-verification-url",
+        "allow-set-barge-in",
+        "allow-set-phrases",
+        "allow-open-soul-folder",
     ];
 
     #[test]

@@ -13,9 +13,9 @@
         "label": "main",
         "title": "Softwake Controls",
         "width": 540,
-        "height": 640,
+        "height": 740,
         "minWidth": 420,
-        "minHeight": 420,
+        "minHeight": 460,
         "resizable": true
       }
     ]
