@@ -45,6 +45,12 @@ pub enum VoiceError {
     /// Audio playback sink rejected PCM samples.
     #[error("audio sink error: {0}")]
     AudioSink(String),
+    /// Authentication or credential resolution failure (e.g. xAI OAuth).
+    #[error("auth error: {0}")]
+    Auth(String),
+    /// Realtime Speech-to-Speech (S2S) protocol or transport failure.
+    #[error("s2s error: {0}")]
+    S2s(String),
     /// Underlying filesystem or process I/O error.
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),

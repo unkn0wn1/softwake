@@ -20,5 +20,6 @@ pub use socket::{
 };
 pub use types::{
     ClientMessage, Command, DaemonEvent, Event, IpcError, ModelCheckStatus, PROTOCOL_VERSION,
-    ResponseBody, ServerMessage, SetupStatus, SoulReport, Status, TurnPhase, VoiceState,
+    ResponseBody, ServerMessage, SetupStatus, SoulReport, Status, TurnPhase, VoiceBackend,
+    VoiceState,
 };

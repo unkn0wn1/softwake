@@ -76,6 +76,47 @@ impl<'de> Deserialize<'de> for VoiceState {
     }
 }
 
+/// Swappable awake voice backend.
+///
+/// The local Sleep Gate (`Silero VAD v5` + `sherpa-onnx` KWS) always remains
+/// 100% local in both modes; this selects only the awake conversation engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VoiceBackend {
+    /// 100% local STT -> LLM -> Kokoro TTS pipeline.
+    #[default]
+    Local,
+    /// xAI `grok-voice-latest` realtime Speech-to-Speech WebSocket backend.
+    XaiS2s,
+}
+
+impl VoiceBackend {
+    /// Stable wire and CLI spelling (`"local"` or `"xai-s2s"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::XaiS2s => "xai-s2s",
+        }
+    }
+
+    /// Parse `"local"` or `"xai-s2s"` (case-insensitive).
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "local" => Some(Self::Local),
+            "xai-s2s" => Some(Self::XaiS2s),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for VoiceBackend {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// Active conversation turn phase reported while `Awake` (and `Idle` otherwise).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -327,6 +368,10 @@ pub struct SetupStatus {
 
 /// Daemon status snapshot returned by a successful command.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Status is a flat JSON wire DTO with independent boolean capability flags"
+)]
 pub struct Status {
     /// Current voice state.
     pub state: VoiceState,
@@ -355,6 +400,19 @@ pub struct Status {
     /// Daemon build stamp (`0.1.0 · abc1234 · built_at`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
+    /// Active awake voice backend (`local` or `xai-s2s`).
+    #[serde(default)]
+    pub backend: VoiceBackend,
+    /// Whether xAI OAuth credentials or `XAI_API_KEY` are currently configured.
+    #[serde(default)]
+    pub xai_signed_in: bool,
+    /// Configured xAI S2S voice name (default `"eve"`).
+    #[serde(default = "default_xai_voice")]
+    pub xai_voice: String,
+}
+
+fn default_xai_voice() -> String {
+    "eve".to_owned()
 }
 
 #[allow(
@@ -423,6 +481,15 @@ pub enum DaemonEvent {
         /// Optional human-readable transition note.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+        /// Active awake voice backend (`local` or `xai-s2s`).
+        #[serde(default)]
+        backend: VoiceBackend,
+        /// Whether xAI OAuth credentials or `XAI_API_KEY` are currently configured.
+        #[serde(default)]
+        xai_signed_in: bool,
+        /// Configured xAI S2S voice name.
+        #[serde(default = "default_xai_voice")]
+        xai_voice: String,
     },
     /// Throttled (~15-20 Hz) microphone RMS level and VAD speech flag.
     AudioLevel {
@@ -507,6 +574,16 @@ pub enum ClientMessage {
         /// User message text to process via LLM + TTS.
         text: String,
     },
+    /// Switch the active awake voice backend (`local` or `xai-s2s`) and optional xAI voice.
+    SetBackend {
+        /// Client-chosen id. The daemon echoes it and does not interpret it.
+        id: u64,
+        /// Target awake voice backend.
+        backend: VoiceBackend,
+        /// Optional xAI S2S voice (`eve`, `ara`, `leo`, `rex`, `sal`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voice: Option<String>,
+    },
 }
 
 /// Daemon messages after a client connects.
@@ -551,7 +628,8 @@ pub enum ServerMessage {
 mod tests {
     use super::{
         ClientMessage, Command, DaemonEvent, IpcError, ModelCheckStatus, PROTOCOL_VERSION,
-        ResponseBody, ServerMessage, SetupStatus, SoulReport, Status, TurnPhase, VoiceState,
+        ResponseBody, ServerMessage, SetupStatus, SoulReport, Status, TurnPhase, VoiceBackend,
+        VoiceState,
     };
 
     fn assert_round_trip<T>(value: &T)
@@ -582,6 +660,9 @@ mod tests {
             setup: None,
             detail: Some("booted in sleep".to_owned()),
             build: None,
+            backend: VoiceBackend::Local,
+            xai_signed_in: false,
+            xai_voice: "eve".to_owned(),
         }
     }
 
@@ -608,6 +689,14 @@ mod tests {
             id: 9,
             text: "Hello Softwake".to_owned(),
         });
+        let set_backend = ClientMessage::SetBackend {
+            id: 10,
+            backend: VoiceBackend::XaiS2s,
+            voice: Some("ara".to_owned()),
+        };
+        assert_round_trip(&set_backend);
+        let encoded = serde_json::to_string(&set_backend).expect("encode");
+        assert!(encoded.contains("\"backend\":\"xai-s2s\""));
     }
 
     #[test]
@@ -620,6 +709,9 @@ mod tests {
                 soul_ready: true,
                 capture_running: true,
                 detail: Some("sleep -> awake".to_owned()),
+                backend: VoiceBackend::XaiS2s,
+                xai_signed_in: true,
+                xai_voice: "eve".to_owned(),
             },
             DaemonEvent::AudioLevel {
                 rms: 0.25,
@@ -715,5 +807,8 @@ mod tests {
         assert!(decoded.detail.is_none());
         assert!(decoded.setup.is_none());
         assert!(!decoded.mic_muted);
+        assert_eq!(decoded.backend, VoiceBackend::Local);
+        assert!(!decoded.xai_signed_in);
+        assert_eq!(decoded.xai_voice, "eve");
     }
 }

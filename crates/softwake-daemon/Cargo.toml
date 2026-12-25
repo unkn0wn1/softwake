@@ -31,6 +31,9 @@ flate2 = { version = "1", optional = true }
 tar = { version = "0.4", optional = true }
 zip = { version = "2", default-features = false, features = ["deflate"], optional = true }
 
+[dev-dependencies]
+serde_json.workspace = true
+
 [features]
 default = []
 # Real sherpa-onnx VAD, KWS, Moonshine/Parakeet STT, and Kokoro-82M TTS.
@@ -50,8 +53,16 @@ setup-download = [
     "dep:tar",
     "dep:zip",
 ]
-# Full Phase-1 local voice bundle shipped in release installers.
-local-full = ["sherpa-local", "smart-turn", "cpal-native", "setup-download"]
+# Swappable xAI OAuth + grok-voice-latest realtime WebSocket S2S backend.
+xai-s2s = ["softwake-voice/xai-s2s"]
+# Full Phase-1 local voice bundle + swappable xAI S2S shipped in release installers.
+local-full = [
+    "sherpa-local",
+    "smart-turn",
+    "cpal-native",
+    "setup-download",
+    "xai-s2s",
+]
 
 [lints]
 workspace = true

@@ -17,14 +17,20 @@ pub mod audio_loop;
 pub mod audio_sink;
 pub mod cli;
 pub mod doctor;
+pub mod s2s_bridge;
 pub mod serve;
 pub mod setup;
 pub mod supervisor;
 pub mod worker;
 
-pub use audio_sink::{ActiveCancel, AudioControl, DirectPlaybackSink, PlaybackAudioSink};
+pub use audio_sink::{
+    ActiveCancel, AudioControl, AwakeAudioMode, DirectPlaybackSink, PlaybackAudioSink,
+};
 pub use cli::execute;
 pub use doctor::{DoctorOptions, DoctorReport, format_doctor_report, run_doctor};
+pub use s2s_bridge::{
+    LiveS2sProvider, S2sBridgeEvent, S2sBridgeHandle, S2sProvider, S2sSessionConfig,
+};
 pub use serve::{ServeError, ServeOptions, run as run_serve, serve_with_handle};
 pub use setup::{
     AssetArchiveFormat, DEFAULT_LLM_URL, OrtArchiveSpec, PlannedAsset, SetupError, SetupOptions,

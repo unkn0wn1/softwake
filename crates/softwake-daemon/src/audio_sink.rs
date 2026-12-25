@@ -9,6 +9,16 @@ use softwake_ipc::TurnPhase;
 use softwake_state::VoiceState;
 use softwake_voice::{AudioSink, CancelToken, VoiceError};
 
+/// How `audio_loop` routes AEC-cleaned 16 kHz microphone frames while `Awake`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AwakeAudioMode {
+    /// Buffer speech locally and finalize utterances via `TurnDetector` (local backend).
+    #[default]
+    Utterance,
+    /// Batch AEC-cleaned 16 kHz `i16` frames and `try_send` continuously to the S2S bridge.
+    ContinuousStream,
+}
+
 /// Bounded control messages sent into the real-time audio/DSP thread.
 #[derive(Debug)]
 pub enum AudioControl {
@@ -26,6 +36,10 @@ pub enum AudioControl {
     SetVoiceState(VoiceState),
     /// Mirror the supervisor's active [`TurnPhase`] onto the audio loop.
     SetTurnPhase(TurnPhase),
+    /// Switch between local utterance buffering and continuous S2S mic streaming.
+    SetAwakeAudioMode(AwakeAudioMode),
+    /// Attach or detach the bounded S2S outbound PCM16 mic stream sender.
+    SetStreamSender(Option<SyncSender<Vec<i16>>>),
     /// Update operator microphone mute state.
     SetMicMuted(bool),
     /// Enqueue synthesized 16 kHz mono `f32` TTS PCM tagged with `generation`.

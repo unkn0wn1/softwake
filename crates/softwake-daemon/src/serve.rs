@@ -13,14 +13,15 @@ use std::thread;
 use softwake_audio::{AudioDuplex, MockAudioDuplex, PlaybackControl};
 use softwake_ipc::{
     ClientMessage, Command, IpcStream, Listener, ResponseBody, ServerConnection, ServerMessage,
-    SocketError, connect_stream, resolve_socket_path,
+    SocketError, VoiceBackend, connect_stream, resolve_socket_path,
 };
 use softwake_soul::SoulDir;
 use softwake_state::CooldownConfig;
 use softwake_voice::{
     GpuBackend, LlamaServerConfig, LlamaServerManager, LlamaServerMode, LocalLlmClient,
     LocalLlmConfig, ManagedLlmBackend, MockLlm, MockStt, MockTts, TurnDetector,
-    VadSilenceTurnDetector, normalize_chat_completions_url,
+    VadSilenceTurnDetector, XAI_S2S_DEFAULT_SPEED, XAI_S2S_DEFAULT_VOICE, XAI_S2S_MODEL_DEFAULT,
+    normalize_chat_completions_url,
 };
 use softwake_wake::{
     EnergyFallbackVad, NullDetector, SleepGate, VadEngine, WakeDetector, softwake_data_dir,
@@ -70,6 +71,10 @@ pub struct ServeOptions {
     pub mock_audio: bool,
     /// Force mock STT/LLM/TTS engines (useful for offline UI testing).
     pub mock_voice: bool,
+    /// Active awake voice backend (`local` or `xai-s2s`).
+    pub backend: VoiceBackend,
+    /// Configured xAI S2S voice name (`eve`, `ara`, `leo`, `rex`, `sal`).
+    pub xai_voice: String,
 }
 
 impl ServeOptions {
@@ -96,6 +101,8 @@ impl ServeOptions {
             keep_llm_warm: false,
             mock_audio: false,
             mock_voice: false,
+            backend: VoiceBackend::Local,
+            xai_voice: XAI_S2S_DEFAULT_VOICE.to_owned(),
         }
     }
 }
@@ -232,6 +239,13 @@ fn handle_client(client_id: u64, stream: IpcStream, handle: &DaemonHandle) {
                 };
                 ServerMessage::Response { id, body }
             }
+            ClientMessage::SetBackend { id, backend, voice } => {
+                let body = match handle.set_backend(backend, voice) {
+                    Ok(status) => ResponseBody::ok(status),
+                    Err(error) => ResponseBody::Err { error },
+                };
+                ServerMessage::Response { id, body }
+            }
         };
 
         if writer_tx.send(response).is_err() {
@@ -362,6 +376,8 @@ fn build_production_daemon(options: &ServeOptions) -> ActorDaemon {
 
     tracing::info!(
         state = "sleep",
+        backend = %options.backend,
+        xai_voice = %options.xai_voice,
         audio = %audio_label,
         vad = %vad_label,
         kws = %kws_label,
@@ -379,6 +395,10 @@ fn build_production_daemon(options: &ServeOptions) -> ActorDaemon {
         data_dir: options.data_dir.clone(),
         llm_endpoint,
         cooldowns: CooldownConfig::default(),
+        backend: options.backend,
+        xai_voice: options.xai_voice.clone(),
+        xai_speed: XAI_S2S_DEFAULT_SPEED,
+        xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
     };
 
     ActorDaemon::spawn(
@@ -741,6 +761,10 @@ mod tests {
                 data_dir: data,
                 llm_endpoint: "http://127.0.0.1:8080".to_owned(),
                 cooldowns: CooldownConfig::default(),
+                backend: softwake_ipc::VoiceBackend::Local,
+                xai_voice: softwake_voice::XAI_S2S_DEFAULT_VOICE.to_owned(),
+                xai_speed: softwake_voice::XAI_S2S_DEFAULT_SPEED,
+                xai_model: softwake_voice::XAI_S2S_MODEL_DEFAULT.to_owned(),
             },
             duplex,
             playback_ctrl,
