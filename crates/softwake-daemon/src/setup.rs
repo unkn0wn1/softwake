@@ -14,6 +14,7 @@ use softwake_voice::models::{
     ModelKind as VoiceModelKind, ModelSpec as VoiceModelSpec, PARAKEET_TDT_0_6B_INT8,
     QWEN2_5_3B_INSTRUCT_Q4_K_M, QWEN3_4B_Q4_K_M, SMART_TURN_V3_2_CPU,
 };
+use softwake_voice::{ORT_REQUIRED_VERSION, managed_ort_dylib_path};
 use softwake_wake::{KWS_ZIPFORMER_MODEL, SILERO_VAD_MODEL, softwake_data_dir};
 
 const DEFAULT_SOUL_MD: &str = include_str!("../../../soul/soul.md");
@@ -80,6 +81,96 @@ impl SetupOptions {
     }
 }
 
+/// Extraction strategy for a downloadable setup asset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssetArchiveFormat {
+    /// Direct single-file download (no decompression).
+    RawFile,
+    /// `.tar.bz2` archive stripped of its single top-level directory.
+    TarBz2StripTop,
+    /// `.tgz` archive extracting a single shared library to `target_dir/<dest_filename>`.
+    TgzSingleLib {
+        /// Archive member suffix to match (e.g. `"lib/libonnxruntime.so.1.22.0"`).
+        member_suffix: &'static str,
+        /// Destination filename inside `target_dir` (e.g. `"libonnxruntime.so"`).
+        dest_filename: &'static str,
+    },
+    /// `.zip` archive extracting a single shared library to `target_dir/<dest_filename>`.
+    ZipSingleLib {
+        /// Archive member suffix to match (e.g. `"lib/onnxruntime.dll"`).
+        member_suffix: &'static str,
+        /// Destination filename inside `target_dir` (e.g. `"onnxruntime.dll"`).
+        dest_filename: &'static str,
+    },
+}
+
+/// Platform-specific Microsoft ONNX Runtime v1.22.0 archive metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrtArchiveSpec {
+    /// Official Microsoft GitHub Release URL.
+    pub url: &'static str,
+    /// Archive filename.
+    pub archive_filename: &'static str,
+    /// Extraction strategy for the shared library.
+    pub format: AssetArchiveFormat,
+}
+
+/// Resolve the official Microsoft ONNX Runtime v1.22.0 archive for `(os, arch)`.
+#[must_use]
+pub fn ort_archive_for_target(os: &str, arch: &str) -> Option<OrtArchiveSpec> {
+    match (os, arch) {
+        ("linux", "x86_64") => Some(OrtArchiveSpec {
+            url: "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-linux-x64-1.22.0.tgz",
+            archive_filename: "onnxruntime-linux-x64-1.22.0.tgz",
+            format: AssetArchiveFormat::TgzSingleLib {
+                member_suffix: "lib/libonnxruntime.so.1.22.0",
+                dest_filename: "libonnxruntime.so",
+            },
+        }),
+        ("linux", "aarch64") => Some(OrtArchiveSpec {
+            url: "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-linux-aarch64-1.22.0.tgz",
+            archive_filename: "onnxruntime-linux-aarch64-1.22.0.tgz",
+            format: AssetArchiveFormat::TgzSingleLib {
+                member_suffix: "lib/libonnxruntime.so.1.22.0",
+                dest_filename: "libonnxruntime.so",
+            },
+        }),
+        ("macos", "aarch64") => Some(OrtArchiveSpec {
+            url: "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-osx-arm64-1.22.0.tgz",
+            archive_filename: "onnxruntime-osx-arm64-1.22.0.tgz",
+            format: AssetArchiveFormat::TgzSingleLib {
+                member_suffix: "lib/libonnxruntime.1.22.0.dylib",
+                dest_filename: "libonnxruntime.dylib",
+            },
+        }),
+        ("macos", "x86_64") => Some(OrtArchiveSpec {
+            url: "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-osx-x86_64-1.22.0.tgz",
+            archive_filename: "onnxruntime-osx-x86_64-1.22.0.tgz",
+            format: AssetArchiveFormat::TgzSingleLib {
+                member_suffix: "lib/libonnxruntime.1.22.0.dylib",
+                dest_filename: "libonnxruntime.dylib",
+            },
+        }),
+        ("windows", "x86_64") => Some(OrtArchiveSpec {
+            url: "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-win-x64-1.22.0.zip",
+            archive_filename: "onnxruntime-win-x64-1.22.0.zip",
+            format: AssetArchiveFormat::ZipSingleLib {
+                member_suffix: "lib/onnxruntime.dll",
+                dest_filename: "onnxruntime.dll",
+            },
+        }),
+        ("windows", "aarch64") => Some(OrtArchiveSpec {
+            url: "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-win-arm64-1.22.0.zip",
+            archive_filename: "onnxruntime-win-arm64-1.22.0.zip",
+            format: AssetArchiveFormat::ZipSingleLib {
+                member_suffix: "lib/onnxruntime.dll",
+                dest_filename: "onnxruntime.dll",
+            },
+        }),
+        _ => None,
+    }
+}
+
 /// Downloadable asset descriptor unifying `softwake-wake` and `softwake-voice` manifests.
 #[derive(Debug, Clone)]
 pub struct PlannedAsset {
@@ -99,6 +190,8 @@ pub struct PlannedAsset {
     pub installed: bool,
     /// Whether this asset is a `.tar.bz2` archive requiring extraction.
     pub is_tar_bz2: bool,
+    /// Archive / extraction format for this asset.
+    pub archive_format: AssetArchiveFormat,
 }
 
 /// Outcome returned by [`run_setup`].
@@ -425,6 +518,7 @@ pub fn plan_assets(options: &SetupOptions) -> Vec<PlannedAsset> {
             filename: SILERO_VAD_MODEL.archive_filename.to_owned(),
             installed: SILERO_VAD_MODEL.is_installed(data),
             is_tar_bz2: false,
+            archive_format: AssetArchiveFormat::RawFile,
         },
         PlannedAsset {
             id: KWS_ZIPFORMER_MODEL.id.to_owned(),
@@ -435,11 +529,28 @@ pub fn plan_assets(options: &SetupOptions) -> Vec<PlannedAsset> {
             filename: KWS_ZIPFORMER_MODEL.archive_filename.to_owned(),
             installed: KWS_ZIPFORMER_MODEL.is_installed(data),
             is_tar_bz2: true,
+            archive_format: AssetArchiveFormat::TarBz2StripTop,
         },
         plan_voice_asset(data, &SMART_TURN_V3_2_CPU, "turn"),
-        plan_voice_asset(data, options.stt.model_spec(), "stt"),
-        plan_voice_asset(data, &KOKORO_EN_V0_19, "tts"),
     ];
+
+    if let Some(ort_spec) = ort_archive_for_target(std::env::consts::OS, std::env::consts::ARCH) {
+        let managed_path = managed_ort_dylib_path(data);
+        assets.push(PlannedAsset {
+            id: format!("onnxruntime-{ORT_REQUIRED_VERSION}"),
+            name: format!("ONNX Runtime v{ORT_REQUIRED_VERSION} (Smart Turn)"),
+            stage: "ort".to_owned(),
+            target_dir: data.join("lib"),
+            download_url: ort_spec.url.to_owned(),
+            filename: ort_spec.archive_filename.to_owned(),
+            installed: managed_path.is_file(),
+            is_tar_bz2: false,
+            archive_format: ort_spec.format,
+        });
+    }
+
+    assets.push(plan_voice_asset(data, options.stt.model_spec(), "stt"));
+    assets.push(plan_voice_asset(data, &KOKORO_EN_V0_19, "tts"));
 
     if options.include_llm {
         assets.push(plan_voice_asset(data, &QWEN2_5_3B_INSTRUCT_Q4_K_M, "llm"));
@@ -471,6 +582,11 @@ fn plan_voice_asset(data_dir: &Path, spec: &VoiceModelSpec, stage: &str) -> Plan
         download_url: spec.download_url.to_owned(),
         filename,
         is_tar_bz2,
+        archive_format: if is_tar_bz2 {
+            AssetArchiveFormat::TarBz2StripTop
+        } else {
+            AssetArchiveFormat::RawFile
+        },
     }
 }
 
@@ -585,36 +701,67 @@ pub fn format_setup_report(report: &SetupReport, dry_run: bool) -> String {
                 asset.name,
                 asset.target_dir.display()
             );
-            if asset.is_tar_bz2 {
-                let _ = writeln!(
-                    out,
-                    "    # Linux/macOS:\n    mkdir -p \"{dir}\" && curl -fL \"{url}\" | tar -xjf - --strip-components=1 -C \"{dir}\"",
-                    dir = asset.target_dir.display(),
-                    url = asset.download_url,
-                );
-                let _ = writeln!(
-                    out,
-                    "    # Windows PowerShell:\n    New-Item -ItemType Directory -Force \"{dir}\" | Out-Null; Invoke-WebRequest -Uri \"{url}\" -OutFile \"$env:TEMP\\{file}\"; tar -xjf \"$env:TEMP\\{file}\" --strip-components=1 -C \"{dir}\"",
-                    dir = asset.target_dir.display(),
-                    url = asset.download_url,
-                    file = asset.filename,
-                );
-            } else {
-                let target_file = asset.target_dir.join(&asset.filename);
-                let _ = writeln!(
-                    out,
-                    "    # Linux/macOS:\n    mkdir -p \"{dir}\" && curl -fL \"{url}\" -o \"{file}\"",
-                    dir = asset.target_dir.display(),
-                    url = asset.download_url,
-                    file = target_file.display(),
-                );
-                let _ = writeln!(
-                    out,
-                    "    # Windows PowerShell:\n    New-Item -ItemType Directory -Force \"{dir}\" | Out-Null; Invoke-WebRequest -Uri \"{url}\" -OutFile \"{file}\"",
-                    dir = asset.target_dir.display(),
-                    url = asset.download_url,
-                    file = target_file.display(),
-                );
+            match asset.archive_format {
+                AssetArchiveFormat::TarBz2StripTop => {
+                    let _ = writeln!(
+                        out,
+                        "    # Linux/macOS:\n    mkdir -p \"{dir}\" && curl -fL \"{url}\" | tar -xjf - --strip-components=1 -C \"{dir}\"",
+                        dir = asset.target_dir.display(),
+                        url = asset.download_url,
+                    );
+                    let _ = writeln!(
+                        out,
+                        "    # Windows PowerShell:\n    New-Item -ItemType Directory -Force \"{dir}\" | Out-Null; Invoke-WebRequest -Uri \"{url}\" -OutFile \"$env:TEMP\\{file}\"; tar -xjf \"$env:TEMP\\{file}\" --strip-components=1 -C \"{dir}\"",
+                        dir = asset.target_dir.display(),
+                        url = asset.download_url,
+                        file = asset.filename,
+                    );
+                }
+                AssetArchiveFormat::TgzSingleLib {
+                    member_suffix,
+                    dest_filename,
+                } => {
+                    let target_file = asset.target_dir.join(dest_filename);
+                    let _ = writeln!(
+                        out,
+                        "    # Linux/macOS:\n    mkdir -p \"{dir}\" && curl -fL \"{url}\" | tar -xzO --wildcards \"*/{member_suffix}\" > \"{dest}\"",
+                        dir = asset.target_dir.display(),
+                        url = asset.download_url,
+                        dest = target_file.display(),
+                    );
+                }
+                AssetArchiveFormat::ZipSingleLib {
+                    member_suffix,
+                    dest_filename,
+                } => {
+                    let target_file = asset.target_dir.join(dest_filename);
+                    let _ = writeln!(
+                        out,
+                        "    # Windows PowerShell:\n    New-Item -ItemType Directory -Force \"{dir}\" | Out-Null; Invoke-WebRequest -Uri \"{url}\" -OutFile \"$env:TEMP\\{file}\"; Expand-Archive -Force \"$env:TEMP\\{file}\" \"$env:TEMP\\ort-extract\"; Copy-Item \"$env:TEMP\\ort-extract\\*\\{member}\" \"{dest}\"",
+                        dir = asset.target_dir.display(),
+                        url = asset.download_url,
+                        file = asset.filename,
+                        member = member_suffix.replace('/', "\\"),
+                        dest = target_file.display(),
+                    );
+                }
+                AssetArchiveFormat::RawFile => {
+                    let target_file = asset.target_dir.join(&asset.filename);
+                    let _ = writeln!(
+                        out,
+                        "    # Linux/macOS:\n    mkdir -p \"{dir}\" && curl -fL \"{url}\" -o \"{file}\"",
+                        dir = asset.target_dir.display(),
+                        url = asset.download_url,
+                        file = target_file.display(),
+                    );
+                    let _ = writeln!(
+                        out,
+                        "    # Windows PowerShell:\n    New-Item -ItemType Directory -Force \"{dir}\" | Out-Null; Invoke-WebRequest -Uri \"{url}\" -OutFile \"{file}\"",
+                        dir = asset.target_dir.display(),
+                        url = asset.download_url,
+                        file = target_file.display(),
+                    );
+                }
             }
         }
     }
@@ -680,19 +827,46 @@ fn download_and_install(asset: &PlannedAsset) -> Result<(), SetupError> {
         })?;
     }
 
-    if asset.is_tar_bz2 {
-        let extract_res = extract_tar_bz2_strip_top(&part_path, &asset.target_dir);
-        let _ = fs::remove_file(&part_path);
-        extract_res.map_err(|detail| SetupError::Download {
-            model: asset.id.clone(),
-            detail,
-        })?;
-    } else {
-        let final_path = asset.target_dir.join(&asset.filename);
-        fs::rename(&part_path, &final_path).map_err(|source| SetupError::Io {
-            path: final_path,
-            source,
-        })?;
+    match asset.archive_format {
+        AssetArchiveFormat::TarBz2StripTop => {
+            let extract_res = extract_tar_bz2_strip_top(&part_path, &asset.target_dir);
+            let _ = fs::remove_file(&part_path);
+            extract_res.map_err(|detail| SetupError::Download {
+                model: asset.id.clone(),
+                detail,
+            })?;
+        }
+        AssetArchiveFormat::TgzSingleLib {
+            member_suffix,
+            dest_filename,
+        } => {
+            let final_path = asset.target_dir.join(dest_filename);
+            let extract_res = extract_tgz_single_file(&part_path, member_suffix, &final_path);
+            let _ = fs::remove_file(&part_path);
+            extract_res.map_err(|detail| SetupError::Download {
+                model: asset.id.clone(),
+                detail,
+            })?;
+        }
+        AssetArchiveFormat::ZipSingleLib {
+            member_suffix,
+            dest_filename,
+        } => {
+            let final_path = asset.target_dir.join(dest_filename);
+            let extract_res = extract_zip_single_file(&part_path, member_suffix, &final_path);
+            let _ = fs::remove_file(&part_path);
+            extract_res.map_err(|detail| SetupError::Download {
+                model: asset.id.clone(),
+                detail,
+            })?;
+        }
+        AssetArchiveFormat::RawFile => {
+            let final_path = asset.target_dir.join(&asset.filename);
+            fs::rename(&part_path, &final_path).map_err(|source| SetupError::Io {
+                path: final_path,
+                source,
+            })?;
+        }
     }
     eprintln!(
         "softwaked setup: installed {} -> {}",
@@ -700,6 +874,94 @@ fn download_and_install(asset: &PlannedAsset) -> Result<(), SetupError> {
         asset.target_dir.display()
     );
     Ok(())
+}
+
+#[cfg(feature = "setup-download")]
+fn extract_tgz_single_file(
+    archive_path: &Path,
+    member_suffix: &str,
+    dest_path: &Path,
+) -> Result<(), String> {
+    let file = fs::File::open(archive_path).map_err(|e| format!("open tgz archive: {e}"))?;
+    let decoder = flate2::read::GzDecoder::new(file);
+    let mut archive = tar::Archive::new(decoder);
+
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("read tgz entries: {e}"))?;
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|e| format!("tgz entry: {e}"))?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let rel = entry
+            .path()
+            .map_err(|e| format!("tgz entry path: {e}"))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel.ends_with(member_suffix) {
+            let tmp_path = dest_path.with_extension("tmp");
+            if let Some(parent) = dest_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+            }
+            let _ = fs::remove_file(&tmp_path);
+            entry
+                .unpack(&tmp_path)
+                .map_err(|e| format!("unpack {}: {e}", tmp_path.display()))?;
+            fs::rename(&tmp_path, dest_path)
+                .map_err(|e| format!("install {}: {e}", dest_path.display()))?;
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "expected member `*{member_suffix}` not found in {}",
+        archive_path.display()
+    ))
+}
+
+#[cfg(feature = "setup-download")]
+fn extract_zip_single_file(
+    archive_path: &Path,
+    member_suffix: &str,
+    dest_path: &Path,
+) -> Result<(), String> {
+    use std::io::{self, Write};
+
+    let file = fs::File::open(archive_path).map_err(|e| format!("open zip archive: {e}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("read zip archive: {e}"))?;
+
+    for idx in 0..archive.len() {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| format!("zip entry {idx}: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let normalized = entry.name().replace('\\', "/");
+        if normalized.ends_with(member_suffix) {
+            let tmp_path = dest_path.with_extension("tmp");
+            if let Some(parent) = dest_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+            }
+            {
+                let mut out = fs::File::create(&tmp_path)
+                    .map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
+                io::copy(&mut entry, &mut out)
+                    .map_err(|e| format!("extract {}: {e}", tmp_path.display()))?;
+                out.flush()
+                    .map_err(|e| format!("flush {}: {e}", tmp_path.display()))?;
+            }
+            fs::rename(&tmp_path, dest_path)
+                .map_err(|e| format!("install {}: {e}", dest_path.display()))?;
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "expected member `*{member_suffix}` not found in {}",
+        archive_path.display()
+    ))
 }
 
 #[cfg(feature = "setup-download")]
@@ -761,8 +1023,8 @@ mod tests {
     use softwake_soul::SoulDir;
 
     use super::{
-        DEFAULT_LLM_URL, SetupOptions, SttChoice, check_setup_status, ensure_default_soul_pack,
-        format_setup_report, run_setup,
+        AssetArchiveFormat, DEFAULT_LLM_URL, SetupOptions, SttChoice, check_setup_status,
+        ensure_default_soul_pack, format_setup_report, ort_archive_for_target, run_setup,
     };
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -790,6 +1052,57 @@ mod tests {
     }
 
     #[test]
+    fn ort_archive_selects_official_v1_22_0_release_per_target() {
+        let linux_x64 = ort_archive_for_target("linux", "x86_64").expect("linux x64");
+        assert_eq!(
+            linux_x64.url,
+            "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-linux-x64-1.22.0.tgz"
+        );
+        assert_eq!(
+            linux_x64.format,
+            AssetArchiveFormat::TgzSingleLib {
+                member_suffix: "lib/libonnxruntime.so.1.22.0",
+                dest_filename: "libonnxruntime.so",
+            }
+        );
+
+        let linux_arm = ort_archive_for_target("linux", "aarch64").expect("linux aarch64");
+        assert!(
+            linux_arm
+                .url
+                .ends_with("onnxruntime-linux-aarch64-1.22.0.tgz")
+        );
+
+        let mac_arm = ort_archive_for_target("macos", "aarch64").expect("macos arm64");
+        assert!(mac_arm.url.ends_with("onnxruntime-osx-arm64-1.22.0.tgz"));
+        assert_eq!(
+            mac_arm.format,
+            AssetArchiveFormat::TgzSingleLib {
+                member_suffix: "lib/libonnxruntime.1.22.0.dylib",
+                dest_filename: "libonnxruntime.dylib",
+            }
+        );
+
+        let mac_x64 = ort_archive_for_target("macos", "x86_64").expect("macos x64");
+        assert!(mac_x64.url.ends_with("onnxruntime-osx-x86_64-1.22.0.tgz"));
+
+        let win_x64 = ort_archive_for_target("windows", "x86_64").expect("win x64");
+        assert!(win_x64.url.ends_with("onnxruntime-win-x64-1.22.0.zip"));
+        assert_eq!(
+            win_x64.format,
+            AssetArchiveFormat::ZipSingleLib {
+                member_suffix: "lib/onnxruntime.dll",
+                dest_filename: "onnxruntime.dll",
+            }
+        );
+
+        let win_arm = ort_archive_for_target("windows", "aarch64").expect("win arm64");
+        assert!(win_arm.url.ends_with("onnxruntime-win-arm64-1.22.0.zip"));
+
+        assert!(ort_archive_for_target("freebsd", "riscv64").is_none());
+    }
+
+    #[test]
     fn dry_run_setup_reports_missing_models_and_manual_commands() {
         let root = temp_dir("dry");
         let opts = SetupOptions {
@@ -802,14 +1115,83 @@ mod tests {
         };
         let report = run_setup(&opts).expect("dry run");
         assert!(!report.status.ready);
-        assert_eq!(report.manual_assets.len(), 6);
+        let expected_assets =
+            if ort_archive_for_target(std::env::consts::OS, std::env::consts::ARCH).is_some() {
+                7
+            } else {
+                6
+            };
+        assert_eq!(report.manual_assets.len(), expected_assets);
         let text = format_setup_report(&report, true);
         assert!(text.contains("silero_vad.onnx"));
         assert!(text.contains("Invoke-WebRequest"));
         assert!(text.contains("Qwen2.5-3B-Instruct-Q4_K_M.gguf"));
+        if ort_archive_for_target(std::env::consts::OS, std::env::consts::ARCH).is_some() {
+            assert!(text.contains("ONNX Runtime v1.22.0"));
+            assert!(text.contains("microsoft/onnxruntime/releases/download/v1.22.0/"));
+        }
 
         let status = check_setup_status(&opts.soul_dir, &opts.data_dir, DEFAULT_LLM_URL);
         assert!(!status.ready);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "setup-download")]
+    #[test]
+    fn extract_tgz_and_zip_single_lib_extracts_nested_ort_binary() {
+        use std::io::Write;
+
+        let root = temp_dir("ort-extract");
+
+        // 1. Build a minimal .tgz matching Microsoft's Linux ORT archive layout.
+        let tgz_path = root.join("ort.tgz");
+        {
+            let file = fs::File::create(&tgz_path).expect("create tgz");
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(enc);
+            let payload = b"ELF-mock-ort-1.22.0";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(
+                    &mut header,
+                    "onnxruntime-linux-x64-1.22.0/lib/libonnxruntime.so.1.22.0",
+                    &payload[..],
+                )
+                .expect("append tgz");
+            builder
+                .into_inner()
+                .expect("finish tar")
+                .finish()
+                .expect("finish gz");
+        }
+        let so_dest = root.join("lib").join("libonnxruntime.so");
+        super::extract_tgz_single_file(&tgz_path, "lib/libonnxruntime.so.1.22.0", &so_dest)
+            .expect("extract tgz");
+        assert_eq!(fs::read(&so_dest).expect("read so"), b"ELF-mock-ort-1.22.0");
+
+        // 2. Build a minimal .zip matching Microsoft's Windows ORT archive layout.
+        let zip_path = root.join("ort.zip");
+        {
+            let file = fs::File::create(&zip_path).expect("create zip");
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            writer
+                .start_file("onnxruntime-win-x64-1.22.0/lib/onnxruntime.dll", options)
+                .expect("start zip file");
+            writer.write_all(b"MZ-mock-ort-1.22.0").expect("write zip");
+            writer.finish().expect("finish zip");
+        }
+        let dll_dest = root.join("lib").join("onnxruntime.dll");
+        super::extract_zip_single_file(&zip_path, "lib/onnxruntime.dll", &dll_dest)
+            .expect("extract zip");
+        assert_eq!(
+            fs::read(&dll_dest).expect("read dll"),
+            b"MZ-mock-ort-1.22.0"
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 }

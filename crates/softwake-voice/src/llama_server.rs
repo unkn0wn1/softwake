@@ -5,8 +5,12 @@
 //! Uses pure cross-platform Rust `std::process::Child` (`child.kill()` +
 //! `child.wait()`) with zero platform-specific `kill -KILL` calls and zero `unsafe`.
 
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +19,8 @@ use crate::llm::{
     ChatMessage, LlmBackend, LocalLlmClient, LocalLlmConfig, normalize_chat_completions_url,
 };
 use crate::traits::{CancelToken, VoiceError};
+
+const STDERR_TAIL_LINES: usize = 20;
 
 /// Hardware acceleration profile for a managed `llama-server` process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,13 +72,24 @@ pub struct LlamaServerConfig {
     pub port: u16,
     /// Context window length passed via `--ctx-size` (default `4096`).
     pub ctx_size: u32,
+    /// Number of parallel server slots passed via `--parallel` (default `1` for
+    /// single-user voice to minimize unified-memory KV cache allocation).
+    pub parallel: u32,
+    /// Flash attention mode passed via `--flash-attn` (default `Some("auto")`; `None` omits flag).
+    pub flash_attn: Option<String>,
+    /// Optional KV cache quantization type passed via `-ctk <type> -ctv <type>` (e.g. `"q8_0"`).
+    pub kv_cache_type: Option<String>,
+    /// Optional explicit backend device passed via `--device` (e.g. `"Vulkan0"`).
+    /// Defaults to `None` so Vulkan auto-selects across naming differences (`Vulkan` vs `Vulkan0`).
+    pub device: Option<String>,
     /// GPU acceleration mode (`Auto`, `Vulkan`, `Metal`, or `Cpu`).
     pub gpu_backend: GpuBackend,
     /// Number of GPU layers passed via `-ngl` when GPU-accelerated (default `99`).
     pub gpu_layers: u32,
     /// Optional CPU thread count passed via `-t`.
     pub threads: Option<u32>,
-    /// Maximum time to wait for `/health` to return HTTP 200 (default `30 s`).
+    /// Maximum time to wait for `/health` to return HTTP 200 (default `90 s` to
+    /// accommodate cold Intel Arc Vulkan shader compilation and GGUF loading).
     pub startup_timeout: Duration,
     /// Poll interval while waiting for `/health` (default `100 ms`).
     pub health_poll_interval: Duration,
@@ -90,10 +107,14 @@ impl LlamaServerConfig {
             host: "127.0.0.1".to_owned(),
             port: 8080,
             ctx_size: 4096,
+            parallel: 1,
+            flash_attn: Some("auto".to_owned()),
+            kv_cache_type: None,
+            device: None,
             gpu_backend: GpuBackend::Auto,
             gpu_layers: 99,
             threads: None,
-            startup_timeout: Duration::from_secs(30),
+            startup_timeout: Duration::from_secs(90),
             health_poll_interval: Duration::from_millis(100),
             extra_args: Vec::new(),
         }
@@ -117,9 +138,37 @@ impl LlamaServerConfig {
             self.model_path.to_string_lossy().into_owned(),
             "--ctx-size".to_owned(),
             self.ctx_size.to_string(),
+            "--parallel".to_owned(),
+            self.parallel.max(1).to_string(),
             "-ngl".to_owned(),
             ngl.to_string(),
         ];
+
+        if let Some(ref fa) = self.flash_attn {
+            let trimmed = fa.trim();
+            if !trimmed.is_empty() {
+                args.push("--flash-attn".to_owned());
+                args.push(trimmed.to_owned());
+            }
+        }
+
+        if let Some(ref kv) = self.kv_cache_type {
+            let trimmed = kv.trim();
+            if !trimmed.is_empty() {
+                args.push("-ctk".to_owned());
+                args.push(trimmed.to_owned());
+                args.push("-ctv".to_owned());
+                args.push(trimmed.to_owned());
+            }
+        }
+
+        if let Some(ref dev) = self.device {
+            let trimmed = dev.trim();
+            if !trimmed.is_empty() {
+                args.push("--device".to_owned());
+                args.push(trimmed.to_owned());
+            }
+        }
 
         if let Some(threads) = self.threads {
             args.push("-t".to_owned());
@@ -165,13 +214,20 @@ pub enum LlamaServerMode {
 pub struct LlamaServerManager {
     mode: LlamaServerMode,
     child: Option<Child>,
+    stderr_tail: Option<Arc<Mutex<VecDeque<String>>>>,
+    stderr_thread: Option<JoinHandle<()>>,
 }
 
 impl LlamaServerManager {
     /// Create a manager in either managed or external-endpoint mode.
     #[must_use]
     pub const fn new(mode: LlamaServerMode) -> Self {
-        Self { mode, child: None }
+        Self {
+            mode,
+            child: None,
+            stderr_tail: None,
+            stderr_thread: None,
+        }
     }
 
     /// Create a manager that owns a local `llama-server` child process.
@@ -246,18 +302,23 @@ impl LlamaServerManager {
         }
 
         let args = cfg.build_args();
+        let start = Instant::now();
         tracing::info!(
             binary = %cfg.binary_path.display(),
+            model = %cfg.model_path.display(),
             backend = ?cfg.gpu_backend.resolved(),
+            device = cfg.device.as_deref().unwrap_or("auto"),
+            ctx_size = cfg.ctx_size,
+            parallel = cfg.parallel.max(1),
             port = cfg.port,
             "starting managed llama-server"
         );
 
-        let child = Command::new(&cfg.binary_path)
+        let mut child = Command::new(&cfg.binary_path)
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|err| {
                 VoiceError::Server(format!(
@@ -265,12 +326,44 @@ impl LlamaServerManager {
                     cfg.binary_path.display()
                 ))
             })?;
+
+        let tail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
+        let stderr_thread = child.stderr.take().and_then(|stderr| {
+            let tail_ref = Arc::clone(&tail);
+            thread::Builder::new()
+                .name("softwaked-llama-stderr".to_owned())
+                .spawn(move || {
+                    let reader = BufReader::new(stderr);
+                    for line in reader.lines().map_while(Result::ok) {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        tracing::debug!(target: "llama_server", "{trimmed}");
+                        let mut guard = tail_ref.lock().unwrap_or_else(PoisonError::into_inner);
+                        if guard.len() >= STDERR_TAIL_LINES {
+                            guard.pop_front();
+                        }
+                        guard.push_back(trimmed.to_owned());
+                    }
+                })
+                .ok()
+        });
+
         self.child = Some(child);
+        self.stderr_tail = Some(tail);
+        self.stderr_thread = stderr_thread;
 
         if let Err(err) = self.wait_until_healthy(&cfg) {
             self.stop();
             return Err(err);
         }
+
+        tracing::info!(
+            startup_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            port = cfg.port,
+            "managed llama-server ready"
+        );
 
         Ok(cfg.chat_completions_url())
     }
@@ -284,11 +377,27 @@ impl LlamaServerManager {
             let _ = child.kill();
             let _ = child.wait();
         }
+        if let Some(thread) = self.stderr_thread.take() {
+            let _ = thread.join();
+        }
+        self.stderr_tail = None;
     }
 
     /// Alias for [`Self::stop`] called during synchronous `Sleep` teardown.
     pub fn shutdown(&mut self) {
         self.stop();
+    }
+
+    fn format_stderr_tail(&self) -> String {
+        let Some(ref tail) = self.stderr_tail else {
+            return String::new();
+        };
+        let guard = tail.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_empty() {
+            return String::new();
+        }
+        let joined: Vec<&str> = guard.iter().map(String::as_str).collect();
+        format!("; stderr tail:\n{}", joined.join("\n"))
     }
 
     fn wait_until_healthy(&mut self, cfg: &LlamaServerConfig) -> Result<(), VoiceError> {
@@ -303,8 +412,12 @@ impl LlamaServerManager {
             if let Some(child) = self.child.as_mut() {
                 if let Ok(Some(status)) = child.try_wait() {
                     self.child = None;
+                    if let Some(thread) = self.stderr_thread.take() {
+                        let _ = thread.join();
+                    }
+                    let tail = self.format_stderr_tail();
                     return Err(VoiceError::Server(format!(
-                        "llama-server exited prematurely during startup with status {status}"
+                        "llama-server exited prematurely during startup with status {status}{tail}"
                     )));
                 }
             }
@@ -314,8 +427,9 @@ impl LlamaServerManager {
             }
 
             if Instant::now() >= deadline {
+                let tail = self.format_stderr_tail();
                 return Err(VoiceError::Server(format!(
-                    "timed out after {:?} waiting for llama-server health at {health_url}",
+                    "timed out after {:?} waiting for llama-server health at {health_url}{tail}",
                     cfg.startup_timeout
                 )));
             }
@@ -417,6 +531,7 @@ mod tests {
         let model = PathBuf::from("/models/Qwen2.5-3B-Instruct-Q4_K_M.gguf");
 
         let mut vulkan_cfg = LlamaServerConfig::new(&model);
+        assert_eq!(vulkan_cfg.startup_timeout, Duration::from_secs(90));
         vulkan_cfg.port = 8091;
         vulkan_cfg.gpu_backend = GpuBackend::Vulkan;
         let vulkan_args = vulkan_cfg.build_args();
@@ -431,17 +546,34 @@ mod tests {
                 "/models/Qwen2.5-3B-Instruct-Q4_K_M.gguf",
                 "--ctx-size",
                 "4096",
+                "--parallel",
+                "1",
                 "-ngl",
                 "99",
+                "--flash-attn",
+                "auto",
             ]
         );
+
+        let mut tuned_cfg = LlamaServerConfig::new(&model);
+        tuned_cfg.gpu_backend = GpuBackend::Vulkan;
+        tuned_cfg.kv_cache_type = Some("q8_0".to_owned());
+        tuned_cfg.device = Some("Vulkan0".to_owned());
+        let tuned_args = tuned_cfg.build_args();
+        assert!(tuned_args.windows(2).any(|w| w == ["--parallel", "1"]));
+        assert!(tuned_args.windows(2).any(|w| w == ["--flash-attn", "auto"]));
+        assert!(tuned_args.windows(2).any(|w| w == ["-ctk", "q8_0"]));
+        assert!(tuned_args.windows(2).any(|w| w == ["-ctv", "q8_0"]));
+        assert!(tuned_args.windows(2).any(|w| w == ["--device", "Vulkan0"]));
 
         let mut metal_cfg = LlamaServerConfig::new(&model);
         metal_cfg.gpu_backend = GpuBackend::Metal;
         metal_cfg.gpu_layers = 64;
+        metal_cfg.flash_attn = None;
         let metal_args = metal_cfg.build_args();
         assert!(metal_args.windows(2).any(|w| w == ["-ngl", "64"]));
         assert!(metal_args.windows(2).any(|w| w == ["--ctx-size", "4096"]));
+        assert!(!metal_args.iter().any(|a| a == "--flash-attn"));
 
         let mut cpu_cfg = LlamaServerConfig::new(&model);
         cpu_cfg.gpu_backend = GpuBackend::Cpu;
@@ -488,5 +620,41 @@ mod tests {
         assert!(!probe_health_once(&agent, &health_url));
         assert!(probe_health_once(&agent, &health_url));
         handle.join().expect("server thread");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn premature_exit_surfaces_captured_stderr_tail_in_error() {
+        let tmp =
+            std::env::temp_dir().join(format!("softwake-llama-stderr-{}.gguf", std::process::id()));
+        std::fs::write(&tmp, b"stub").expect("write dummy model");
+
+        let script =
+            std::env::temp_dir().join(format!("softwake-fake-llama-{}.sh", std::process::id()));
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'ggml_vulkan: device init error' >&2\nexit 1\n",
+        )
+        .expect("write script");
+        let _ = std::process::Command::new("chmod")
+            .args(["+x", script.to_str().expect("utf8")])
+            .status();
+
+        let mut cfg = LlamaServerConfig::new(&tmp);
+        cfg.binary_path = script.clone();
+        cfg.startup_timeout = Duration::from_secs(5);
+
+        let mut manager = LlamaServerManager::managed(cfg);
+        let err = manager
+            .ensure_started()
+            .expect_err("failing server must return error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("ggml_vulkan: device init error"),
+            "expected stderr tail in error, got: {msg}"
+        );
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&script);
     }
 }

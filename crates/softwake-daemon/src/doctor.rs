@@ -14,6 +14,7 @@ use softwake_audio::{
 };
 use softwake_ipc::SetupStatus;
 use softwake_soul::SoulDir;
+use softwake_voice::{ORT_REQUIRED_VERSION, discover_ort_dylib, managed_ort_dylib_path};
 
 use crate::build_stamp;
 use crate::setup::{DEFAULT_LLM_URL, check_setup_status, detect_installed_gguf};
@@ -60,6 +61,10 @@ pub struct DoctorReport {
     pub aec3_detail: String,
     /// Soul pack and Phase-1 model installation status.
     pub setup: SetupStatus,
+    /// Discovered ONNX Runtime v1.22.x shared library path, if any.
+    pub ort_dylib_path: Option<PathBuf>,
+    /// Expected Softwake-managed ONNX Runtime path (`<data_dir>/lib/<filename>`).
+    pub ort_expected_path: PathBuf,
     /// Resolved `llama-server` path on `PATH`, if found.
     pub llama_server_path: Option<PathBuf>,
     /// Whether the configured LLM endpoint answered `/health` or `/v1/models`.
@@ -94,6 +99,8 @@ pub fn run_doctor(options: &DoctorOptions) -> DoctorReport {
     let audio_devices = list_audio_devices().map_err(|err| err.to_string());
     let (aec3_ok, aec3_detail) = run_aec3_self_check();
     let setup = check_setup_status(&options.soul_dir, &options.data_dir, &options.llm_url);
+    let ort_dylib_path = discover_ort_dylib(&options.data_dir);
+    let ort_expected_path = managed_ort_dylib_path(&options.data_dir);
     let llama_server_path = find_on_path(llama_server_binary_name());
     let (llm_reachable, llm_probe_detail) = probe_llm_endpoint(&options.llm_url);
     let gguf_hint_path = detect_installed_gguf(&options.data_dir).unwrap_or_else(|| {
@@ -112,6 +119,8 @@ pub fn run_doctor(options: &DoctorOptions) -> DoctorReport {
         aec3_ok,
         aec3_detail,
         setup,
+        ort_dylib_path,
+        ort_expected_path,
         llama_server_path,
         llm_reachable,
         llm_probe_detail,
@@ -230,6 +239,20 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
         }
     }
 
+    let _ = writeln!(out, "\n[ONNX Runtime (Smart Turn)]");
+    match &report.ort_dylib_path {
+        Some(path) => {
+            let _ = writeln!(out, "  OK    {}", path.display());
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "  MISS  {} (run `softwaked setup` to install v{ORT_REQUIRED_VERSION})",
+                report.ort_expected_path.display()
+            );
+        }
+    }
+
     let _ = writeln!(out, "\n[Local LLM / llama-server]");
     match &report.llama_server_path {
         Some(path) => {
@@ -252,8 +275,12 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
     let _ = writeln!(out, "\n[Intel Arc / Consumer Vulkan Quickstart]");
     let _ = writeln!(
         out,
-        "  llama-server --device Vulkan -ngl 99 --model \"{}\" --host 127.0.0.1 --port 8080 --ctx-size 4096",
+        "  llama-server -ngl 99 --parallel 1 --flash-attn auto --model \"{}\" --host 127.0.0.1 --port 8080 --ctx-size 4096",
         report.gguf_hint_path.display()
+    );
+    let _ = writeln!(
+        out,
+        "  (Run `llama-server --list-devices` to inspect GPUs, then pass `--device Vulkan0` or `softwaked serve --llama-device Vulkan0` if needed.)"
     );
     let _ = writeln!(
         out,
@@ -377,7 +404,10 @@ mod tests {
         assert!(!report.setup.ready);
         let text = format_doctor_report(&report);
         assert!(text.contains("WebRTC AEC3"));
-        assert!(text.contains("--device Vulkan -ngl 99"));
+        assert!(text.contains("[ONNX Runtime (Smart Turn)]"));
+        assert!(text.contains("--parallel 1 --flash-attn auto"));
+        assert!(text.contains("llama-server --list-devices"));
+        assert!(text.contains("--device Vulkan0"));
         assert!(text.contains("silero-vad") || text.contains("Silero VAD v5"));
     }
 }

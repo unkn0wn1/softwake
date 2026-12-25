@@ -11,7 +11,84 @@
 //! by `ort` (CPU execution provider, `intra_threads = 1`).
 
 use std::f32::consts::PI;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Required ONNX Runtime release version matching `ort = "=2.0.0-rc.10"` (`ORT_API_VERSION = 22`).
+pub const ORT_REQUIRED_VERSION: &str = "1.22.0";
+
+/// Platform shared library filename for dynamically loaded ONNX Runtime.
+#[must_use]
+pub const fn ort_dylib_filename() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "libonnxruntime.dylib"
+    } else if cfg!(target_os = "windows") {
+        "onnxruntime.dll"
+    } else {
+        "libonnxruntime.so"
+    }
+}
+
+/// Canonical Softwake-managed path for the ONNX Runtime v1.22.0 shared library.
+#[must_use]
+pub fn managed_ort_dylib_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("lib").join(ort_dylib_filename())
+}
+
+/// Locate a usable ONNX Runtime shared library in strict priority order:
+///
+/// 1. `ORT_DYLIB_PATH` environment variable (if non-empty and an existing file).
+/// 2. `<data_dir>/lib/<filename>` (Softwake-managed v1.22.0 install; takes
+///    precedence over older system/distro libraries).
+/// 3. `<data_dir>/turn/<filename>`.
+/// 4. `<exe_dir>/<filename>` and `<exe_dir>/lib/<filename>` (packaged releases).
+#[must_use]
+pub fn discover_ort_dylib(data_dir: &Path) -> Option<PathBuf> {
+    let env_override = std::env::var("ORT_DYLIB_PATH").ok();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    discover_ort_dylib_with(data_dir, env_override.as_deref(), exe_dir.as_deref())
+}
+
+fn discover_ort_dylib_with(
+    data_dir: &Path,
+    ort_env: Option<&str>,
+    exe_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(raw) = ort_env {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    let filename = ort_dylib_filename();
+    let managed = data_dir.join("lib").join(filename);
+    if managed.is_file() {
+        return Some(managed);
+    }
+
+    let turn_local = data_dir.join("turn").join(filename);
+    if turn_local.is_file() {
+        return Some(turn_local);
+    }
+
+    if let Some(dir) = exe_dir {
+        let beside_exe = dir.join(filename);
+        if beside_exe.is_file() {
+            return Some(beside_exe);
+        }
+        let exe_lib = dir.join("lib").join(filename);
+        if exe_lib.is_file() {
+            return Some(exe_lib);
+        }
+    }
+
+    None
+}
 
 /// Sample rate expected by Smart Turn v3.2 (16 kHz mono).
 pub const SMART_TURN_SAMPLE_RATE: usize = 16_000;
@@ -42,6 +119,9 @@ const FFT_N2: usize = 25; // 16 * 25 = 400
 pub struct SmartTurnConfig {
     /// Path to `smart-turn-v3.2-cpu.onnx`.
     pub model_path: PathBuf,
+    /// Optional explicit path to the ONNX Runtime v1.22.x shared library.
+    /// When `None`, [`discover_ort_dylib`] is queried before invoking `ort`.
+    pub ort_dylib_path: Option<PathBuf>,
     /// Probability threshold at or above which a turn is complete (default `0.5`).
     pub threshold: f32,
     /// ONNX Runtime intra-op CPU thread count (default `1`).
@@ -54,6 +134,7 @@ impl SmartTurnConfig {
     pub fn new(model_path: impl Into<PathBuf>) -> Self {
         Self {
             model_path: model_path.into(),
+            ort_dylib_path: None,
             threshold: SMART_TURN_DEFAULT_THRESHOLD,
             intra_threads: 1,
         }
@@ -363,14 +444,29 @@ fn build_whisper_mel_filterbank() -> Vec<f32> {
 
 #[cfg(feature = "smart-turn")]
 mod onnx {
+    use std::any::Any;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
     use ort::session::Session;
     use ort::value::Tensor;
 
     use crate::smart_turn::{
-        SmartTurnConfig, WHISPER_N_FRAMES, WHISPER_N_MELS, WhisperLogMelExtractor,
+        ORT_REQUIRED_VERSION, SmartTurnConfig, WHISPER_N_FRAMES, WHISPER_N_MELS,
+        WhisperLogMelExtractor, discover_ort_dylib, managed_ort_dylib_path, ort_dylib_filename,
     };
     use crate::traits::VoiceError;
     use crate::turn::{TurnDecision, TurnDetector};
+    use crate::xdg::softwake_data_dir;
+
+    fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
+        if let Some(s) = payload.downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "unexpected panic inside ONNX Runtime".to_owned()
+        }
+    }
 
     /// Pipecat Smart Turn v3.2 end-of-turn detector powered by ONNX Runtime (`ort`, CPU EP).
     pub struct SmartTurnOnnx {
@@ -383,10 +479,16 @@ mod onnx {
     impl SmartTurnOnnx {
         /// Load `smart-turn-v3.2-cpu.onnx` with CPU execution provider (`intra_threads = 1`).
         ///
+        /// Resolves the ONNX Runtime v1.22.x shared library via `config.ort_dylib_path` or
+        /// [`discover_ort_dylib`] before invoking `ort`, avoiding the process panic that
+        /// `ort = "=2.0.0-rc.10"` triggers when no compatible dylib is available.
+        ///
         /// # Errors
         ///
-        /// Returns [`VoiceError::ModelMissing`] if `config.model_path` does not exist,
-        /// or [`VoiceError::TurnDetection`] if ONNX Runtime fails to build the session.
+        /// Returns [`VoiceError::ModelMissing`] if `config.model_path` or the ONNX Runtime
+        /// shared library is absent, or [`VoiceError::TurnDetection`] if ONNX Runtime fails
+        /// to initialize or load the session (including version-mismatch panics caught by
+        /// `catch_unwind`).
         pub fn load(config: &SmartTurnConfig) -> Result<Self, VoiceError> {
             if !config.model_path.is_file() {
                 return Err(VoiceError::ModelMissing {
@@ -395,20 +497,79 @@ mod onnx {
                 });
             }
 
-            let threads = config.intra_threads.max(1);
-            let session = Session::builder()
-                .map_err(|err| VoiceError::TurnDetection(format!("ort builder failed: {err}")))?
-                .with_intra_threads(threads)
-                .map_err(|err| {
-                    VoiceError::TurnDetection(format!("ort intra_threads failed: {err}"))
+            let dylib_path = if let Some(path) = &config.ort_dylib_path {
+                if !path.is_file() {
+                    return Err(VoiceError::ModelMissing {
+                        path: path.clone(),
+                        detail: format!(
+                            "ONNX Runtime v{ORT_REQUIRED_VERSION} ({}) not found; run `softwaked setup`",
+                            ort_dylib_filename()
+                        ),
+                    });
+                }
+                path.clone()
+            } else {
+                let data_dir = softwake_data_dir();
+                discover_ort_dylib(&data_dir).ok_or_else(|| VoiceError::ModelMissing {
+                    path: managed_ort_dylib_path(&data_dir),
+                    detail: format!(
+                        "ONNX Runtime v{ORT_REQUIRED_VERSION} ({}) not found; run `softwaked setup` or set ORT_DYLIB_PATH",
+                        ort_dylib_filename()
+                    ),
                 })?
-                .commit_from_file(&config.model_path)
-                .map_err(|err| {
-                    VoiceError::TurnDetection(format!(
-                        "failed to load Smart Turn ONNX {}: {err}",
-                        config.model_path.display()
-                    ))
-                })?;
+            };
+
+            let dylib_str = dylib_path.to_string_lossy().into_owned();
+            let init_res = catch_unwind(AssertUnwindSafe(|| ort::init_from(&dylib_str).commit()));
+            match init_res {
+                Ok(Ok(_)) => {
+                    tracing::debug!(
+                        ort_dylib = %dylib_path.display(),
+                        "initialized ONNX Runtime for Smart Turn"
+                    );
+                }
+                Ok(Err(err)) => {
+                    return Err(VoiceError::TurnDetection(format!(
+                        "ort init from {} failed: {err}",
+                        dylib_path.display()
+                    )));
+                }
+                Err(payload) => {
+                    let msg = panic_payload_message(payload.as_ref());
+                    return Err(VoiceError::TurnDetection(format!(
+                        "ONNX Runtime v{ORT_REQUIRED_VERSION} failed to load from {}: {msg}",
+                        dylib_path.display()
+                    )));
+                }
+            }
+
+            let threads = config.intra_threads.max(1);
+            let model_path = &config.model_path;
+            let session_res = catch_unwind(AssertUnwindSafe(|| -> Result<Session, VoiceError> {
+                Session::builder()
+                    .map_err(|err| VoiceError::TurnDetection(format!("ort builder failed: {err}")))?
+                    .with_intra_threads(threads)
+                    .map_err(|err| {
+                        VoiceError::TurnDetection(format!("ort intra_threads failed: {err}"))
+                    })?
+                    .commit_from_file(model_path)
+                    .map_err(|err| {
+                        VoiceError::TurnDetection(format!(
+                            "failed to load Smart Turn ONNX {}: {err}",
+                            model_path.display()
+                        ))
+                    })
+            }));
+            let session = match session_res {
+                Ok(res) => res?,
+                Err(payload) => {
+                    let msg = panic_payload_message(payload.as_ref());
+                    return Err(VoiceError::TurnDetection(format!(
+                        "ONNX Runtime panicked while loading {}: {msg}",
+                        model_path.display()
+                    )));
+                }
+            };
 
             let input_name = session
                 .inputs
@@ -481,12 +642,109 @@ pub use onnx::SmartTurnOnnx;
 #[cfg(test)]
 mod tests {
     use std::f32::consts::PI;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        N_FREQ_BINS, SMART_TURN_FEATURE_LEN, SMART_TURN_WINDOW_SAMPLES, WHISPER_N_FFT,
-        WHISPER_N_FRAMES, WHISPER_N_MELS, WhisperLogMelExtractor, extract_whisper_log_mel_80x800,
-        prepare_smart_turn_window,
+        N_FREQ_BINS, ORT_REQUIRED_VERSION, SMART_TURN_FEATURE_LEN, SMART_TURN_WINDOW_SAMPLES,
+        WHISPER_N_FFT, WHISPER_N_FRAMES, WHISPER_N_MELS, WhisperLogMelExtractor,
+        discover_ort_dylib_with, extract_whisper_log_mel_80x800, managed_ort_dylib_path,
+        ort_dylib_filename, prepare_smart_turn_window,
     };
+
+    #[test]
+    fn discover_ort_dylib_follows_strict_priority_order() {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("softwake-ort-disc-{}-{n}", std::process::id()));
+        let data_dir = root.join("data");
+        let exe_dir = root.join("bin");
+        let env_file = root.join("override").join(ort_dylib_filename());
+        let lib_file = managed_ort_dylib_path(&data_dir);
+        let turn_file = data_dir.join("turn").join(ort_dylib_filename());
+        let exe_file = exe_dir.join(ort_dylib_filename());
+        let exe_lib_file = exe_dir.join("lib").join(ort_dylib_filename());
+
+        assert_eq!(ORT_REQUIRED_VERSION, "1.22.0");
+        assert_eq!(
+            discover_ort_dylib_with(&data_dir, None, Some(&exe_dir)),
+            None
+        );
+
+        // 5. <exe_dir>/lib/<filename>
+        fs::create_dir_all(exe_lib_file.parent().expect("parent")).expect("mkdir");
+        fs::write(&exe_lib_file, b"exe-lib").expect("write");
+        assert_eq!(
+            discover_ort_dylib_with(&data_dir, None, Some(&exe_dir)),
+            Some(exe_lib_file.clone())
+        );
+
+        // 4. <exe_dir>/<filename> beats <exe_dir>/lib/<filename>
+        fs::write(&exe_file, b"exe").expect("write");
+        assert_eq!(
+            discover_ort_dylib_with(&data_dir, None, Some(&exe_dir)),
+            Some(exe_file.clone())
+        );
+
+        // 3. <data_dir>/turn/<filename> beats <exe_dir>
+        fs::create_dir_all(turn_file.parent().expect("parent")).expect("mkdir");
+        fs::write(&turn_file, b"turn").expect("write");
+        assert_eq!(
+            discover_ort_dylib_with(&data_dir, None, Some(&exe_dir)),
+            Some(turn_file.clone())
+        );
+
+        // 2. <data_dir>/lib/<filename> beats <data_dir>/turn/<filename>
+        fs::create_dir_all(lib_file.parent().expect("parent")).expect("mkdir");
+        fs::write(&lib_file, b"managed").expect("write");
+        assert_eq!(
+            discover_ort_dylib_with(&data_dir, None, Some(&exe_dir)),
+            Some(lib_file.clone())
+        );
+
+        // Non-existent ORT_DYLIB_PATH falls through to <data_dir>/lib/<filename>
+        let missing_env = root.join("does-not-exist.so");
+        assert_eq!(
+            discover_ort_dylib_with(&data_dir, missing_env.to_str(), Some(&exe_dir)),
+            Some(lib_file.clone())
+        );
+
+        // 1. Existing ORT_DYLIB_PATH takes highest precedence
+        fs::create_dir_all(env_file.parent().expect("parent")).expect("mkdir");
+        fs::write(&env_file, b"env").expect("write");
+        assert_eq!(
+            discover_ort_dylib_with(&data_dir, env_file.to_str(), Some(&exe_dir)),
+            Some(env_file)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "smart-turn")]
+    #[test]
+    fn smart_turn_load_returns_model_missing_without_panicking_when_dylib_absent() {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("softwake-ort-missing-{}-{n}", std::process::id()));
+        fs::create_dir_all(&root).expect("mkdir");
+        let model_path = root.join("smart-turn-v3.2-cpu.onnx");
+        fs::write(&model_path, b"dummy").expect("write model");
+
+        let mut cfg = super::SmartTurnConfig::new(&model_path);
+        cfg.ort_dylib_path = Some(root.join("missing").join(ort_dylib_filename()));
+
+        let err = super::SmartTurnOnnx::load(&cfg)
+            .err()
+            .expect("missing dylib must return Err, not panic");
+        assert!(matches!(
+            err,
+            crate::traits::VoiceError::ModelMissing { .. }
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn prepare_window_front_pads_short_audio_and_front_truncates_long_audio() {

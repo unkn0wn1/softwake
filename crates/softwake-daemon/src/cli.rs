@@ -16,6 +16,8 @@ use std::time::Duration;
 use softwake_ipc::{Client, Command, DaemonEvent, ServerMessage, Status, resolve_socket_path};
 use softwake_soul::resolve_soul_dir;
 use softwake_state::{CooldownConfig, Machine};
+use softwake_voice::GpuBackend;
+use tracing_subscriber::EnvFilter;
 
 use crate::doctor::{DoctorOptions, format_doctor_report, run_doctor};
 use crate::serve::{self, ServeOptions};
@@ -36,6 +38,12 @@ enum CtlAction {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+struct ParsedCli {
+    verbosity: u8,
+    mode: Mode,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum Mode {
     Status,
     Help,
@@ -47,6 +55,10 @@ enum Mode {
         llm_model: Option<String>,
         llama_bin: Option<PathBuf>,
         gguf_path: Option<PathBuf>,
+        gpu_backend: Option<GpuBackend>,
+        ctx_size: Option<u32>,
+        llama_device: Option<String>,
+        keep_llm_warm: bool,
         mock_audio: bool,
         mock_voice: bool,
     },
@@ -68,23 +80,65 @@ enum Mode {
     },
 }
 
+fn default_log_directive(is_serve: bool, verbosity: u8) -> &'static str {
+    if is_serve {
+        match verbosity {
+            0 => "warn,softwake_daemon=info,softwake_voice=info",
+            1 => {
+                "info,softwake_daemon=debug,softwake_audio=debug,softwake_voice=debug,softwake_wake=debug"
+            }
+            _ => {
+                "debug,softwake_daemon=trace,softwake_audio=trace,softwake_voice=trace,softwake_wake=trace"
+            }
+        }
+    } else {
+        match verbosity {
+            0 => "warn",
+            1 => "info",
+            _ => "debug",
+        }
+    }
+}
+
+fn init_logging(is_serve: bool, verbosity: u8) {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(default_log_directive(is_serve, verbosity)));
+    let _ = tracing_subscriber::fmt()
+        .with_writer(io::stderr)
+        .with_env_filter(filter)
+        .try_init();
+}
+
 /// Entry point invoked by `main`.
 #[allow(clippy::too_many_lines)]
 pub fn execute<I>(args: I) -> ExitCode
 where
     I: IntoIterator<Item = String>,
 {
-    match parse_args(args) {
-        Ok(Mode::Status) => {
+    let parsed = match parse_args(args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("softwaked: {message}");
+            print_help();
+            return ExitCode::from(2);
+        }
+    };
+
+    if !matches!(parsed.mode, Mode::Help) {
+        init_logging(matches!(parsed.mode, Mode::Serve { .. }), parsed.verbosity);
+    }
+
+    match parsed.mode {
+        Mode::Status => {
             let machine = Machine::new(CooldownConfig::default());
             println!("softwaked state: {}", machine.state());
             ExitCode::SUCCESS
         }
-        Ok(Mode::Help) => {
+        Mode::Help => {
             print_help();
             ExitCode::SUCCESS
         }
-        Ok(Mode::Serve {
+        Mode::Serve {
             socket,
             soul_dir,
             data_dir,
@@ -92,9 +146,13 @@ where
             llm_model,
             llama_bin,
             gguf_path,
+            gpu_backend,
+            ctx_size,
+            llama_device,
+            keep_llm_warm,
             mock_audio,
             mock_voice,
-        }) => {
+        } => {
             let dir = match resolve_soul_dir(soul_dir.as_deref()) {
                 Ok(dir) => dir,
                 Err(error) => {
@@ -115,6 +173,16 @@ where
             }
             opts.llama_bin = llama_bin;
             opts.gguf_path = gguf_path;
+            if let Some(backend) = gpu_backend {
+                opts.gpu_backend = backend;
+            }
+            if let Some(ctx) = ctx_size {
+                opts.ctx_size = ctx;
+            }
+            if let Some(device) = llama_device {
+                opts.llama_device = Some(device);
+            }
+            opts.keep_llm_warm = keep_llm_warm;
             opts.mock_audio = mock_audio;
             opts.mock_voice = mock_voice;
 
@@ -126,13 +194,13 @@ where
                 }
             }
         }
-        Ok(Mode::Setup {
+        Mode::Setup {
             soul_dir,
             data_dir,
             stt,
             include_llm,
             dry_run,
-        }) => {
+        } => {
             let dir = match resolve_soul_dir(soul_dir.as_deref()) {
                 Ok(dir) => dir,
                 Err(error) => {
@@ -159,11 +227,11 @@ where
                 }
             }
         }
-        Ok(Mode::Doctor {
+        Mode::Doctor {
             soul_dir,
             data_dir,
             llm_url,
-        }) => {
+        } => {
             let dir = match resolve_soul_dir(soul_dir.as_deref()) {
                 Ok(dir) => dir,
                 Err(error) => {
@@ -187,12 +255,7 @@ where
             print!("{}", format_doctor_report(&report));
             ExitCode::SUCCESS
         }
-        Ok(Mode::Ctl { socket, action }) => run_ctl(socket.as_deref(), &action),
-        Err(message) => {
-            eprintln!("softwaked: {message}");
-            print_help();
-            ExitCode::from(2)
-        }
+        Mode::Ctl { socket, action } => run_ctl(socket.as_deref(), &action),
     }
 }
 
@@ -340,31 +403,62 @@ fn format_status(status: &Status) -> String {
     }
 }
 
-fn parse_args<I>(args: I) -> Result<Mode, String>
+fn parse_verbose_flag(arg: &str) -> Option<u8> {
+    if arg == "--verbose" {
+        return Some(1);
+    }
+    if let Some(rest) = arg.strip_prefix('-') {
+        if !rest.is_empty() && rest.bytes().all(|b| b == b'v') {
+            return Some(u8::try_from(rest.len()).unwrap_or(u8::MAX));
+        }
+    }
+    None
+}
+
+fn parse_args<I>(args: I) -> Result<ParsedCli, String>
 where
     I: IntoIterator<Item = String>,
 {
     let mut iter = args.into_iter();
-    let Some(first) = iter.next() else {
-        return Ok(Mode::Status);
-    };
-    match first.as_str() {
-        "-h" | "--help" | "help" => Ok(Mode::Help),
-        "status" => {
-            if let Some(extra) = iter.next() {
-                return Err(format!("unexpected argument `{extra}`"));
-            }
-            Ok(Mode::Status)
+    let mut verbosity: u8 = 0;
+
+    let subcommand = loop {
+        let Some(next) = iter.next() else {
+            return Ok(ParsedCli {
+                verbosity,
+                mode: Mode::Status,
+            });
+        };
+        if let Some(inc) = parse_verbose_flag(&next) {
+            verbosity = verbosity.saturating_add(inc);
+            continue;
         }
-        "serve" => parse_serve(iter),
-        "setup" => parse_setup(iter),
-        "doctor" => parse_doctor(iter),
-        "ctl" => parse_ctl(iter),
-        other => Err(format!("unknown subcommand `{other}`")),
-    }
+        break next;
+    };
+
+    let mode = match subcommand.as_str() {
+        "-h" | "--help" | "help" => Mode::Help,
+        "status" => {
+            for extra in iter {
+                if let Some(inc) = parse_verbose_flag(&extra) {
+                    verbosity = verbosity.saturating_add(inc);
+                } else {
+                    return Err(format!("unexpected argument `{extra}`"));
+                }
+            }
+            Mode::Status
+        }
+        "serve" => parse_serve(iter, &mut verbosity)?,
+        "setup" => parse_setup(iter, &mut verbosity)?,
+        "doctor" => parse_doctor(iter, &mut verbosity)?,
+        "ctl" => parse_ctl(iter, &mut verbosity)?,
+        other => return Err(format!("unknown subcommand `{other}`")),
+    };
+
+    Ok(ParsedCli { verbosity, mode })
 }
 
-fn parse_serve<I>(mut iter: I) -> Result<Mode, String>
+fn parse_serve<I>(mut iter: I, verbosity: &mut u8) -> Result<Mode, String>
 where
     I: Iterator<Item = String>,
 {
@@ -375,10 +469,18 @@ where
     let mut llm_model = None;
     let mut llama_bin = None;
     let mut gguf_path = None;
+    let mut gpu_backend = None;
+    let mut ctx_size = None;
+    let mut llama_device = None;
+    let mut keep_llm_warm = false;
     let mut mock_audio = false;
     let mut mock_voice = false;
 
     while let Some(arg) = iter.next() {
+        if let Some(inc) = parse_verbose_flag(&arg) {
+            *verbosity = verbosity.saturating_add(inc);
+            continue;
+        }
         match arg.as_str() {
             "-h" | "--help" => return Ok(Mode::Help),
             "--socket" => {
@@ -402,6 +504,34 @@ where
             "--gguf" => {
                 gguf_path = Some(PathBuf::from(next_value(&mut iter, "--gguf")?));
             }
+            "--gpu-backend" => {
+                let value = next_value(&mut iter, "--gpu-backend")?;
+                gpu_backend = Some(match value.to_ascii_lowercase().as_str() {
+                    "auto" => GpuBackend::Auto,
+                    "vulkan" => GpuBackend::Vulkan,
+                    "metal" => GpuBackend::Metal,
+                    "cpu" => GpuBackend::Cpu,
+                    _ => {
+                        return Err(format!(
+                            "unknown --gpu-backend value `{value}` (expected auto|vulkan|metal|cpu)"
+                        ));
+                    }
+                });
+            }
+            "--ctx-size" => {
+                let raw = next_value(&mut iter, "--ctx-size")?;
+                let parsed = raw.parse::<u32>().map_err(|_| {
+                    format!("invalid --ctx-size value `{raw}` (expected positive integer)")
+                })?;
+                if parsed == 0 {
+                    return Err("--ctx-size must be greater than 0".to_owned());
+                }
+                ctx_size = Some(parsed);
+            }
+            "--llama-device" => {
+                llama_device = Some(next_value(&mut iter, "--llama-device")?);
+            }
+            "--keep-llm-warm" => keep_llm_warm = true,
             "--mock-audio" => mock_audio = true,
             "--mock-voice" => mock_voice = true,
             other => return Err(format!("unknown serve flag `{other}`")),
@@ -415,12 +545,16 @@ where
         llm_model,
         llama_bin,
         gguf_path,
+        gpu_backend,
+        ctx_size,
+        llama_device,
+        keep_llm_warm,
         mock_audio,
         mock_voice,
     })
 }
 
-fn parse_setup<I>(mut iter: I) -> Result<Mode, String>
+fn parse_setup<I>(mut iter: I, verbosity: &mut u8) -> Result<Mode, String>
 where
     I: Iterator<Item = String>,
 {
@@ -431,6 +565,10 @@ where
     let mut dry_run = false;
 
     while let Some(arg) = iter.next() {
+        if let Some(inc) = parse_verbose_flag(&arg) {
+            *verbosity = verbosity.saturating_add(inc);
+            continue;
+        }
         match arg.as_str() {
             "-h" | "--help" => return Ok(Mode::Help),
             "--soul-dir" => {
@@ -466,7 +604,7 @@ where
     })
 }
 
-fn parse_doctor<I>(mut iter: I) -> Result<Mode, String>
+fn parse_doctor<I>(mut iter: I, verbosity: &mut u8) -> Result<Mode, String>
 where
     I: Iterator<Item = String>,
 {
@@ -475,6 +613,10 @@ where
     let mut llm_url = None;
 
     while let Some(arg) = iter.next() {
+        if let Some(inc) = parse_verbose_flag(&arg) {
+            *verbosity = verbosity.saturating_add(inc);
+            continue;
+        }
         match arg.as_str() {
             "-h" | "--help" => return Ok(Mode::Help),
             "--soul-dir" => {
@@ -496,13 +638,17 @@ where
     })
 }
 
-fn parse_ctl<I>(mut iter: I) -> Result<Mode, String>
+fn parse_ctl<I>(mut iter: I, verbosity: &mut u8) -> Result<Mode, String>
 where
     I: Iterator<Item = String>,
 {
     let mut socket = None;
     let mut action = None;
     while let Some(arg) = iter.next() {
+        if let Some(inc) = parse_verbose_flag(&arg) {
+            *verbosity = verbosity.saturating_add(inc);
+            continue;
+        }
         match arg.as_str() {
             "-h" | "--help" => return Ok(Mode::Help),
             "--socket" => {
@@ -554,14 +700,17 @@ fn print_help() {
 softwaked - Softwake Phase-1 local voice daemon
 
 USAGE:
-  softwaked [status]
-  softwaked serve [--socket <path>] [--soul-dir <dir>] [--data-dir <dir>]
+  softwaked [-v|-vv|--verbose] [status]
+  softwaked [-v|-vv|--verbose] serve [--socket <path>] [--soul-dir <dir>] [--data-dir <dir>]
                   [--llm-url <url>] [--llm-model <name>] [--llama-bin <path>]
-                  [--gguf <path>] [--mock-audio] [--mock-voice]
-  softwaked setup [--dry-run] [--with-llm] [--stt tiny|base|parakeet]
-                  [--soul-dir <dir>] [--data-dir <dir>]
-  softwaked doctor [--soul-dir <dir>] [--data-dir <dir>] [--llm-url <url>]
-  softwaked ctl [--socket <path>]
+                  [--gguf <path>] [--gpu-backend auto|vulkan|metal|cpu]
+                  [--ctx-size <n>] [--llama-device <name>] [--keep-llm-warm]
+                  [--mock-audio] [--mock-voice] [-v|-vv|--verbose]
+  softwaked [-v|-vv|--verbose] setup [--dry-run] [--with-llm] [--stt tiny|base|parakeet]
+                  [--soul-dir <dir>] [--data-dir <dir>] [-v|-vv|--verbose]
+  softwaked [-v|-vv|--verbose] doctor [--soul-dir <dir>] [--data-dir <dir>]
+                  [--llm-url <url>] [-v|-vv|--verbose]
+  softwaked [-v|-vv|--verbose] ctl [--socket <path>] [-v|-vv|--verbose]
                 <status|setup-status|wake|sleep|hibernate|resume|mute|unmute|reload-soul|say \"...\">
 "
     );
@@ -571,7 +720,9 @@ USAGE:
 mod tests {
     use std::path::PathBuf;
 
-    use super::{CtlAction, Mode, parse_args};
+    use softwake_voice::GpuBackend;
+
+    use super::{CtlAction, Mode, ParsedCli, default_log_directive, parse_args};
     use crate::setup::SttChoice;
 
     fn args(items: &[&str]) -> Vec<String> {
@@ -580,7 +731,13 @@ mod tests {
 
     #[test]
     fn parses_serve_setup_doctor_and_ctl_flags() {
-        assert_eq!(parse_args(args(&[])).expect("default"), Mode::Status);
+        assert_eq!(
+            parse_args(args(&[])).expect("default"),
+            ParsedCli {
+                verbosity: 0,
+                mode: Mode::Status,
+            }
+        );
 
         assert_eq!(
             parse_args(args(&[
@@ -591,40 +748,60 @@ mod tests {
                 "/tmp/soul",
                 "--llm-url",
                 "http://127.0.0.1:11434",
+                "--gpu-backend",
+                "vulkan",
+                "--ctx-size",
+                "8192",
+                "--llama-device",
+                "Vulkan0",
+                "--keep-llm-warm",
                 "--mock-audio",
             ]))
             .expect("serve"),
-            Mode::Serve {
-                socket: Some(PathBuf::from("/tmp/a.sock")),
-                soul_dir: Some(PathBuf::from("/tmp/soul")),
-                data_dir: None,
-                llm_url: Some("http://127.0.0.1:11434".to_owned()),
-                llm_model: None,
-                llama_bin: None,
-                gguf_path: None,
-                mock_audio: true,
-                mock_voice: false,
+            ParsedCli {
+                verbosity: 0,
+                mode: Mode::Serve {
+                    socket: Some(PathBuf::from("/tmp/a.sock")),
+                    soul_dir: Some(PathBuf::from("/tmp/soul")),
+                    data_dir: None,
+                    llm_url: Some("http://127.0.0.1:11434".to_owned()),
+                    llm_model: None,
+                    llama_bin: None,
+                    gguf_path: None,
+                    gpu_backend: Some(GpuBackend::Vulkan),
+                    ctx_size: Some(8192),
+                    llama_device: Some("Vulkan0".to_owned()),
+                    keep_llm_warm: true,
+                    mock_audio: true,
+                    mock_voice: false,
+                },
             }
         );
 
         assert_eq!(
             parse_args(args(&["setup", "--dry-run", "--with-llm", "--stt", "base"]))
                 .expect("setup"),
-            Mode::Setup {
-                soul_dir: None,
-                data_dir: None,
-                stt: SttChoice::MoonshineBase,
-                include_llm: true,
-                dry_run: true,
+            ParsedCli {
+                verbosity: 0,
+                mode: Mode::Setup {
+                    soul_dir: None,
+                    data_dir: None,
+                    stt: SttChoice::MoonshineBase,
+                    include_llm: true,
+                    dry_run: true,
+                },
             }
         );
 
         assert_eq!(
             parse_args(args(&["doctor", "--llm-url", "http://127.0.0.1:8080"])).expect("doctor"),
-            Mode::Doctor {
-                soul_dir: None,
-                data_dir: None,
-                llm_url: Some("http://127.0.0.1:8080".to_owned()),
+            ParsedCli {
+                verbosity: 0,
+                mode: Mode::Doctor {
+                    soul_dir: None,
+                    data_dir: None,
+                    llm_url: Some("http://127.0.0.1:8080".to_owned()),
+                },
             }
         );
 
@@ -638,14 +815,76 @@ mod tests {
                 "world"
             ]))
             .expect("ctl say"),
-            Mode::Ctl {
-                socket: Some(PathBuf::from("/tmp/a.sock")),
-                action: CtlAction::Say("hello world".to_owned()),
+            ParsedCli {
+                verbosity: 0,
+                mode: Mode::Ctl {
+                    socket: Some(PathBuf::from("/tmp/a.sock")),
+                    action: CtlAction::Say("hello world".to_owned()),
+                },
             }
         );
 
         assert!(parse_args(args(&["unknown"])).is_err());
         assert!(parse_args(args(&["ctl"])).is_err());
         assert!(parse_args(args(&["ctl", "say"])).is_err());
+        assert!(parse_args(args(&["serve", "--gpu-backend", "cuda"])).is_err());
+        assert!(parse_args(args(&["serve", "--ctx-size", "0"])).is_err());
+        assert!(parse_args(args(&["serve", "--ctx-size", "abc"])).is_err());
+    }
+
+    #[test]
+    fn parses_verbose_flags_before_and_after_subcommands() {
+        let before = parse_args(args(&["-v", "serve"])).expect("-v serve");
+        assert_eq!(before.verbosity, 1);
+        assert!(matches!(before.mode, Mode::Serve { .. }));
+
+        let after_long = parse_args(args(&["serve", "--verbose"])).expect("serve --verbose");
+        assert_eq!(after_long.verbosity, 1);
+
+        let double_after = parse_args(args(&["serve", "-vv"])).expect("serve -vv");
+        assert_eq!(double_after.verbosity, 2);
+
+        let combined = parse_args(args(&["-v", "serve", "--verbose", "-v"])).expect("combined");
+        assert_eq!(combined.verbosity, 3);
+
+        let setup_v = parse_args(args(&["setup", "-v", "--dry-run"])).expect("setup -v");
+        assert_eq!(setup_v.verbosity, 1);
+
+        let doctor_vv = parse_args(args(&["-vv", "doctor"])).expect("-vv doctor");
+        assert_eq!(doctor_vv.verbosity, 2);
+
+        let ctl_v = parse_args(args(&["ctl", "-v", "status"])).expect("ctl -v status");
+        assert_eq!(ctl_v.verbosity, 1);
+        assert_eq!(
+            ctl_v.mode,
+            Mode::Ctl {
+                socket: None,
+                action: CtlAction::Status,
+            }
+        );
+    }
+
+    #[test]
+    fn default_log_directives_match_serve_and_command_verbosity_levels() {
+        assert_eq!(
+            default_log_directive(true, 0),
+            "warn,softwake_daemon=info,softwake_voice=info"
+        );
+        assert_eq!(
+            default_log_directive(true, 1),
+            "info,softwake_daemon=debug,softwake_audio=debug,softwake_voice=debug,softwake_wake=debug"
+        );
+        assert_eq!(
+            default_log_directive(true, 2),
+            "debug,softwake_daemon=trace,softwake_audio=trace,softwake_voice=trace,softwake_wake=trace"
+        );
+        assert_eq!(
+            default_log_directive(true, 4),
+            "debug,softwake_daemon=trace,softwake_audio=trace,softwake_voice=trace,softwake_wake=trace"
+        );
+
+        assert_eq!(default_log_directive(false, 0), "warn");
+        assert_eq!(default_log_directive(false, 1), "info");
+        assert_eq!(default_log_directive(false, 2), "debug");
     }
 }

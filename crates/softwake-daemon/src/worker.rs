@@ -8,6 +8,7 @@
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use softwake_voice::{
     AudioSink, CancelToken, ConversationEngine, LlmBackend, LocalConversationEngine, SttEngine,
@@ -343,16 +344,18 @@ pub fn spawn_worker<E: DaemonConversationEngine>(
                         cancel,
                     } => {
                         let tx = &supervisor_tx;
+                        let mut metrics = TurnMetrics::start(turn_id);
                         let outcome = engine.run_audio_turn(
                             &pcm,
                             &system_prompt,
                             &cancel,
                             &mut audio_sink,
                             &mut |event| {
+                                metrics.on_event(&event);
                                 let _ = tx.send(SupervisorMsg::WorkerEvent { turn_id, event });
                             },
                         );
-                        report_turn_outcome(tx, turn_id, outcome);
+                        report_turn_outcome(tx, turn_id, &metrics, outcome);
                     }
                     WorkerCmd::RunTextTurn {
                         turn_id,
@@ -361,19 +364,26 @@ pub fn spawn_worker<E: DaemonConversationEngine>(
                         cancel,
                     } => {
                         let tx = &supervisor_tx;
+                        let mut metrics = TurnMetrics::start(turn_id);
                         let outcome = engine.run_text_turn(
                             &text,
                             &system_prompt,
                             &cancel,
                             &mut audio_sink,
                             &mut |event| {
+                                metrics.on_event(&event);
                                 let _ = tx.send(SupervisorMsg::WorkerEvent { turn_id, event });
                             },
                         );
-                        report_turn_outcome(tx, turn_id, outcome);
+                        report_turn_outcome(tx, turn_id, &metrics, outcome);
                     }
                     WorkerCmd::Shutdown { ack } => {
+                        let start = Instant::now();
                         engine.shutdown();
+                        tracing::debug!(
+                            elapsed_ms = elapsed_ms(start),
+                            "conversation worker engine shutdown complete"
+                        );
                         let _ = ack.send(());
                     }
                     WorkerCmd::Stop => {
@@ -386,23 +396,113 @@ pub fn spawn_worker<E: DaemonConversationEngine>(
         .expect("spawn softwaked-conv-worker thread")
 }
 
+struct TurnMetrics {
+    turn_id: u64,
+    started_at: Instant,
+    stt_done_at: Option<Instant>,
+    first_delta_logged: bool,
+}
+
+impl TurnMetrics {
+    fn start(turn_id: u64) -> Self {
+        Self {
+            turn_id,
+            started_at: Instant::now(),
+            stt_done_at: None,
+            first_delta_logged: false,
+        }
+    }
+
+    fn on_event(&mut self, event: &TurnEvent) {
+        match event {
+            TurnEvent::Transcript(text) => {
+                let stt_ms = elapsed_ms(self.started_at);
+                self.stt_done_at = Some(Instant::now());
+                tracing::info!(
+                    turn_id = self.turn_id,
+                    stt_ms,
+                    chars = text.chars().count(),
+                    "STT completed"
+                );
+                tracing::debug!(turn_id = self.turn_id, transcript = %text, "STT transcript");
+            }
+            TurnEvent::AssistantDelta(_) => {
+                if !self.first_delta_logged {
+                    self.first_delta_logged = true;
+                    let ttft_ms = elapsed_ms(self.stt_done_at.unwrap_or(self.started_at));
+                    tracing::info!(turn_id = self.turn_id, ttft_ms, "LLM first token");
+                }
+            }
+            TurnEvent::SpeakingStarted => {
+                let since_stt_ms = elapsed_ms(self.stt_done_at.unwrap_or(self.started_at));
+                let since_turn_ms = elapsed_ms(self.started_at);
+                tracing::info!(
+                    turn_id = self.turn_id,
+                    since_stt_ms,
+                    since_turn_ms,
+                    "TTS speaking started"
+                );
+            }
+            TurnEvent::TurnCompleted { full_reply } => {
+                let llm_ms = elapsed_ms(self.stt_done_at.unwrap_or(self.started_at));
+                let total_ms = elapsed_ms(self.started_at);
+                tracing::info!(
+                    turn_id = self.turn_id,
+                    llm_ms,
+                    total_ms,
+                    reply_chars = full_reply.chars().count(),
+                    "turn completed"
+                );
+            }
+            TurnEvent::TurnCancelled => {
+                tracing::info!(
+                    turn_id = self.turn_id,
+                    elapsed_ms = elapsed_ms(self.started_at),
+                    "turn cancelled"
+                );
+            }
+        }
+    }
+}
+
+fn elapsed_ms(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 fn report_turn_outcome(
     supervisor_tx: &SyncSender<SupervisorMsg>,
     turn_id: u64,
+    metrics: &TurnMetrics,
     outcome: Result<TurnOutcome, VoiceError>,
 ) {
     match outcome {
         Ok(TurnOutcome::Completed { .. } | TurnOutcome::Cancelled) => {}
         Ok(TurnOutcome::EmptyTranscript) => {
+            tracing::debug!(
+                turn_id,
+                stt_ms = elapsed_ms(metrics.started_at),
+                "STT returned empty transcript"
+            );
             let _ = supervisor_tx.send(SupervisorMsg::WorkerEmptyTranscript { turn_id });
         }
         Err(VoiceError::Cancelled) => {
+            tracing::info!(
+                turn_id,
+                elapsed_ms = elapsed_ms(metrics.started_at),
+                "turn cancelled"
+            );
             let _ = supervisor_tx.send(SupervisorMsg::WorkerEvent {
                 turn_id,
                 event: TurnEvent::TurnCancelled,
             });
         }
         Err(err) => {
+            tracing::warn!(
+                turn_id,
+                elapsed_ms = elapsed_ms(metrics.started_at),
+                error = %err,
+                "conversation turn error"
+            );
             let _ = supervisor_tx.send(SupervisorMsg::WorkerError {
                 turn_id,
                 message: err.to_string(),

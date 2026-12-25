@@ -505,6 +505,11 @@ impl SupervisorActor {
             }
             SupervisorMsg::WakePhrase { phrase, score } => {
                 self.advance_wall_clock();
+                tracing::info!(
+                    %phrase,
+                    score = format_args!("{score:.3}"),
+                    "KWS wake phrase detected"
+                );
                 match self.enter_awake(Some((phrase.clone(), score))) {
                     Ok(_) => {}
                     Err(err) => {
@@ -517,6 +522,11 @@ impl SupervisorActor {
             }
             SupervisorMsg::SleepPhrase { phrase, score } => {
                 self.advance_wall_clock();
+                tracing::info!(
+                    %phrase,
+                    score = format_args!("{score:.3}"),
+                    "KWS sleep phrase detected"
+                );
                 match self.apply_transition(
                     Command::Sleep,
                     StateEvent::SleepPhrase,
@@ -530,6 +540,11 @@ impl SupervisorActor {
             }
             SupervisorMsg::HibernatePhrase { phrase, score } => {
                 self.advance_wall_clock();
+                tracing::info!(
+                    %phrase,
+                    score = format_args!("{score:.3}"),
+                    "KWS hibernate phrase detected"
+                );
                 match self.apply_transition(
                     Command::Hibernate,
                     StateEvent::HibernatePhrase,
@@ -777,6 +792,7 @@ impl SupervisorActor {
                 Effect::ReleaseActingResources => {
                     // Synchronous teardown: cancel active turn, flush speaker, play local chime,
                     // wait for ConversationEngine::shutdown() (including any managed llama-server).
+                    let teardown_start = Instant::now();
                     self.active_cancel.cancel_current();
                     self.turn_seq = self.turn_seq.wrapping_add(1);
                     let (flush_tx, flush_rx) = mpsc::sync_channel(1);
@@ -811,6 +827,11 @@ impl SupervisorActor {
                     let _ = self
                         .audio_tx
                         .send(AudioControl::SetTurnPhase(TurnPhase::Idle));
+                    tracing::info!(
+                        target = %target_state,
+                        teardown_ms = u64::try_from(teardown_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        "synchronous sleep teardown complete"
+                    );
                 }
                 Effect::StopCapture => {
                     let (ack_tx, ack_rx) = mpsc::sync_channel(1);
