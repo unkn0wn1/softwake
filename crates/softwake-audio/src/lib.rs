@@ -15,14 +15,6 @@
 //!   media-player subprocesses.
 //! - [`MockAudioDuplex`] provides a deterministic lock-free test double.
 
-#[cfg(all(
-    feature = "cpal-native",
-    not(any(target_os = "windows", target_os = "macos"))
-))]
-extern crate cpal;
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-extern crate cpal_platform as cpal;
-
 mod aec;
 #[cfg(any(feature = "cpal-native", target_os = "windows", target_os = "macos"))]
 mod cpal_duplex;

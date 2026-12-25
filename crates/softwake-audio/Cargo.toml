@@ -18,10 +18,10 @@ ringbuf.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
-[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
-cpal_platform = { package = "cpal", version = "0.18" }
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+cpal.workspace = true
 
-[target.'cfg(not(any(target_os = "windows", target_os = "macos")))'.dependencies]
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
 cpal = { workspace = true, optional = true }
 
 [lints]

@@ -45,9 +45,9 @@ pub struct AudioDeviceInfo {
 /// to enumerate devices.
 #[cfg(any(feature = "cpal-native", target_os = "windows", target_os = "macos"))]
 pub fn list_audio_devices() -> Result<Vec<AudioDeviceInfo>, AudioError> {
-    use crate::cpal::traits::{DeviceTrait, HostTrait};
+    use cpal::traits::{DeviceTrait, HostTrait};
 
-    let host = crate::cpal::default_host();
+    let host = cpal::default_host();
     let default_in_id = host.default_input_device().and_then(|d| d.id().ok());
     let default_out_id = host.default_output_device().and_then(|d| d.id().ok());
 
@@ -90,10 +90,10 @@ pub fn list_audio_devices() -> Result<Vec<AudioDeviceInfo>, AudioError> {
             is_default_output,
             default_sample_rate_hz: default_cfg
                 .as_ref()
-                .map(crate::cpal::SupportedStreamConfig::sample_rate),
+                .map(cpal::SupportedStreamConfig::sample_rate),
             default_channels: default_cfg
                 .as_ref()
-                .map(crate::cpal::SupportedStreamConfig::channels),
+                .map(cpal::SupportedStreamConfig::channels),
         });
     }
 

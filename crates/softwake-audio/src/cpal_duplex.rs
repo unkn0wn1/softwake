@@ -13,8 +13,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use crate::cpal::{
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{
     Device, ErrorKind, FromSample, Host, InputCallbackInfo, OutputCallbackInfo, SampleFormat,
     SizedSample, Stream, StreamConfig,
 };
@@ -97,7 +97,7 @@ impl CpalDuplex {
     /// Returns [`AudioError`] if no matching device is available, the device
     /// sample format is unsupported, or stream creation fails.
     pub fn open(config: &CpalConfig) -> Result<Self, AudioError> {
-        let host = crate::cpal::default_host();
+        let host = cpal::default_host();
         let input_device = resolve_input_device(&host, config.input_device_id.as_deref())?;
         let output_device = resolve_output_device(&host, config.output_device_id.as_deref())?;
 
