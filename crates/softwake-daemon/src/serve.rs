@@ -13,7 +13,7 @@ use std::thread;
 use softwake_audio::{AudioDuplex, MockAudioDuplex, PlaybackControl};
 use softwake_ipc::{
     ClientMessage, Command, IpcStream, Listener, ResponseBody, ServerConnection, ServerMessage,
-    SocketError, resolve_socket_path,
+    SocketError, connect_stream, resolve_socket_path,
 };
 use softwake_soul::SoulDir;
 use softwake_state::CooldownConfig;
@@ -86,7 +86,8 @@ impl ServeOptions {
 }
 
 /// Bind the IPC socket, spawn the 3-thread actor daemon (booting strictly in
-/// `Sleep` with zero network I/O), and serve clients until stopped.
+/// `Sleep` with zero network I/O), install Ctrl-C / SIGTERM handlers, and serve
+/// clients until stopped.
 ///
 /// # Errors
 ///
@@ -98,8 +99,27 @@ pub fn run(options: &ServeOptions) -> Result<(), ServeError> {
 
     let daemon = build_production_daemon(options);
     let stop = Arc::new(AtomicBool::new(false));
-    let res = serve_with_handle(&listener, &daemon.handle(), &stop);
+    install_signal_handler(Arc::clone(&stop), path);
+    serve_until_stopped(listener, daemon, &stop)
+}
+
+fn install_signal_handler(stop: Arc<AtomicBool>, wake_path: PathBuf) {
+    if let Err(err) = ctrlc::set_handler(move || {
+        stop.store(true, Ordering::SeqCst);
+        let _ = connect_stream(&wake_path);
+    }) {
+        tracing::warn!(error = %err, "failed to install Ctrl-C / SIGTERM handler");
+    }
+}
+
+fn serve_until_stopped(
+    listener: Listener,
+    daemon: ActorDaemon,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), ServeError> {
+    let res = serve_with_handle(&listener, &daemon.handle(), stop);
     daemon.shutdown();
+    drop(listener);
     res
 }
 
@@ -117,17 +137,17 @@ pub fn serve_with_handle(
 ) -> Result<(), ServeError> {
     static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
         let stream = match listener.accept() {
             Ok(stream) => stream,
             Err(error) => {
-                if stop.load(Ordering::Relaxed) {
+                if stop.load(Ordering::Acquire) {
                     break;
                 }
                 return Err(ServeError::Socket(error));
             }
         };
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Acquire) {
             break;
         }
         let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
@@ -552,4 +572,115 @@ fn build_llm(options: &ServeOptions) -> (BoxLlm, String) {
         BoxLlm(Box::new(LocalLlmClient::new(cfg))),
         DEFAULT_LLM_URL.to_owned(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::thread;
+
+    use softwake_audio::MockAudioDuplex;
+    use softwake_ipc::{Client, Command, Listener, VoiceState, connect_stream};
+    use softwake_soul::SoulDir;
+    use softwake_state::CooldownConfig;
+    use softwake_voice::{
+        CancelToken, ChatMessage, LlmBackend, MockStt, MockTts, VadSilenceTurnDetector, VoiceError,
+    };
+    use softwake_wake::{EnergyFallbackVad, NullDetector, SleepGate};
+
+    use super::serve_until_stopped;
+    use crate::supervisor::{ActorDaemon, SupervisorConfig};
+    use crate::worker::LocalEngineAdapter;
+
+    struct ShutdownSpyLlm {
+        shutdowns: Arc<AtomicUsize>,
+    }
+
+    impl LlmBackend for ShutdownSpyLlm {
+        fn stream_chat(
+            &mut self,
+            _messages: &[ChatMessage],
+            _cancel: &CancelToken,
+            _on_delta: &mut dyn FnMut(&str),
+        ) -> Result<String, VoiceError> {
+            Ok("ok".to_owned())
+        }
+
+        fn shutdown(&mut self) {
+            self.shutdowns.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[test]
+    fn stop_flag_exits_serve_loop_runs_shutdown_and_cleans_up_socket() {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("softwake-serve-stop-{}-{n}", std::process::id()));
+        let soul = root.join("soul");
+        let data = root.join("data");
+        fs::create_dir_all(&soul).expect("mkdir soul");
+        fs::create_dir_all(&data).expect("mkdir data");
+        fs::write(soul.join("soul.md"), "Softwake.\n").expect("soul");
+        fs::write(soul.join("user.md"), "User.\n").expect("user");
+        fs::write(soul.join("rules.md"), "Rules.\n").expect("rules");
+        fs::write(soul.join("glossary.md"), "# empty\n").expect("glossary");
+        let socket_path = root.join("softwaked.sock");
+
+        let listener = Listener::bind(&socket_path).expect("bind");
+        let duplex = MockAudioDuplex::new();
+        let playback_ctrl = duplex.playback_control();
+        let sleep_gate = SleepGate::new(EnergyFallbackVad::default(), NullDetector);
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let engine = LocalEngineAdapter::new(
+            MockStt::with_fixed("hi"),
+            ShutdownSpyLlm {
+                shutdowns: Arc::clone(&shutdowns),
+            },
+            MockTts::new(1, 160),
+        );
+        let daemon = ActorDaemon::spawn(
+            SupervisorConfig {
+                soul_dir: SoulDir::new(soul),
+                data_dir: data,
+                llm_endpoint: "http://127.0.0.1:8080".to_owned(),
+                cooldowns: CooldownConfig::default(),
+            },
+            duplex,
+            playback_ctrl,
+            sleep_gate,
+            VadSilenceTurnDetector::default(),
+            engine,
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let server = thread::spawn(move || serve_until_stopped(listener, daemon, &stop_bg));
+
+        let mut client = Client::connect(&socket_path).expect("connect");
+        let status = client.call(Command::GetStatus).expect("status");
+        assert_eq!(status.state, VoiceState::Sleep);
+        drop(client);
+
+        // Mirror Ctrl-C / SIGTERM handler: flip stop and wake blocking accept().
+        stop.store(true, Ordering::SeqCst);
+        let _ = connect_stream(&socket_path);
+
+        server
+            .join()
+            .expect("serve thread join")
+            .expect("clean serve exit");
+        assert!(
+            shutdowns.load(Ordering::Acquire) >= 1,
+            "daemon.shutdown() must tear down conversation engine on stop"
+        );
+        assert!(
+            !socket_path.exists(),
+            "listener drop must remove socket / port file on exit"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

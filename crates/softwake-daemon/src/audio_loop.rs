@@ -126,7 +126,7 @@ where
     T: TurnDetector,
 {
     fn run(&mut self) {
-        loop {
+        'audio: loop {
             if !self.drain_controls() {
                 break;
             }
@@ -146,7 +146,7 @@ where
                             self.handle_clean_frame(&processed.frame.samples);
                             // Check for urgent control messages (flush/sleep) between frames.
                             if !self.drain_controls() {
-                                return;
+                                break 'audio;
                             }
                             if self.state == VoiceState::Hibernate || !self.duplex.is_running() {
                                 break;
