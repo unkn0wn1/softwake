@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Softwake</title>
+    <title>Softwake Controls</title>
     <link rel="stylesheet" href="app.css" />
   </head>
   <body>
@@ -17,6 +17,10 @@
       </header>
 
       <section class="card">
+        <div class="row">
+          <span class="label">Backend</span>
+          <span id="backend-value">…</span>
+        </div>
         <div class="row">
           <span class="label">Capture</span>
           <span id="capture-value">…</span>
@@ -46,6 +50,71 @@
         <button id="btn-resume" type="button">Resume</button>
         <button id="btn-mute" type="button">Mute Mic</button>
         <button id="btn-reload-soul" type="button">Reload Soul</button>
+      </section>
+
+      <section class="card">
+        <h2 class="section-title">HUD View</h2>
+        <div class="segmented">
+          <button id="btn-hud-mini" type="button">Mini-Bar</button>
+          <button id="btn-hud-full" type="button">Full HUD</button>
+          <button id="btn-hud-hide" type="button">Hide to Tray</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2 class="section-title">Voice Backend</h2>
+        <div class="field-grid">
+          <label class="field">
+            <span class="label">Awake Engine</span>
+            <select id="backend-select">
+              <option value="local">Local (STT + LLM + Kokoro)</option>
+              <option value="xai-s2s">xAI Realtime (grok-voice-latest)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="label">xAI Voice</span>
+            <select id="xai-voice-select">
+              <option value="eve">eve</option>
+              <option value="ara">ara</option>
+              <option value="rex">rex</option>
+              <option value="sal">sal</option>
+              <option value="leo">leo</option>
+            </select>
+          </label>
+        </div>
+        <div class="card-actions">
+          <button id="btn-apply-backend" class="btn-primary" type="button">
+            Apply Backend
+          </button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="row">
+          <h2 class="section-title">xAI Account</h2>
+          <span id="xai-auth-badge" class="badge badge-muted">Checking…</span>
+        </div>
+        <p id="xai-auth-detail" class="hint">
+          Local Sleep Gate always runs offline; xAI credentials are used only while Awake in <code>xai-s2s</code> mode.
+        </p>
+
+        <div id="xai-oauth-box" class="oauth-box" hidden>
+          <div class="oauth-code-row">
+            <span class="label">Verification Code</span>
+            <code id="xai-user-code" class="oauth-code">—</code>
+          </div>
+          <div class="oauth-actions">
+            <button id="btn-open-xai-url" class="btn-primary" type="button">
+              Open auth.x.ai
+            </button>
+            <span id="xai-oauth-status" class="hint">Waiting for authorization…</span>
+          </div>
+        </div>
+
+        <div class="card-actions">
+          <button id="btn-xai-signin" type="button">Sign in with xAI</button>
+          <button id="btn-xai-signout" type="button" disabled>Sign out</button>
+        </div>
       </section>
 
       <p id="error-banner" class="error" hidden></p>

@@ -1,4 +1,4 @@
-//! Softwake Phase-1 desktop shell: system tray, push-event HUD, and voice controls.
+//! Softwake desktop shell: system tray, glass Mini-Bar / Full HUD, and voice controls.
 //!
 //! All state transitions go through [`softwake_ipc`] to `softwaked`, and UI
 //! updates arrive via [`events::start_event_bridge`] push notifications
@@ -10,15 +10,66 @@ mod events;
 mod hud_pos;
 mod tray;
 
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
 use tauri::{
-    AppHandle, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, WebviewUrl,
+    WebviewWindowBuilder, WindowEvent,
 };
 
+pub(crate) use hud_pos::HudMode;
+use hud_pos::HudPosition;
+
 const HUD_MARGIN: f64 = 16.0;
+const MINI_WIDTH: f64 = 440.0;
+const MINI_HEIGHT: f64 = 64.0;
 const HUD_WIDTH: f64 = 360.0;
 const HUD_HEIGHT: f64 = 460.0;
+const MOVE_SAVE_DEBOUNCE: Duration = Duration::from_millis(200);
+const PROGRAMMATIC_MOVE_GUARD: Duration = Duration::from_millis(300);
+const MINIMIZED_COORD_THRESHOLD: i32 = -10_000;
 
-/// Open the Softwake tray, HUD capsule, and Settings window.
+struct HudRuntimeState {
+    mode: HudMode,
+    position: Option<(i32, i32)>,
+    visible: bool,
+    suppress_move_until: Option<Instant>,
+    last_move_save: Option<Instant>,
+}
+
+fn hud_state() -> &'static Mutex<HudRuntimeState> {
+    static STATE: OnceLock<Mutex<HudRuntimeState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        let loaded = hud_pos::load().unwrap_or_default();
+        Mutex::new(HudRuntimeState {
+            mode: loaded.mode,
+            position: loaded.x.zip(loaded.y),
+            visible: true,
+            suppress_move_until: None,
+            last_move_save: None,
+        })
+    })
+}
+
+const fn hud_dimensions(mode: HudMode) -> (f64, f64) {
+    match mode {
+        HudMode::Mini => (MINI_WIDTH, MINI_HEIGHT),
+        HudMode::Full => (HUD_WIDTH, HUD_HEIGHT),
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "logical screen coordinates fit well within i32"
+)]
+fn f64_to_i32(value: f64) -> i32 {
+    value
+        .round()
+        .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+}
+
+/// Open the Softwake tray, floating Glass Mini-Bar / Full HUD, and Controls window.
 ///
 /// # Panics
 ///
@@ -37,6 +88,16 @@ pub fn run() {
             commands::reload_soul,
             commands::show_settings,
             commands::app_build_info,
+            commands::get_hud_mode,
+            commands::set_hud_mode,
+            commands::hide_hud,
+            commands::show_hud,
+            commands::set_backend,
+            commands::xai_auth_status,
+            commands::xai_oauth_start,
+            commands::xai_oauth_poll,
+            commands::xai_oauth_sign_out,
+            commands::open_xai_verification_url,
         ])
         .setup(|app| {
             ensure_daemon::ensure_daemon_running();
@@ -52,31 +113,64 @@ pub fn run() {
                     let _ = window.hide();
                 }
                 WindowEvent::Focused(true) | WindowEvent::Moved(_) => {
-                    reassert_hud_placement(window.app_handle());
+                    assert_hud_on_top_if_visible(window.app_handle());
                 }
                 _ => {}
             },
-            "hud" => {
-                if matches!(event, WindowEvent::Focused(true) | WindowEvent::Moved(_)) {
-                    assert_hud_on_top(window.app_handle());
+            "hud" => match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    let _ = hide_hud_window(window.app_handle());
                 }
-            }
+                WindowEvent::Focused(true) => {
+                    assert_hud_on_top_if_visible(window.app_handle());
+                }
+                WindowEvent::Focused(false) => {
+                    flush_persisted_hud_state();
+                }
+                WindowEvent::Moved(pos) => {
+                    handle_hud_moved(window, *pos);
+                }
+                _ => {}
+            },
             _ => {}
         })
         .run(tauri::generate_context!())
         .expect("softwake-ui failed to start");
 }
 
-fn bottom_right_on(monitor: &tauri::Monitor, width: f64, height: f64) -> (f64, f64) {
-    let scale = monitor.scale_factor();
+fn monitor_work_area_logical(monitor: &tauri::Monitor) -> (f64, f64, f64, f64) {
+    let scale = monitor.scale_factor().max(0.5);
     let area = monitor.work_area();
-    let origin_x = f64::from(area.position.x) / scale;
-    let origin_y = f64::from(area.position.y) / scale;
-    let work_w = f64::from(area.size.width) / scale;
-    let work_h = f64::from(area.size.height) / scale;
     (
+        f64::from(area.position.x) / scale,
+        f64::from(area.position.y) / scale,
+        f64::from(area.size.width) / scale,
+        f64::from(area.size.height) / scale,
+    )
+}
+
+fn clamp_to_work_area(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    area: (f64, f64, f64, f64),
+) -> (f64, f64) {
+    let (area_x, area_y, area_w, area_h) = area;
+    let max_x = (area_x + area_w - width).max(area_x);
+    let max_y = (area_y + area_h - height).max(area_y);
+    (x.clamp(area_x, max_x), y.clamp(area_y, max_y))
+}
+
+fn bottom_right_on(monitor: &tauri::Monitor, width: f64, height: f64) -> (f64, f64) {
+    let (origin_x, origin_y, work_w, work_h) = monitor_work_area_logical(monitor);
+    clamp_to_work_area(
         origin_x + work_w - width - HUD_MARGIN,
         origin_y + work_h - height - HUD_MARGIN,
+        width,
+        height,
+        (origin_x, origin_y, work_w, work_h),
     )
 }
 
@@ -88,60 +182,326 @@ fn default_hud_position<R: tauri::Runtime>(
     if let Ok(Some(monitor)) = app.primary_monitor() {
         return bottom_right_on(&monitor, width, height);
     }
-    if let Ok(monitors) = app.available_monitors() {
-        if let Some(monitor) = monitors.first() {
-            return bottom_right_on(monitor, width, height);
-        }
+    if let Some(monitor) = app
+        .available_monitors()
+        .ok()
+        .and_then(|monitors| monitors.into_iter().next())
+    {
+        return bottom_right_on(&monitor, width, height);
     }
     (HUD_MARGIN * 4.0, HUD_MARGIN * 4.0)
 }
 
-pub(crate) fn assert_hud_on_top<R: tauri::Runtime>(app: &AppHandle<R>) {
+fn clamp_position_to_monitors<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> (f64, f64) {
+    let center_x = x + width * 0.5;
+    let center_y = y + height * 0.5;
+    if let Ok(monitors) = app.available_monitors() {
+        for monitor in &monitors {
+            let area = monitor_work_area_logical(monitor);
+            let (ax, ay, aw, ah) = area;
+            if center_x >= ax && center_x <= ax + aw && center_y >= ay && center_y <= ay + ah {
+                return clamp_to_work_area(x, y, width, height, area);
+            }
+        }
+    }
+    if let Ok(Some(monitor)) = app.primary_monitor() {
+        return clamp_to_work_area(x, y, width, height, monitor_work_area_logical(&monitor));
+    }
+    if let Some(monitor) = app
+        .available_monitors()
+        .ok()
+        .and_then(|monitors| monitors.into_iter().next())
+    {
+        return clamp_to_work_area(x, y, width, height, monitor_work_area_logical(&monitor));
+    }
+    (x.max(0.0), y.max(0.0))
+}
+
+pub(crate) fn current_hud_mode() -> HudMode {
+    hud_state()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .mode
+}
+
+pub(crate) fn assert_hud_on_top_if_visible<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let visible = hud_state()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .visible;
+    if !visible {
+        return;
+    }
     if let Some(window) = app.get_webview_window("hud") {
         let _ = window.set_always_on_top(true);
-        let _ = window.unminimize();
-        let _ = window.show();
+    }
+}
+
+fn persist_state(mode: HudMode, position: Option<(i32, i32)>) {
+    let (x, y) = match position {
+        Some((px, py)) => (Some(px), Some(py)),
+        None => (None, None),
+    };
+    let payload = HudPosition { x, y, mode };
+    if let Err(err) = hud_pos::save(&payload) {
+        eprintln!("softwake-ui: unable to persist hud-position.json: {err}");
+    }
+}
+
+fn flush_persisted_hud_state() {
+    let (mode, position) = {
+        let guard = hud_state().lock().unwrap_or_else(PoisonError::into_inner);
+        (guard.mode, guard.position)
+    };
+    persist_state(mode, position);
+}
+
+fn handle_hud_moved<R: tauri::Runtime>(window: &tauri::Window<R>, pos: PhysicalPosition<i32>) {
+    if hud_pos::is_wayland() {
+        return;
+    }
+    if pos.x <= MINIMIZED_COORD_THRESHOLD || pos.y <= MINIMIZED_COORD_THRESHOLD {
+        return;
+    }
+    if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+        return;
+    }
+
+    let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+    let lx = f64_to_i32(f64::from(pos.x) / scale);
+    let ly = f64_to_i32(f64::from(pos.y) / scale);
+
+    let now = Instant::now();
+    let to_save = {
+        let mut guard = hud_state().lock().unwrap_or_else(PoisonError::into_inner);
+        if !guard.visible {
+            return;
+        }
+        if guard.suppress_move_until.is_some_and(|until| now < until) {
+            return;
+        }
+        if lx == 0
+            && ly == 0
+            && guard
+                .position
+                .is_some_and(|(px, py)| px.abs() > 80 || py.abs() > 80)
+        {
+            return;
+        }
+        if guard.position == Some((lx, ly)) {
+            return;
+        }
+        guard.position = Some((lx, ly));
+        let should_save = guard
+            .last_move_save
+            .is_none_or(|last| now.duration_since(last) >= MOVE_SAVE_DEBOUNCE);
+        if should_save {
+            guard.last_move_save = Some(now);
+            Some((guard.mode, guard.position))
+        } else {
+            None
+        }
+    };
+
+    if let Some((mode, position)) = to_save {
+        persist_state(mode, position);
     }
 }
 
 fn open_hud<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
-    let (x, y) = match hud_pos::load() {
-        Some(pos) => (pos.x, pos.y),
-        None => default_hud_position(app, HUD_WIDTH, HUD_HEIGHT),
+    let (mode, saved_pos) = {
+        let guard = hud_state().lock().unwrap_or_else(PoisonError::into_inner);
+        (guard.mode, guard.position)
     };
-    let window = WebviewWindowBuilder::new(app, "hud", WebviewUrl::App("hud.html".into()))
+    let (width, height) = hud_dimensions(mode);
+    let wayland = hud_pos::is_wayland();
+
+    let mut builder = WebviewWindowBuilder::new(app, "hud", WebviewUrl::App("hud.html".into()))
         .title("Softwake")
-        .inner_size(HUD_WIDTH, HUD_HEIGHT)
+        .inner_size(width, height)
         .resizable(true)
         .decorations(false)
         .always_on_top(true)
         .skip_taskbar(true)
         .transparent(true)
         .visible(true)
-        .focused(false)
-        .position(x, y)
-        .build()?;
-    let _ = window.set_size(LogicalSize::new(HUD_WIDTH, HUD_HEIGHT));
-    let _ = window.set_position(LogicalPosition::new(x, y));
+        .focused(false);
+
+    let initial_pos = if wayland {
+        None
+    } else {
+        let (x, y) = match saved_pos {
+            Some((sx, sy)) => {
+                clamp_position_to_monitors(app, f64::from(sx), f64::from(sy), width, height)
+            }
+            None => default_hud_position(app, width, height),
+        };
+        builder = builder.position(x, y);
+        Some((x, y))
+    };
+
+    {
+        let mut guard = hud_state().lock().unwrap_or_else(PoisonError::into_inner);
+        guard.visible = true;
+        guard.suppress_move_until = Some(Instant::now() + PROGRAMMATIC_MOVE_GUARD);
+        if let Some((x, y)) = initial_pos {
+            guard.position = Some((f64_to_i32(x), f64_to_i32(y)));
+        }
+    }
+
+    let window = builder.build()?;
+    let _ = window.set_size(LogicalSize::new(width, height));
+    if let Some((x, y)) = initial_pos {
+        let _ = window.set_position(LogicalPosition::new(x, y));
+    }
     let _ = window.set_always_on_top(true);
     let _ = window.show();
     Ok(())
 }
 
-pub(crate) fn reassert_hud_placement<R: tauri::Runtime>(app: &AppHandle<R>) {
+pub(crate) fn apply_hud_mode<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    new_mode: HudMode,
+) -> Result<HudMode, String> {
+    let window = app
+        .get_webview_window("hud")
+        .ok_or_else(|| "HUD window is not available".to_owned())?;
+    let (old_mode, saved_pos) = {
+        let guard = hud_state().lock().unwrap_or_else(PoisonError::into_inner);
+        (guard.mode, guard.position)
+    };
+    let (old_w, old_h) = hud_dimensions(old_mode);
+    let (new_w, new_h) = hud_dimensions(new_mode);
+    let wayland = hud_pos::is_wayland();
+
+    let next_pos = if wayland {
+        saved_pos
+    } else {
+        let current_xy =
+            if window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false) {
+                window
+                    .outer_position()
+                    .ok()
+                    .filter(|p| p.x > MINIMIZED_COORD_THRESHOLD && p.y > MINIMIZED_COORD_THRESHOLD)
+                    .map(|p| {
+                        let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+                        (f64::from(p.x) / scale, f64::from(p.y) / scale)
+                    })
+            } else {
+                None
+            };
+        let (cur_x, cur_y) = current_xy
+            .or_else(|| saved_pos.map(|(sx, sy)| (f64::from(sx), f64::from(sy))))
+            .unwrap_or_else(|| default_hud_position(app, old_w, old_h));
+
+        let right = cur_x + old_w;
+        let bottom = cur_y + old_h;
+        let (clamped_x, clamped_y) =
+            clamp_position_to_monitors(app, right - new_w, bottom - new_h, new_w, new_h);
+        Some((f64_to_i32(clamped_x), f64_to_i32(clamped_y)))
+    };
+
+    {
+        let mut guard = hud_state().lock().unwrap_or_else(PoisonError::into_inner);
+        guard.mode = new_mode;
+        guard.position = next_pos;
+        guard.visible = true;
+        guard.suppress_move_until = Some(Instant::now() + PROGRAMMATIC_MOVE_GUARD);
+    }
+
+    let _ = window.set_size(LogicalSize::new(new_w, new_h));
+    if let Some((nx, ny)) = next_pos.filter(|_| !wayland) {
+        let _ = window.set_position(LogicalPosition::new(f64::from(nx), f64::from(ny)));
+    }
+    let _ = window.set_always_on_top(true);
+    let _ = window.unminimize();
+    let _ = window.show();
+
+    persist_state(new_mode, next_pos);
+    let _ = app.emit("softwake://hud-mode", new_mode.as_str());
+    Ok(new_mode)
+}
+
+pub(crate) fn hide_hud_window<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    let window = app
+        .get_webview_window("hud")
+        .ok_or_else(|| "HUD window is not available".to_owned())?;
+    let (mode, position) = {
+        let mut guard = hud_state().lock().unwrap_or_else(PoisonError::into_inner);
+        guard.visible = false;
+        (guard.mode, guard.position)
+    };
+    persist_state(mode, position);
+    window.hide().map_err(|err| err.to_string())?;
+    let _ = app.emit("softwake://hud-visibility", false);
+    Ok(())
+}
+
+pub(crate) fn show_hud_window<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    requested_mode: Option<HudMode>,
+) -> Result<(), String> {
+    if let Some(mode) = requested_mode {
+        apply_hud_mode(app, mode)?;
+        let _ = app.emit("softwake://hud-visibility", true);
+        return Ok(());
+    }
+
+    let window = app
+        .get_webview_window("hud")
+        .ok_or_else(|| "HUD window is not available".to_owned())?;
+    let (mode, saved_pos) = {
+        let mut guard = hud_state().lock().unwrap_or_else(PoisonError::into_inner);
+        guard.visible = true;
+        guard.suppress_move_until = Some(Instant::now() + PROGRAMMATIC_MOVE_GUARD);
+        (guard.mode, guard.position)
+    };
+    let (width, height) = hud_dimensions(mode);
+    let _ = window.set_size(LogicalSize::new(width, height));
+    if !hud_pos::is_wayland() {
+        let (x, y) = match saved_pos {
+            Some((sx, sy)) => {
+                clamp_position_to_monitors(app, f64::from(sx), f64::from(sy), width, height)
+            }
+            None => default_hud_position(app, width, height),
+        };
+        let _ = window.set_position(LogicalPosition::new(x, y));
+    }
+    let _ = window.set_always_on_top(true);
+    let _ = window.unminimize();
+    window.show().map_err(|err| err.to_string())?;
+    let _ = app.emit("softwake://hud-mode", mode.as_str());
+    let _ = app.emit("softwake://hud-visibility", true);
+    Ok(())
+}
+
+pub(crate) fn toggle_hud_from_tray<R: tauri::Runtime>(app: &AppHandle<R>) {
     let Some(window) = app.get_webview_window("hud") else {
         return;
     };
-    let (x, y) = match hud_pos::load() {
-        Some(pos) => (pos.x, pos.y),
-        None => default_hud_position(app, HUD_WIDTH, HUD_HEIGHT),
-    };
-    let _ = window.set_position(LogicalPosition::new(x, y));
-    assert_hud_on_top(app);
+    let currently_visible = {
+        let guard = hud_state().lock().unwrap_or_else(PoisonError::into_inner);
+        guard.visible
+    } && window.is_visible().unwrap_or(false)
+        && !window.is_minimized().unwrap_or(false);
+
+    if currently_visible {
+        let _ = hide_hud_window(app);
+    } else if show_hud_window(app, None).is_ok() {
+        let _ = window.set_focus();
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::clamp_to_work_area;
+
     const COMMANDS: &[&str] = &[
         "status",
         "setup_status",
@@ -154,6 +514,16 @@ mod tests {
         "reload_soul",
         "show_settings",
         "app_build_info",
+        "get_hud_mode",
+        "set_hud_mode",
+        "hide_hud",
+        "show_hud",
+        "set_backend",
+        "xai_auth_status",
+        "xai_oauth_start",
+        "xai_oauth_poll",
+        "xai_oauth_sign_out",
+        "open_xai_verification_url",
     ];
 
     const PERMISSIONS: &[&str] = &[
@@ -168,6 +538,16 @@ mod tests {
         "allow-reload-soul",
         "allow-show-settings",
         "allow-app-build-info",
+        "allow-get-hud-mode",
+        "allow-set-hud-mode",
+        "allow-hide-hud",
+        "allow-show-hud",
+        "allow-set-backend",
+        "allow-xai-auth-status",
+        "allow-xai-oauth-start",
+        "allow-xai-oauth-poll",
+        "allow-xai-oauth-sign-out",
+        "allow-open-xai-verification-url",
     ];
 
     #[test]
@@ -191,6 +571,19 @@ mod tests {
         assert!(
             capability.contains("\"hud\""),
             "capability missing hud window"
+        );
+    }
+
+    #[test]
+    fn clamps_hud_coordinates_inside_work_area() {
+        let area = (0.0, 0.0, 1920.0, 1040.0);
+        assert_eq!(
+            clamp_to_work_area(-50.0, 2000.0, 440.0, 64.0, area),
+            (0.0, 976.0)
+        );
+        assert_eq!(
+            clamp_to_work_area(1800.0, -10.0, 440.0, 64.0, area),
+            (1480.0, 0.0)
         );
     }
 }

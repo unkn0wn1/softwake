@@ -58,10 +58,10 @@ jobs:
       - name: Build workspace
         run: cargo build --workspace --all-targets
 
-      - name: Check local voice & native audio features (Linux)
+      - name: Check local voice, S2S, & native audio features (Linux)
         run: |
           cargo check -p softwake-wake --features sherpa-local
-          cargo check -p softwake-voice --features sherpa-local,smart-turn
+          cargo check -p softwake-voice --features sherpa-local,smart-turn,xai-s2s
           cargo check -p softwake-daemon --features local-full
 
   windows-check:
@@ -73,10 +73,14 @@ jobs:
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
-      - name: Check workspace and local-full daemon (Windows)
+      - name: Check workspace, UI clippy/tests, and local-full daemon (Windows)
         # Proves Windows MSVC builds cpal WASAPI + AEC3 + sherpa-onnx + ort Smart Turn
-        # and the Tauri 2 WebView2 UI cleanly.
+        # and the Tauri 2 WebView2 UI (including permissions-sync tests) cleanly.
         run: |
           cargo check --workspace
+          cargo clippy -p softwake-ui --all-targets -- -D warnings
+          cargo test -p softwake-ui
           cargo check -p softwake-daemon --features local-full

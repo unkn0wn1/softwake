@@ -1,6 +1,6 @@
 {
   "identifier": "default",
-  "description": "Phase-1 local voice controls and push events for the main and HUD windows.",
+  "description": "Local voice controls, Glass Mini-Bar HUD, xAI OAuth, and push events for the main and HUD windows.",
   "windows": [
     "main",
     "hud"
@@ -18,6 +18,16 @@
     "allow-send-text-turn",
     "allow-reload-soul",
     "allow-show-settings",
-    "allow-app-build-info"
+    "allow-app-build-info",
+    "allow-get-hud-mode",
+    "allow-set-hud-mode",
+    "allow-hide-hud",
+    "allow-show-hud",
+    "allow-set-backend",
+    "allow-xai-auth-status",
+    "allow-xai-oauth-start",
+    "allow-xai-oauth-poll",
+    "allow-xai-oauth-sign-out",
+    "allow-open-xai-verification-url"
   ]
 }

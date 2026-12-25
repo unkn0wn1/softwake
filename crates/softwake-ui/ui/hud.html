@@ -6,18 +6,137 @@
     <title>Softwake HUD</title>
     <link rel="stylesheet" href="hud.css" />
   </head>
-  <body>
-    <div id="hud" class="hud">
+  <body data-mode="mini">
+    <!-- Compact Frameless Glass Mini-Bar -->
+    <div id="mini-bar" class="mini-bar glass-surface" data-tauri-drag-region>
+      <div class="mini-grip" data-tauri-drag-region title="Drag Softwake bar" aria-hidden="true">
+        <svg viewBox="0 0 10 18" width="10" height="18" fill="currentColor">
+          <circle cx="2.5" cy="3.5" r="1.25" />
+          <circle cx="7.5" cy="3.5" r="1.25" />
+          <circle cx="2.5" cy="9" r="1.25" />
+          <circle cx="7.5" cy="9" r="1.25" />
+          <circle cx="2.5" cy="14.5" r="1.25" />
+          <circle cx="7.5" cy="14.5" r="1.25" />
+        </svg>
+      </div>
+
+      <button
+        id="mini-state-btn"
+        class="mini-state-btn state-sleep"
+        type="button"
+        title="Sleep · local — Click to Wake"
+        aria-label="Toggle Sleep or Awake"
+      >
+        <span class="mini-pulse" aria-hidden="true"></span>
+        <span id="mini-state-glyph" class="mini-state-glyph" aria-hidden="true">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10 3v8" />
+            <path d="M6.5 6.8a5.5 5.5 0 1 0 7 0" />
+          </svg>
+        </span>
+      </button>
+
+      <form id="mini-form" class="mini-form">
+        <input
+          id="mini-input"
+          class="mini-input"
+          type="text"
+          placeholder='Say "Hey Softwake" or type…'
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <span
+          id="mini-phase-dot"
+          class="mini-phase-dot phase-idle"
+          title="Idle"
+          aria-hidden="true"
+        ></span>
+      </form>
+
+      <div class="mini-actions">
+        <button
+          id="mini-mute"
+          class="mini-icon-btn"
+          type="button"
+          title="Mute microphone"
+          aria-label="Toggle microphone mute"
+        >
+          <svg id="mini-mute-icon" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="7" y="2.5" width="6" height="9" rx="3" />
+            <path d="M4.5 9.5a5.5 5.5 0 0 0 11 0" />
+            <path d="M10 15v2.5" />
+          </svg>
+        </button>
+        <button
+          id="mini-expand"
+          class="mini-icon-btn"
+          type="button"
+          title="Expand to Full HUD"
+          aria-label="Expand to Full HUD"
+        >
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 12.5 10 7.5l5 5" />
+          </svg>
+        </button>
+        <button
+          id="mini-hide"
+          class="mini-icon-btn"
+          type="button"
+          title="Hide to System Tray"
+          aria-label="Hide to System Tray"
+        >
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+            <path d="M5 14h10" />
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- Full Glass HUD Drawer -->
+    <div id="full-hud" class="hud glass-surface">
       <header class="hud-header" data-tauri-drag-region>
         <div id="hud-orb" class="orb orb-sleep" aria-hidden="true"></div>
         <div class="hud-title-group" data-tauri-drag-region>
-          <div class="hud-state-row">
+          <div class="hud-state-row" data-tauri-drag-region>
             <span id="hud-state" class="hud-state">sleep</span>
             <span id="hud-phase" class="phase-pill phase-idle">idle</span>
+            <span id="hud-backend" class="backend-pill backend-local">local</span>
           </div>
-          <div id="hud-detail" class="hud-detail">Listening locally</div>
+          <div id="hud-detail" class="hud-detail" data-tauri-drag-region>Listening locally</div>
         </div>
-        <button id="hud-controls" class="hud-icon" type="button" title="Controls">⚙</button>
+        <div class="hud-header-actions">
+          <button
+            id="hud-minimize"
+            class="hud-icon"
+            type="button"
+            title="Switch to Glass Mini-Bar"
+            aria-label="Switch to Mini-Bar"
+          >
+            <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M5 7.5 10 12.5l5-5" />
+            </svg>
+          </button>
+          <button
+            id="hud-hide"
+            class="hud-icon"
+            type="button"
+            title="Hide to System Tray"
+            aria-label="Hide to System Tray"
+          >
+            <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+              <path d="M5 14h10" />
+            </svg>
+          </button>
+          <button
+            id="hud-controls"
+            class="hud-icon"
+            type="button"
+            title="Controls"
+            aria-label="Open Controls"
+          >
+            ⚙
+          </button>
+        </div>
       </header>
 
       <div class="level-wrap" aria-label="Audio level">

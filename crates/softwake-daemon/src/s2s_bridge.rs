@@ -225,11 +225,14 @@ fn run_s2s_thread(
     };
 
     // Abort early if Shutdown was already queued before connect starts.
-    if matches!(
-        ctrl_rx.try_recv(),
-        Ok(S2sControl::Shutdown) | Err(TryRecvError::Disconnected)
-    ) {
-        return;
+    let mut queued_text_turns: Vec<String> = Vec::new();
+    loop {
+        match ctrl_rx.try_recv() {
+            Ok(S2sControl::Shutdown) | Err(TryRecvError::Disconnected) => return,
+            Ok(S2sControl::SendTextTurn { text }) => queued_text_turns.push(text),
+            Ok(S2sControl::LocalBargeIn { .. }) => {}
+            Err(TryRecvError::Empty) => break,
+        }
     }
 
     let bearer = match provider.resolve_bearer() {
@@ -240,6 +243,16 @@ fn run_s2s_thread(
             return;
         }
     };
+
+    // Abort before opening any WebSocket if Shutdown arrived during OAuth refresh.
+    loop {
+        match ctrl_rx.try_recv() {
+            Ok(S2sControl::Shutdown) | Err(TryRecvError::Disconnected) => return,
+            Ok(S2sControl::SendTextTurn { text }) => queued_text_turns.push(text),
+            Ok(S2sControl::LocalBargeIn { .. }) => {}
+            Err(TryRecvError::Empty) => break,
+        }
+    }
 
     let socket = match provider.connect(&bearer, &cfg.model) {
         Ok(sock) => sock,
@@ -280,6 +293,14 @@ fn run_s2s_thread(
     let mut reply_buf = String::new();
     let mut mic_disconnected = false;
 
+    for text in queued_text_turns {
+        if let Err(err) = session.send_text_turn(&text) {
+            emit(S2sBridgeEvent::Error(err.to_string()));
+            session.close();
+            return;
+        }
+    }
+
     'session: loop {
         // 1. Drain urgent control messages (Shutdown, LocalBargeIn, SendTextTurn).
         loop {
@@ -302,11 +323,16 @@ fn run_s2s_thread(
                     playback_gen = generation.max(audio_sink.current_generation());
                 }
                 Ok(S2sControl::SendTextTurn { text }) => {
+                    if speaking || audio_sink.playback_control().is_playing() {
+                        session.cancel_response();
+                        playback_gen = audio_sink.flush_barge_in();
+                    } else {
+                        playback_gen = audio_sink.current_generation();
+                    }
                     suppressing_cancelled = false;
                     resampler.reset();
                     speaking = false;
                     reply_buf.clear();
-                    playback_gen = audio_sink.current_generation();
                     if let Err(err) = session.send_text_turn(&text) {
                         emit(S2sBridgeEvent::Error(err.to_string()));
                         break 'session;
@@ -383,9 +409,6 @@ fn run_s2s_thread(
                         }
                     }
                 }
-                VoiceAgentEvent::OutputAudioDone => {
-                    suppressing_cancelled = false;
-                }
                 VoiceAgentEvent::TranscriptDelta(delta) => {
                     if suppressing_cancelled {
                         continue;
@@ -425,7 +448,7 @@ fn run_s2s_thread(
                         emit(S2sBridgeEvent::Error(message));
                     }
                 }
-                VoiceAgentEvent::Ignored => {}
+                VoiceAgentEvent::OutputAudioDone | VoiceAgentEvent::Ignored => {}
             },
             Ok(None) => {}
             Err(err) => {

@@ -11,11 +11,11 @@
     "windows": [
       {
         "label": "main",
-        "title": "Softwake",
-        "width": 520,
-        "height": 420,
+        "title": "Softwake Controls",
+        "width": 540,
+        "height": 640,
         "minWidth": 420,
-        "minHeight": 320,
+        "minHeight": 420,
         "resizable": true
       }
     ]

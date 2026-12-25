@@ -354,8 +354,8 @@ fn try_open_browser(url: &str) -> bool {
         .stderr(Stdio::null())
         .spawn();
     #[cfg(target_os = "windows")]
-    let spawn = ProcessCommand::new("cmd")
-        .args(["/C", "start", "", url])
+    let spawn = ProcessCommand::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

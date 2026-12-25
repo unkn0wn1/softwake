@@ -1,25 +1,25 @@
 # Softwake
 
-100% local, privacy-first voice daemon and desktop HUD in Rust: **Sleep -> Wake -> Full-Duplex Conversation (with AEC barge-in) -> Sleep**.
+Privacy-first voice daemon and frameless Glass Mini-Bar desktop HUD in Rust: **Sleep -> Wake -> Full-Duplex Conversation (with AEC barge-in) -> Sleep**.
 
-Softwake always boots strictly in **`Sleep`** with zero network calls. While asleep, only the local neural Sleep Gate (`Silero VAD v5` + tightened `sherpa-onnx` KWS) listens on CPU. Saying `"Hey Softwake"` plays a local chime and opens an awake conversation session; interrupting mid-sentence flushes playback in `<20 ms` via pure-Rust WebRTC AEC3; saying `"Softwake sleep"` synchronously tears down active streams and returns to `Sleep`.
+Softwake always boots strictly in **`Sleep`** with zero network calls. While asleep, only the local neural Sleep Gate (`Silero VAD v5` + tightened `sherpa-onnx` KWS) listens on CPU. Saying `"Hey Softwake"` plays a local chime and opens an awake conversation session — either 100% locally (STT + Vulkan/Metal/CPU LLM + Kokoro TTS) or via the swappable **xAI `grok-voice-latest` realtime S2S** backend. Interrupting mid-sentence flushes playback in `<20 ms` via pure-Rust WebRTC AEC3; saying `"Softwake sleep"` synchronously tears down active streams and returns to zero-network `Sleep`.
 
-## Phase-1 Architecture
+## Architecture
 
 | Crate | Responsibility |
 |-------|----------------|
 | `softwake-state` | Pure voice-state machine (`Sleep`, `Awake`, `Hibernate`), 800 ms phrase cooldowns, fail-closed transitions |
 | `softwake-soul` | Four-file context pack (`soul.md`, `user.md`, `rules.md`, `glossary.md`) rendered into awake instructions |
-| `softwake-audio` | Cross-platform full-duplex `cpal` I/O (WASAPI / CoreAudio / ALSA), lock-free `ringbuf`, pure-Rust WebRTC `aec3`, procedural earcons |
+| `softwake-audio` | Cross-platform full-duplex `cpal` I/O (WASAPI / CoreAudio / ALSA), lock-free `ringbuf`, pure-Rust WebRTC `aec3`, stateful streaming resampler, procedural earcons |
 | `softwake-wake` | Always-on local Sleep Gate: `Silero VAD v5` + 300 ms pre-roll + tightened `sherpa-onnx` Zipformer KWS |
-| `softwake-voice` | Local awake pipeline: Pipecat `Smart Turn v3.2` (or 550 ms VAD fallback) -> `Moonshine`/`Parakeet` STT -> managed `llama-server` / OpenAI-compatible SSE LLM -> streaming `Kokoro-82M` TTS |
+| `softwake-voice` | Swappable awake engines: 100% local (`Smart Turn v3.2` + `Moonshine`/`Parakeet` STT + managed `llama-server` LLM + streaming `Kokoro-82M` TTS) or xAI SuperGrok Device-Code OAuth + `grok-voice-latest` realtime S2S WebSocket |
 | `softwake-ipc` | Newline-delimited JSON push-event IPC over Unix domain sockets (Linux/macOS) and localhost TCP port files (Windows) |
-| `softwake-daemon` | Three-thread event-driven actor daemon (`audio_loop`, `supervisor`, `worker`) + `softwaked setup`, `doctor`, and `ctl` |
-| `softwake-ui` | Slim Tauri 2 system tray and floating HUD driven entirely by `softwake://event` push notifications (zero polling) |
+| `softwake-daemon` | Three-thread event-driven actor daemon (`audio_loop`, `supervisor`, `worker`) + `softwaked setup`, `doctor`, `login`/`logout`/`auth`, and `ctl` |
+| `softwake-ui` | Tauri 2 system tray, frameless Glass Mini-Bar / Full HUD, and Controls window driven by `softwake://event` push notifications (zero polling) |
 
 ---
 
-## Intel Arc Laptop Quickstart (Windows & Linux)
+## Quickstart (Windows & Linux, Intel Arc Friendly)
 
 Softwake runs comfortably on consumer laptops without CUDA: ONNX speech models run on CPU (`sherpa-onnx` + `ort`), and the local LLM runs via `llama.cpp` Vulkan on Intel Arc integrated/discrete GPUs (or Metal on Apple Silicon, or CPU fallback).
 
@@ -28,7 +28,7 @@ Softwake runs comfortably on consumer laptops without CUDA: ONNX speech models r
 Download a release installer (Linux AppImage / tar.gz or Windows `setup.exe` / portable zip — built with `--features local-full`), or build from source:
 
 ```bash
-# Linux (install dev libs first: libasound2-dev pkg-config cmake libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev)
+# Linux (dev libs: libasound2-dev pkg-config cmake libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev)
 cargo build --release -p softwake-daemon --features local-full
 cargo build --release -p softwake-ui
 ```
@@ -39,9 +39,9 @@ cargo build --release -p softwake-daemon --features local-full
 cargo build --release -p softwake-ui
 ```
 
-### 2. Provision Local ONNX Models & Default Soul Pack
+### 2. Provision Local ONNX Models, ONNX Runtime v1.22.0, & Default Soul Pack
 
-Run one command to download Silero VAD v5, Zipformer KWS, Moonshine Tiny EN STT, Kokoro-82M TTS, Smart Turn v3.2, and create the default four-file soul pack (`soul.md`, `user.md`, `rules.md`, `glossary.md`):
+Run one command to download Silero VAD v5, Zipformer KWS, Moonshine Tiny EN STT, Kokoro-82M TTS, Smart Turn v3.2, the matching **ONNX Runtime v1.22.0** shared library (`libonnxruntime.so` / `onnxruntime.dll`) into `<data>/softwake/ort/`, and create the default four-file soul pack (`soul.md`, `user.md`, `rules.md`, `glossary.md`):
 
 ```bash
 softwaked setup
@@ -52,67 +52,98 @@ Useful options:
 - `softwaked setup --with-llm` — also download `Qwen2.5-3B-Instruct-Q4_K_M.gguf` (~1.95 GiB) into `<data>/softwake/llm/`.
 - `softwaked setup --stt base` (or `--stt parakeet`) — install Moonshine Base or Parakeet TDT 0.6B instead of Moonshine Tiny.
 
-### 3. Set Up `llama-server` (Vulkan for Intel Arc) or an External Local LLM
+### 3. Local `llama-server` (Intel Arc Vulkan Tuning)
 
 1. Download the official **`llama-bXXXX-bin-win-vulkan-x64.zip`** (Windows) or **`llama-bXXXX-bin-ubuntu-vulkan-x64.tar.gz`** (Linux) release from [ggml-org/llama.cpp releases](https://github.com/ggml-org/llama.cpp/releases) and place `llama-server` on your `PATH`.
-2. Ensure `Qwen2.5-3B-Instruct-Q4_K_M.gguf` is in your Softwake LLM folder (`~/.local/share/softwake/llm/` on Linux, `%LOCALAPPDATA%\softwake\llm\` on Windows) — via `softwaked setup --with-llm` or manual download.
-3. Either let `softwaked serve` manage `llama-server` automatically (starts on `Awake`, stops synchronously on `Sleep` for zero idle VRAM), or run it manually on Intel Arc Vulkan:
+2. Ensure `Qwen2.5-3B-Instruct-Q4_K_M.gguf` is in `<data>/softwake/llm/` (`~/.local/share/softwake/llm/` on Linux, `%LOCALAPPDATA%\softwake\llm\` on Windows).
+3. Managed `llama-server` defaults to Intel Arc-friendly settings:
+   - `--parallel 1` (single voice slot to minimize unified-memory KV cache allocation)
+   - `--flash-attn auto`
+   - 90 s cold Vulkan shader-compilation health timeout
+   - Auto-selects the Vulkan device by default; pass `--llama-device Vulkan0` (or another device name from `llama-server --list-devices`) to pin a specific GPU.
+   - Starts on `Awake` and stops synchronously on `Sleep` for zero idle VRAM; pass `--keep-llm-warm` to keep `llama-server` loaded across Sleep/Awake cycles for instant follow-up wakes.
 
 ```bash
-llama-server --device Vulkan -ngl 99 \
-  --model ~/.local/share/softwake/llm/Qwen2.5-3B-Instruct-Q4_K_M.gguf \
-  --host 127.0.0.1 --port 8080 --ctx-size 4096
-```
+# Managed Vulkan llama-server with warm cache across turns
+softwaked serve --keep-llm-warm --llama-device Vulkan0
 
-```powershell
-llama-server.exe --device Vulkan -ngl 99 `
-  --model "$env:LOCALAPPDATA\softwake\llm\Qwen2.5-3B-Instruct-Q4_K_M.gguf" `
-  --host 127.0.0.1 --port 8080 --ctx-size 4096
-```
-
-To use an existing Ollama, OpenVINO, or custom OpenAI-compatible server instead:
-
-```bash
+# Or point at an external OpenAI-compatible endpoint (Ollama, OpenVINO, manual llama-server)
 softwaked serve --llm-url http://127.0.0.1:11434/v1/chat/completions --llm-model qwen2.5:3b
 ```
 
-### 4. Verify Hardware, AEC3, Models, and Vulkan LLM with `doctor`
+### 4. Verify Hardware, ORT, AEC3, Models, and Backends with `doctor`
 
 ```bash
 softwaked doctor
 ```
 
-Confirm:
-- Default input microphone and output speakers are detected.
-- Pure-Rust WebRTC AEC3 self-check reports `OK`.
-- Four-file soul pack and ONNX models report `OK`.
-- `llama-server` is found on `PATH` (or your `--llm-url` endpoint is reachable).
+Checks default mic/speakers, pure-Rust WebRTC AEC3 self-check, four-file soul pack, ONNX models, managed ONNX Runtime v1.22.0 (`libonnxruntime`), `llama-server` / `--llm-url` reachability, and xAI OAuth / `XAI_API_KEY` readiness.
 
-### 5. Launch Softwake and Test the Voice Loop
+---
 
-Start the daemon (always boots in `Sleep`) and open the HUD:
+## Verbose Console Logging
+
+`softwaked` writes structured `tracing` logs to `stderr`. Use `-v` / `--verbose` or `-vv` (or `RUST_LOG`) to inspect audio capture, VAD/KWS wake triggers, Smart Turn scores, llama-server startup, and S2S session events:
 
 ```bash
-# Terminal 1
-softwaked serve
-
-# Terminal 2
-softwake-ui
+softwaked serve -v        # debug logs across softwake_{daemon,audio,voice,wake}
+softwaked serve -vv       # trace logs across Softwake crates
+RUST_LOG=softwake_voice=trace,softwake_daemon=debug softwaked serve
 ```
 
-Test the full loop:
-1. Say **`"Hey Softwake"`** — hear the local wake chime, orb turns green (`awake` / `listening`).
-2. Ask a question — see your live transcript and streamed reply while Kokoro-82M speaks.
-3. **Interrupt mid-sentence** — AEC3 suppresses speaker echo, flushes playback in `<20 ms`, and listens to your new utterance immediately.
-4. Say **`"Softwake sleep"`** — hear the sleep chime, active streams tear down synchronously, and Softwake returns to zero-network `Sleep`.
+---
 
-CLI controls work alongside voice and HUD:
+## Swappable xAI SuperGrok S2S Backend (`grok-voice-latest`)
+
+Softwake supports swapping the awake engine to xAI's realtime Speech-to-Speech WebSocket API (`grok-voice-latest`) while **preserving all Sleep-state privacy invariants**:
+
+- **Zero network while asleep:** The local CPU Sleep Gate (`Silero VAD v5` + `sherpa-onnx` KWS) always runs locally. No WebSocket or token refresh occurs until Softwake transitions to `Awake`.
+- **Full-duplex AEC3 barge-in:** Inbound 24 kHz S2S audio is resampled to 16 kHz and mirrored into WebRTC AEC3's far-end reference ring so interrupting mid-sentence flushes playback in `<20 ms` and sends `response.cancel`.
+- **Synchronous Sleep teardown:** Saying `"Softwake sleep"` cancels any active response, closes the WebSocket, and joins the S2S thread before returning to `Sleep`.
+
+### Authenticate with xAI (Device-Code OAuth or API Key)
+
+```bash
+# RFC 8628 SuperGrok Device-Code OAuth (saves 0600 credentials to <state>/softwake/xai-auth.json)
+softwaked login xai
+softwaked auth status
+softwaked logout xai
+
+# Or export XAI_API_KEY in the environment as a fallback
+```
+
+### Run or Switch Backends Live
+
+```bash
+# Start directly in xAI S2S mode with verbose logs and chosen voice (eve|ara|rex|sal|leo)
+softwaked serve --verbose --backend xai-s2s --xai-voice eve
+
+# Switch backends live via CLI (or from the Controls window)
+softwaked ctl backend xai-s2s --voice ara
+softwaked ctl backend local
+```
+
+---
+
+## Sleek Glass Mini-Bar UI (`softwake-ui`)
+
+Launch `softwaked serve` and `softwake-ui`:
+
+- **Two seamlessly switchable modes:** Starts in a compact, frameless frosted-glass **Mini-Bar** pill (`440×64`, always-on-top, transparent) and expands on demand to the **Full HUD** drawer (`360×460`) with transcript feed, audio level meter, and setup banner.
+- **Live speech-to-input bar + Enter:** Spoken transcripts stream directly into the Mini-Bar input field while you talk; click or focus the field to type any prompt and press `Enter` to submit immediately (waking from `Sleep` automatically if needed).
+- **Status & quick actions:** Left status toggle switches `Sleep <-> Awake` (or `Resume` from `Hibernate`) with expressive state colors and animated pulse rings (`Listening`, `Thinking`, `Speaking`); right icons toggle mic mute, expand to Full HUD, or hide to the system tray.
+- **Drag persistence (Windows/X11 vs Wayland):** Drag the pill or HUD header anywhere on screen. On Windows and Linux X11, coordinates and mode persist atomically to `$XDG_CONFIG_HOME/softwake/hud-position.json` (clamped to monitor bounds, bottom-right anchored across mode toggles). On Linux Wayland, compositor-managed placement is respected gracefully without errors while persisting your chosen mode (`mini` / `full`).
+- **System tray:** Left-click the tray icon to hide/restore the bar in its current mode; right-click for `Show Mini-Bar`, `Show Full HUD`, `Hide Bar`, `Wake`, `Sleep`, `Controls…`, and `Quit`.
+- **Controls window:** Switch awake backends (`local` / `xai-s2s`) and xAI voice (`eve`, `ara`, `rex`, `sal`, `leo`), toggle HUD view, and run xAI Device-Code OAuth sign-in / sign-out directly from the desktop UI.
+
+### CLI Controls
 
 ```bash
 softwaked ctl status
 softwaked ctl setup-status
 softwaked ctl wake
 softwaked ctl say "Give me a one-sentence status update."
+softwaked ctl backend xai-s2s --voice eve
 softwaked ctl sleep
 softwaked ctl hibernate
 softwaked ctl resume
@@ -131,12 +162,12 @@ cargo test --workspace
 cargo build --workspace --all-targets
 ```
 
-Check native local voice features:
+Check native local voice and xAI S2S features:
 
 ```bash
 cargo test -p softwake-audio --features cpal-native
 cargo check -p softwake-wake --features sherpa-local
-cargo check -p softwake-voice --features sherpa-local,smart-turn
+cargo check -p softwake-voice --features sherpa-local,smart-turn,xai-s2s
 cargo check -p softwake-daemon --features local-full
 ```
 
@@ -148,5 +179,6 @@ cargo check -p softwake-daemon --features local-full
 | `sherpa-local` | `softwake-wake/sherpa-local`, `softwake-voice/sherpa-local` | Local CPU ONNX Silero VAD v5, Zipformer KWS, Moonshine/Parakeet STT, Kokoro-82M TTS |
 | `smart-turn` | `softwake-voice/smart-turn` | Dynamic `ort` ONNX Runtime loader for Pipecat Smart Turn v3.2 |
 | `cpal-native` | `softwake-audio/cpal-native` | Native ALSA/cpal audio on Linux/BSD (Windows WASAPI and macOS CoreAudio are always enabled) |
-| `setup-download` | `ureq/tls`, `bzip2`, `tar` | Built-in HTTPS model download & `.tar.bz2` extraction for `softwaked setup` |
+| `setup-download` | `ureq/tls`, `softwake-voice/https`, `bzip2`, `flate2`, `tar`, `zip` | Built-in HTTPS model & ORT v1.22.0 download + extraction for `softwaked setup` |
+| `xai-s2s` | `softwake-voice/xai-s2s` | Swappable xAI SuperGrok OAuth + `grok-voice-latest` realtime S2S WebSocket backend |
 | `local-full` | all of the above | Complete consumer build shipped in Linux and Windows releases |
