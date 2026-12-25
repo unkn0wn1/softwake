@@ -52,3 +52,53 @@ commands.allow = ["show_settings"]
 identifier = "allow-app-build-info"
 description = "Read the Softwake UI compile-time build stamp."
 commands.allow = ["app_build_info"]
+
+[[permission]]
+identifier = "allow-get-hud-mode"
+description = "Read the active HUD presentation mode (mini or full)."
+commands.allow = ["get_hud_mode"]
+
+[[permission]]
+identifier = "allow-set-hud-mode"
+description = "Switch and persist the HUD presentation mode (mini or full)."
+commands.allow = ["set_hud_mode"]
+
+[[permission]]
+identifier = "allow-hide-hud"
+description = "Hide the HUD window to the system tray."
+commands.allow = ["hide_hud"]
+
+[[permission]]
+identifier = "allow-show-hud"
+description = "Show the HUD window from the system tray."
+commands.allow = ["show_hud"]
+
+[[permission]]
+identifier = "allow-set-backend"
+description = "Switch the daemon awake voice backend and optional xAI voice."
+commands.allow = ["set_backend"]
+
+[[permission]]
+identifier = "allow-xai-auth-status"
+description = "Read local xAI authentication status without network I/O."
+commands.allow = ["xai_auth_status"]
+
+[[permission]]
+identifier = "allow-xai-oauth-start"
+description = "Start xAI device-code OAuth sign-in."
+commands.allow = ["xai_oauth_start"]
+
+[[permission]]
+identifier = "allow-xai-oauth-poll"
+description = "Poll pending xAI device-code OAuth sign-in."
+commands.allow = ["xai_oauth_poll"]
+
+[[permission]]
+identifier = "allow-xai-oauth-sign-out"
+description = "Sign out of xAI and remove local OAuth credentials."
+commands.allow = ["xai_oauth_sign_out"]
+
+[[permission]]
+identifier = "allow-open-xai-verification-url"
+description = "Open a validated https://auth.x.ai verification URL in the system browser."
+commands.allow = ["open_xai_verification_url"]

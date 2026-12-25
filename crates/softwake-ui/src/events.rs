@@ -55,6 +55,7 @@ fn connect_and_stream<R: Runtime>(
         icons,
         last_state,
         initial.state,
+        initial.backend,
         initial.mic_muted,
     );
     let _ = app.emit("softwake://status", &initial);
@@ -68,10 +69,21 @@ fn connect_and_stream<R: Runtime>(
         match client.read() {
             Ok(ServerMessage::Event { body }) => {
                 if let DaemonEvent::StateChanged {
-                    state, mic_muted, ..
+                    state,
+                    backend,
+                    mic_muted,
+                    ..
                 } = &body
                 {
-                    update_tray_state(app, status_item, icons, last_state, *state, *mic_muted);
+                    update_tray_state(
+                        app,
+                        status_item,
+                        icons,
+                        last_state,
+                        *state,
+                        *backend,
+                        *mic_muted,
+                    );
                 }
                 let _ = app.emit("softwake://event", &body);
             }

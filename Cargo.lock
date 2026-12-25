@@ -3578,6 +3578,7 @@ dependencies = [
  "serde_json",
  "softwake-ipc",
  "softwake-soul",
+ "softwake-voice",
  "tauri",
  "tauri-build",
 ]

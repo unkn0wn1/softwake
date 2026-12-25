@@ -1,12 +1,26 @@
 const invoke = window.__TAURI__?.core?.invoke;
 const listen = window.__TAURI__?.event?.listen;
 
+// Mini-Bar elements
+const miniStateBtn = document.getElementById("mini-state-btn");
+const miniStateGlyph = document.getElementById("mini-state-glyph");
+const miniForm = document.getElementById("mini-form");
+const miniInput = document.getElementById("mini-input");
+const miniPhaseDot = document.getElementById("mini-phase-dot");
+const miniMuteBtn = document.getElementById("mini-mute");
+const miniMuteIcon = document.getElementById("mini-mute-icon");
+const miniExpandBtn = document.getElementById("mini-expand");
+const miniHideBtn = document.getElementById("mini-hide");
+
+// Full HUD elements
 const hudOrb = document.getElementById("hud-orb");
 const hudState = document.getElementById("hud-state");
 const hudPhase = document.getElementById("hud-phase");
+const hudBackend = document.getElementById("hud-backend");
 const hudDetail = document.getElementById("hud-detail");
 const hudLevelBar = document.getElementById("hud-level-bar");
 const hudSetupBanner = document.getElementById("hud-setup-banner");
+const hudSetupTitle = document.getElementById("hud-setup-title");
 const hudSetupDetail = document.getElementById("hud-setup-detail");
 const hudFeed = document.getElementById("hud-feed");
 const hudTextForm = document.getElementById("hud-text-form");
@@ -18,32 +32,231 @@ const btnSleep = document.getElementById("hud-btn-sleep");
 const btnHibernate = document.getElementById("hud-btn-hibernate");
 const btnResume = document.getElementById("hud-btn-resume");
 const btnMute = document.getElementById("hud-btn-mute");
+const btnMinimize = document.getElementById("hud-minimize");
+const btnHide = document.getElementById("hud-hide");
 const btnControls = document.getElementById("hud-controls");
 
 const MAX_FEED_ITEMS = 40;
 
+const GLYPH_SLEEP = `
+  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M14.5 11.8A5.8 5.8 0 0 1 8.2 5.5a5.8 5.8 0 1 0 6.3 6.3Z" />
+  </svg>`;
+
+const GLYPH_AWAKE = `
+  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="7" y="3" width="6" height="8.5" rx="3" />
+    <path d="M4.5 9.8a5.5 5.5 0 0 0 11 0" />
+    <path d="M10 15.3V17.5" />
+  </svg>`;
+
+const GLYPH_THINKING = `
+  <svg viewBox="0 0 20 20" width="16" height="16" fill="currentColor">
+    <circle cx="5.2" cy="10" r="1.7" />
+    <circle cx="10" cy="10" r="1.7" />
+    <circle cx="14.8" cy="10" r="1.7" />
+  </svg>`;
+
+const GLYPH_SPEAKING = `
+  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+    <path d="M4.5 8.2v3.6" />
+    <path d="M8.2 5.5v9" />
+    <path d="M11.8 4v12" />
+    <path d="M15.5 7.5v5" />
+  </svg>`;
+
+const GLYPH_HIBERNATE = `
+  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M10 3v6.5" />
+    <path d="M6 6.2a5.5 5.5 0 1 0 8 0" />
+  </svg>`;
+
+const GLYPH_OFFLINE = `
+  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="10" cy="10" r="6.5" />
+    <path d="M7.5 7.5l5 5" />
+  </svg>`;
+
+const MIC_ON_SVG = `
+  <rect x="7" y="2.5" width="6" height="9" rx="3" />
+  <path d="M4.5 9.5a5.5 5.5 0 0 0 11 0" />
+  <path d="M10 15v2.5" />`;
+
+const MIC_MUTED_SVG = `
+  <rect x="7" y="2.5" width="6" height="9" rx="3" />
+  <path d="M4.5 9.5a5.5 5.5 0 0 0 9.6 3.6" />
+  <path d="M10 15v2.5" />
+  <path d="M3.5 3.5l13 13" />`;
+
+let currentMode = "mini";
 let currentState = "sleep";
 let currentPhase = "idle";
+let currentBackend = "local";
+let xaiSignedIn = false;
 let micMuted = false;
+let connected = true;
+let lastSetup = null;
 let activeAssistantBubble = null;
 
-function updateControls() {
-  hudOrb.className = `orb orb-${currentState}`;
-  hudState.textContent = currentState;
+// Live speech-to-input tracking for Mini-Bar
+let userDirty = false;
+let showingLiveTranscript = false;
+let lastTurnCompleted = false;
 
+function setMode(mode) {
+  const normalized = mode === "full" ? "full" : "mini";
+  currentMode = normalized;
+  document.body.dataset.mode = normalized;
+}
+
+function clearLiveTranscriptIfUnedited() {
+  if (showingLiveTranscript && !userDirty) {
+    miniInput.value = "";
+    miniInput.classList.remove("live-transcript");
+    showingLiveTranscript = false;
+  }
+}
+
+function renderSetupBanner() {
+  if (!lastSetup) {
+    hudSetupBanner.hidden = true;
+    return;
+  }
+
+  if (currentBackend === "xai-s2s") {
+    const issues = [];
+    if (!lastSetup.soul_ready) {
+      issues.push("soul pack");
+    }
+    if (Array.isArray(lastSetup.models)) {
+      for (const m of lastSetup.models) {
+        if ((m.stage === "vad" || m.stage === "kws") && !m.installed) {
+          issues.push(m.name || m.id);
+        }
+      }
+    }
+    if (!xaiSignedIn) {
+      issues.push("xAI sign-in");
+    }
+
+    if (issues.length === 0) {
+      hudSetupBanner.hidden = true;
+      return;
+    }
+
+    hudSetupBanner.hidden = false;
+    hudSetupTitle.textContent = "xAI S2S setup needed";
+    const parts = [];
+    if (!xaiSignedIn) {
+      parts.push("Sign in to xAI in Controls or run `softwaked login xai`.");
+    }
+    const localMissing = issues.filter((item) => item !== "xAI sign-in");
+    if (localMissing.length > 0) {
+      parts.push(`Missing local Sleep Gate: ${localMissing.join(", ")} (run \`softwaked setup\`).`);
+    }
+    hudSetupDetail.textContent = parts.join(" ");
+    return;
+  }
+
+  if (lastSetup.ready) {
+    hudSetupBanner.hidden = true;
+    return;
+  }
+
+  hudSetupBanner.hidden = false;
+  hudSetupTitle.textContent = "Setup incomplete";
+  const missing = [];
+  if (!lastSetup.soul_ready) missing.push("soul pack");
+  if (Array.isArray(lastSetup.missing_models) && lastSetup.missing_models.length > 0) {
+    missing.push(...lastSetup.missing_models);
+  }
+  hudSetupDetail.textContent =
+    missing.length > 0
+      ? `Missing: ${missing.join(", ")}. Run \`softwaked setup\` / \`softwaked doctor\`.`
+      : "Run `softwaked setup` and `softwaked doctor`.";
+}
+
+function updateMiniBarVisuals() {
   const phase = currentPhase || "idle";
+  let visualState = currentState;
+  let glyph = GLYPH_SLEEP;
+  let actionHint = "Click to Wake";
+
+  if (!connected) {
+    visualState = "disconnected";
+    glyph = GLYPH_OFFLINE;
+    actionHint = "Daemon unreachable";
+  } else if (currentState === "hibernate") {
+    visualState = "hibernate";
+    glyph = GLYPH_HIBERNATE;
+    actionHint = "Click to Resume";
+  } else if (currentState === "awake") {
+    actionHint = "Click to Sleep";
+    if (phase === "thinking") {
+      visualState = "thinking";
+      glyph = GLYPH_THINKING;
+    } else if (phase === "speaking") {
+      visualState = "speaking";
+      glyph = GLYPH_SPEAKING;
+    } else {
+      visualState = "listening";
+      glyph = GLYPH_AWAKE;
+    }
+  }
+
+  miniStateBtn.className = `mini-state-btn state-${visualState}`;
+  miniStateGlyph.innerHTML = glyph;
+  const phaseLabel = currentState === "awake" ? ` (${phase})` : "";
+  miniStateBtn.title = `${connected ? currentState : "offline"}${phaseLabel} · ${currentBackend} — ${actionHint}`;
+
+  miniPhaseDot.className = `mini-phase-dot phase-${connected && currentState === "awake" ? phase : "idle"}`;
+  miniPhaseDot.title = connected
+    ? currentState === "awake"
+      ? `${phase} · ${currentBackend}`
+      : `${currentState} · ${currentBackend}`
+    : "disconnected";
+
+  miniMuteBtn.classList.toggle("is-muted", micMuted);
+  miniMuteBtn.title = micMuted ? "Unmute microphone" : "Mute microphone";
+  miniMuteIcon.innerHTML = micMuted ? MIC_MUTED_SVG : MIC_ON_SVG;
+
+  if (!connected) {
+    miniInput.placeholder = "Daemon unreachable…";
+  } else if (currentState === "hibernate") {
+    miniInput.placeholder = "Hibernated — click icon to resume";
+  } else if (currentState === "awake") {
+    if (phase === "thinking") {
+      miniInput.placeholder = "Thinking…";
+    } else if (phase === "speaking") {
+      miniInput.placeholder = "Speaking… type to interrupt";
+    } else {
+      miniInput.placeholder = "Listening… speak or type + Enter";
+    }
+  } else {
+    miniInput.placeholder = 'Say "Hey Softwake" or type + Enter…';
+  }
+}
+
+function updateControls() {
+  hudOrb.className = `orb orb-${connected ? currentState : "disconnected"}`;
+  hudState.textContent = connected ? currentState : "offline";
+
+  const phase = connected ? currentPhase || "idle" : "idle";
   hudPhase.textContent = phase;
   hudPhase.className = `phase-pill phase-${phase}`;
 
-  const isSleep = currentState === "sleep";
-  const isAwake = currentState === "awake";
-  const isHibernate = currentState === "hibernate";
+  hudBackend.textContent = currentBackend;
+  hudBackend.className = `backend-pill backend-${currentBackend === "xai-s2s" ? "xai-s2s" : "local"}`;
+
+  const isSleep = connected && currentState === "sleep";
+  const isAwake = connected && currentState === "awake";
+  const isHibernate = connected && currentState === "hibernate";
 
   btnWake.disabled = !isSleep;
   btnWake.hidden = isHibernate;
   btnSleep.disabled = !isAwake;
   btnSleep.hidden = !isAwake;
-  btnHibernate.disabled = isHibernate;
+  btnHibernate.disabled = !connected || isHibernate;
   btnHibernate.hidden = isHibernate;
   btnResume.hidden = !isHibernate;
   btnResume.disabled = !isHibernate;
@@ -54,12 +267,20 @@ function updateControls() {
   hudTextInput.placeholder = isAwake
     ? "Speak or type a message…"
     : "Wake Softwake to type a turn…";
+
+  updateMiniBarVisuals();
+  renderSetupBanner();
 }
 
 function applyStatus(status) {
   if (!status) return;
+  connected = true;
   currentState = status.state || "sleep";
   currentPhase = status.turn_phase || "idle";
+  currentBackend = status.backend || currentBackend;
+  if (typeof status.xai_signed_in === "boolean") {
+    xaiSignedIn = status.xai_signed_in;
+  }
   micMuted = Boolean(status.mic_muted);
   hudDetail.textContent =
     status.detail ||
@@ -73,21 +294,8 @@ function applyStatus(status) {
 }
 
 function applySetup(setup) {
-  if (!setup || setup.ready) {
-    hudSetupBanner.hidden = true;
-    return;
-  }
-  hudSetupBanner.hidden = false;
-  const missing = [];
-  if (!setup.soul_ready) missing.push("soul pack");
-  if (Array.isArray(setup.missing_models) && setup.missing_models.length > 0) {
-    missing.push(...setup.missing_models);
-  }
-  const summary =
-    missing.length > 0
-      ? `Missing: ${missing.join(", ")}. Run \`softwaked setup\` / \`softwaked doctor\`.`
-      : "Run `softwaked setup` and `softwaked doctor`.";
-  hudSetupDetail.textContent = summary;
+  lastSetup = setup || null;
+  renderSetupBanner();
 }
 
 function applyAudioLevel(rms, speechActive) {
@@ -114,14 +322,20 @@ function appendBubble(role, text) {
 
 function handleDaemonEvent(ev) {
   if (!ev || !ev.event) return;
+  connected = true;
   switch (ev.event) {
     case "state_changed":
       currentState = ev.state || currentState;
       currentPhase = ev.turn_phase || "idle";
+      if (ev.backend) currentBackend = ev.backend;
+      if (typeof ev.xai_signed_in === "boolean") {
+        xaiSignedIn = ev.xai_signed_in;
+      }
       micMuted = Boolean(ev.mic_muted);
       if (ev.detail) hudDetail.textContent = ev.detail;
       if (currentState !== "awake") {
         activeAssistantBubble = null;
+        clearLiveTranscriptIfUnedited();
       }
       if (!ev.capture_running) {
         applyAudioLevel(0, false);
@@ -135,22 +349,36 @@ function handleDaemonEvent(ev) {
 
     case "wake_detected":
       hudDetail.textContent = `Wake: "${ev.phrase}"`;
+      clearLiveTranscriptIfUnedited();
       break;
 
     case "sleep_detected":
       hudDetail.textContent = `Sleep: "${ev.phrase}"`;
       activeAssistantBubble = null;
+      clearLiveTranscriptIfUnedited();
       break;
 
     case "turn_phase_changed":
       currentPhase = ev.phase || "idle";
+      if (currentPhase === "listening" && lastTurnCompleted) {
+        clearLiveTranscriptIfUnedited();
+        lastTurnCompleted = false;
+      }
       updateControls();
       break;
 
-    case "transcript":
+    case "transcript": {
+      const text = ev.text || "";
       activeAssistantBubble = null;
-      appendBubble("user", ev.text || "");
+      lastTurnCompleted = false;
+      appendBubble("user", text);
+      if (!userDirty) {
+        miniInput.value = text;
+        miniInput.classList.add("live-transcript");
+        showingLiveTranscript = true;
+      }
       break;
+    }
 
     case "assistant_delta":
       if (!activeAssistantBubble) {
@@ -158,9 +386,13 @@ function handleDaemonEvent(ev) {
       }
       activeAssistantBubble.textContent += ev.text || "";
       hudFeed.scrollTop = hudFeed.scrollHeight;
+      if (currentPhase !== "speaking") {
+        miniPhaseDot.title = "Receiving reply…";
+      }
       break;
 
     case "turn_completed":
+      lastTurnCompleted = true;
       if (activeAssistantBubble) {
         if (ev.reply) activeAssistantBubble.textContent = ev.reply;
         activeAssistantBubble = null;
@@ -171,6 +403,7 @@ function handleDaemonEvent(ev) {
 
     case "barge_in":
       activeAssistantBubble = null;
+      clearLiveTranscriptIfUnedited();
       hudDetail.textContent = "Barge-in interrupted speech";
       appendBubble("system", "Interrupted (barge-in)");
       break;
@@ -179,6 +412,7 @@ function handleDaemonEvent(ev) {
       activeAssistantBubble = null;
       hudDetail.textContent = ev.message || "Daemon error";
       appendBubble("error", ev.message || "Daemon error");
+      miniInput.placeholder = ev.message || "Daemon error";
       break;
 
     default:
@@ -187,15 +421,91 @@ function handleDaemonEvent(ev) {
 }
 
 async function runCmd(cmd, args = {}) {
-  if (!invoke) return;
+  if (!invoke) return null;
   try {
     const status = await invoke(cmd, args);
     applyStatus(status);
+    return status;
   } catch (err) {
-    hudDetail.textContent = String(err);
+    const message = String(err);
+    hudDetail.textContent = message;
+    miniInput.placeholder = message;
+    return null;
   }
 }
 
+// Mini-Bar interactions
+miniStateBtn.addEventListener("click", () => {
+  if (!connected) return;
+  if (currentState === "sleep") {
+    runCmd("wake");
+  } else if (currentState === "awake") {
+    runCmd("sleep");
+  } else if (currentState === "hibernate") {
+    runCmd("resume");
+  }
+});
+
+miniInput.addEventListener("focus", () => {
+  clearLiveTranscriptIfUnedited();
+});
+
+miniInput.addEventListener("input", () => {
+  showingLiveTranscript = false;
+  miniInput.classList.remove("live-transcript");
+  userDirty = miniInput.value.length > 0;
+});
+
+miniInput.addEventListener("blur", () => {
+  if (!miniInput.value.trim()) {
+    userDirty = false;
+  }
+});
+
+miniForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const text = miniInput.value.trim();
+  if (!text || !invoke) return;
+
+  miniInput.value = "";
+  userDirty = false;
+  showingLiveTranscript = false;
+  miniInput.classList.remove("live-transcript");
+
+  if (!connected) {
+    miniInput.placeholder = "Daemon unreachable…";
+    return;
+  }
+  if (currentState === "hibernate") {
+    miniInput.placeholder = "Resume Softwake before sending text";
+    return;
+  }
+  if (currentState === "sleep") {
+    const woke = await runCmd("wake");
+    if (!woke || woke.state !== "awake") {
+      return;
+    }
+  }
+  await runCmd("send_text_turn", { text });
+});
+
+miniMuteBtn.addEventListener("click", () =>
+  runCmd("set_mic_mute", { muted: !micMuted }),
+);
+
+miniExpandBtn.addEventListener("click", () => {
+  if (invoke) {
+    invoke("set_hud_mode", { mode: "full" })
+      .then((m) => setMode(m))
+      .catch(() => {});
+  }
+});
+
+miniHideBtn.addEventListener("click", () => {
+  if (invoke) invoke("hide_hud").catch(() => {});
+});
+
+// Full HUD interactions
 btnWake.addEventListener("click", () => runCmd("wake"));
 btnSleep.addEventListener("click", () => runCmd("sleep"));
 btnHibernate.addEventListener("click", () => runCmd("hibernate"));
@@ -203,6 +513,16 @@ btnResume.addEventListener("click", () => runCmd("resume"));
 btnMute.addEventListener("click", () =>
   runCmd("set_mic_mute", { muted: !micMuted }),
 );
+btnMinimize.addEventListener("click", () => {
+  if (invoke) {
+    invoke("set_hud_mode", { mode: "mini" })
+      .then((m) => setMode(m))
+      .catch(() => {});
+  }
+});
+btnHide.addEventListener("click", () => {
+  if (invoke) invoke("hide_hud").catch(() => {});
+});
 btnControls.addEventListener("click", () => {
   if (invoke) invoke("show_settings").catch(() => {});
 });
@@ -217,28 +537,51 @@ hudTextForm.addEventListener("submit", async (e) => {
 
 async function init() {
   if (listen) {
+    await listen("softwake://hud-mode", (e) => {
+      if (typeof e.payload === "string") setMode(e.payload);
+    });
     await listen("softwake://event", (e) => handleDaemonEvent(e.payload));
     await listen("softwake://status", (e) => applyStatus(e.payload));
     await listen("softwake://setup", (e) => applySetup(e.payload));
+    await listen("softwake://xai-auth", (e) => {
+      if (e.payload && typeof e.payload.signed_in === "boolean") {
+        xaiSignedIn = e.payload.signed_in;
+        renderSetupBanner();
+      }
+    });
     await listen("softwake://disconnected", () => {
-      hudState.textContent = "offline";
-      hudPhase.textContent = "idle";
-      hudPhase.className = "phase-pill phase-idle";
+      connected = false;
       hudDetail.textContent = "Daemon unreachable — waiting…";
       applyAudioLevel(0, false);
+      updateControls();
     });
   }
 
   if (invoke) {
     try {
+      setMode(await invoke("get_hud_mode"));
+    } catch {
+      setMode(currentMode);
+    }
+    try {
+      const auth = await invoke("xai_auth_status");
+      if (auth && typeof auth.signed_in === "boolean") {
+        xaiSignedIn = auth.signed_in;
+      }
+    } catch {
+      // Local auth check optional during early startup.
+    }
+    try {
       applyStatus(await invoke("status"));
     } catch {
+      connected = false;
       hudDetail.textContent = "Connecting to softwaked…";
+      updateControls();
     }
     try {
       applySetup(await invoke("setup_status"));
     } catch {
-      // Daemon may still be starting; bridge will push softwake://setup on connect.
+      // Daemon may still be starting; bridge pushes softwake://setup on connect.
     }
   }
 }

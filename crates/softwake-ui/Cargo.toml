@@ -22,11 +22,13 @@ serde.workspace = true
 serde_json.workspace = true
 softwake-ipc.workspace = true
 softwake-soul.workspace = true
+softwake-voice.workspace = true
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 
 [features]
-default = ["custom-protocol"]
+default = ["custom-protocol", "xai-s2s"]
 custom-protocol = ["tauri/custom-protocol"]
+xai-s2s = ["softwake-voice/xai-s2s"]
 
 [lints]
 workspace = true

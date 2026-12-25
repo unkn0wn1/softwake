@@ -1,7 +1,34 @@
-//! Tauri commands wired to the Phase-1 `softwake-ipc` schema.
+//! Tauri commands wired to `softwake-ipc`, HUD mode management, and xAI OAuth.
+
+use std::process::{Command as ProcessCommand, Stdio};
+use std::sync::{Mutex, PoisonError};
 
 use serde::Serialize;
-use softwake_ipc::{Client, Command, SetupStatus, Status, resolve_socket_path};
+use softwake_ipc::{Client, Command, SetupStatus, Status, VoiceBackend, resolve_socket_path};
+use softwake_voice::{
+    DevicePoll, UreqXaiTransport, XaiAuthStatus, current_xai_auth_status, delete_xai_tokens,
+    now_unix_ms, poll_device_token, save_xai_tokens, start_device_auth,
+    validate_xai_verification_url, xai_auth_path,
+};
+use tauri::Emitter;
+
+use crate::HudMode;
+
+#[derive(Debug, Clone)]
+struct PendingXaiDevice {
+    device_code: String,
+    expires_at_ms: u64,
+    interval_sec: u64,
+}
+
+static PENDING_XAI_DEVICE: Mutex<Option<PendingXaiDevice>> = Mutex::new(None);
+
+fn clear_pending_xai_device() {
+    let mut slot = PENDING_XAI_DEVICE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    *slot = None;
+}
 
 fn connect() -> Result<Client, String> {
     let path = resolve_socket_path(None).map_err(|error| error.to_string())?;
@@ -11,6 +38,16 @@ fn connect() -> Result<Client, String> {
 fn call(command: Command) -> Result<Status, String> {
     let mut client = connect()?;
     client.call(command).map_err(|error| error.to_string())
+}
+
+fn parse_backend_arg(raw: &str) -> Result<VoiceBackend, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "local" => Ok(VoiceBackend::Local),
+        "xai-s2s" | "xai_s2s" => Ok(VoiceBackend::XaiS2s),
+        other => Err(format!(
+            "unknown backend `{other}` (expected `local` or `xai-s2s`)"
+        )),
+    }
 }
 
 /// Current daemon status snapshot.
@@ -118,6 +155,347 @@ pub fn reload_soul() -> Result<Status, String> {
 )]
 pub fn show_settings(app: tauri::AppHandle) {
     crate::tray::show_settings(&app);
+}
+
+/// Return the current persisted HUD mode (`"mini"` or `"full"`).
+#[tauri::command]
+#[must_use]
+pub fn get_hud_mode() -> String {
+    crate::current_hud_mode().as_str().to_owned()
+}
+
+/// Switch the `"hud"` window between `"mini"` and `"full"` modes and persist it.
+///
+/// # Errors
+///
+/// Returns an error if `mode` is invalid or the HUD window is unavailable.
+#[tauri::command]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects owned AppHandle and String command arguments"
+)]
+pub fn set_hud_mode(app: tauri::AppHandle, mode: String) -> Result<String, String> {
+    let parsed = HudMode::parse(&mode)
+        .ok_or_else(|| format!("unknown HUD mode `{mode}` (expected `mini` or `full`)"))?;
+    let applied = crate::apply_hud_mode(&app, parsed)?;
+    Ok(applied.as_str().to_owned())
+}
+
+/// Hide the `"hud"` window completely to the system tray.
+///
+/// # Errors
+///
+/// Returns an error when the HUD window is unavailable or cannot be hidden.
+#[tauri::command]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects an owned AppHandle into window commands"
+)]
+pub fn hide_hud(app: tauri::AppHandle) -> Result<(), String> {
+    crate::hide_hud_window(&app)
+}
+
+/// Restore and show the `"hud"` window in the requested or last persisted mode.
+///
+/// # Errors
+///
+/// Returns an error if `mode` is invalid or the HUD window cannot be shown.
+#[tauri::command]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects owned AppHandle and Option<String> command arguments"
+)]
+pub fn show_hud(app: tauri::AppHandle, mode: Option<String>) -> Result<(), String> {
+    let parsed = match mode {
+        Some(raw) => Some(
+            HudMode::parse(&raw)
+                .ok_or_else(|| format!("unknown HUD mode `{raw}` (expected `mini` or `full`)"))?,
+        ),
+        None => None,
+    };
+    crate::show_hud_window(&app, parsed)
+}
+
+/// Switch the daemon's active awake voice backend (`"local"` or `"xai-s2s"`) and optional xAI voice.
+///
+/// # Errors
+///
+/// Returns an error when `backend` is invalid or the daemon rejects the change.
+#[tauri::command]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects owned String command arguments"
+)]
+pub fn set_backend(backend: String, voice: Option<String>) -> Result<Status, String> {
+    let parsed = parse_backend_arg(&backend)?;
+    let cleaned_voice = voice.and_then(|v| {
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    });
+    let mut client = connect()?;
+    client
+        .set_backend(parsed, cleaned_voice)
+        .map_err(|error| error.to_string())
+}
+
+/// Local-only xAI authentication status returned to the UI (never includes tokens).
+#[derive(Debug, Clone, Serialize)]
+pub struct XaiAuthUiStatus {
+    /// Whether any xAI credential (`oauth` or `api_key`) is configured locally.
+    pub signed_in: bool,
+    /// Credential source (`"oauth"`, `"api_key"`, or `"none"`).
+    pub source: &'static str,
+    /// Optional OAuth access-token expiry timestamp in Unix milliseconds.
+    pub expires_at_ms: Option<u64>,
+}
+
+fn build_xai_auth_ui_status() -> XaiAuthUiStatus {
+    match current_xai_auth_status() {
+        XaiAuthStatus::SignedInOAuth { expires_at_ms, .. } => XaiAuthUiStatus {
+            signed_in: true,
+            source: "oauth",
+            expires_at_ms: (expires_at_ms > 0).then_some(expires_at_ms),
+        },
+        XaiAuthStatus::ApiKeyEnv => XaiAuthUiStatus {
+            signed_in: true,
+            source: "api_key",
+            expires_at_ms: None,
+        },
+        XaiAuthStatus::NotSignedIn => XaiAuthUiStatus {
+            signed_in: false,
+            source: "none",
+            expires_at_ms: None,
+        },
+    }
+}
+
+/// Read local xAI credential status with zero network I/O (never exposes tokens).
+///
+/// # Errors
+///
+/// Currently infallible; returns `Result` for uniform Tauri command handling.
+#[tauri::command]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "uniform Result signature for Tauri frontend invoke error handling"
+)]
+pub fn xai_auth_status() -> Result<XaiAuthUiStatus, String> {
+    Ok(build_xai_auth_ui_status())
+}
+
+/// Public device-code sign-in details returned to the UI (`device_code` stays in Rust).
+#[derive(Debug, Clone, Serialize)]
+pub struct XaiDeviceStartUi {
+    /// Short human-readable verification code displayed to the user.
+    pub user_code: String,
+    /// Validated `https://auth.x.ai` verification URL.
+    pub verification_url: String,
+    /// Server-requested poll interval in seconds.
+    pub interval_sec: u64,
+    /// Remaining lifetime of the device code in seconds.
+    pub expires_in_sec: u64,
+}
+
+/// Start RFC 8628 xAI device-code sign-in and store `device_code` privately in Rust.
+///
+/// # Errors
+///
+/// Returns an error if the OAuth endpoint fails or returns an invalid verification URL.
+#[tauri::command]
+pub async fn xai_oauth_start() -> Result<XaiDeviceStartUi, String> {
+    let start = tauri::async_runtime::spawn_blocking(|| {
+        let transport = UreqXaiTransport::new();
+        start_device_auth(&transport, now_unix_ms()).map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+
+    validate_xai_verification_url(&start.verification_url).map_err(|err| err.to_string())?;
+    let interval_sec = start.interval_sec.max(1);
+    let expires_in_sec = start.expires_at_ms.saturating_sub(now_unix_ms()) / 1000;
+
+    {
+        let mut slot = PENDING_XAI_DEVICE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *slot = Some(PendingXaiDevice {
+            device_code: start.device_code,
+            expires_at_ms: start.expires_at_ms,
+            interval_sec,
+        });
+    }
+
+    Ok(XaiDeviceStartUi {
+        user_code: start.user_code,
+        verification_url: start.verification_url,
+        interval_sec,
+        expires_in_sec,
+    })
+}
+
+/// Result of one xAI device-code token poll returned to the UI.
+#[derive(Debug, Clone, Serialize)]
+pub struct XaiDevicePollUi {
+    /// `"pending"`, `"slow_down"`, `"complete"`, `"expired"`, or `"denied"`.
+    pub status: &'static str,
+    /// Recommended poll interval in seconds when pending or slowed down.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interval_sec: Option<u64>,
+    /// Safe display message on denial or expiry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Poll the active xAI device-code authorization once and persist tokens atomically on completion.
+///
+/// # Errors
+///
+/// Returns an error when no device flow is active, polling fails, or saving tokens fails.
+#[tauri::command]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects an owned AppHandle into window commands"
+)]
+pub async fn xai_oauth_poll(app: tauri::AppHandle) -> Result<XaiDevicePollUi, String> {
+    let pending = {
+        let mut slot = PENDING_XAI_DEVICE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(current) = slot.clone() else {
+            return Err("no xAI sign-in flow in progress".to_owned());
+        };
+        if now_unix_ms() >= current.expires_at_ms {
+            *slot = None;
+            return Ok(XaiDevicePollUi {
+                status: "expired",
+                interval_sec: None,
+                message: Some("xAI device code expired".to_owned()),
+            });
+        }
+        current
+    };
+
+    let poll_result = tauri::async_runtime::spawn_blocking(move || {
+        let transport = UreqXaiTransport::new();
+        poll_device_token(
+            &transport,
+            &pending.device_code,
+            pending.interval_sec,
+            now_unix_ms(),
+        )
+        .map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+
+    match poll_result {
+        DevicePoll::Pending { interval_sec } => Ok(XaiDevicePollUi {
+            status: "pending",
+            interval_sec: Some(interval_sec.max(1)),
+            message: None,
+        }),
+        DevicePoll::SlowDown { interval_sec } => {
+            let next = interval_sec.max(1);
+            let mut slot = PENDING_XAI_DEVICE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(active) = slot.as_mut() {
+                active.interval_sec = next;
+            }
+            Ok(XaiDevicePollUi {
+                status: "slow_down",
+                interval_sec: Some(next),
+                message: None,
+            })
+        }
+        DevicePoll::Tokens(tokens) => {
+            save_xai_tokens(&xai_auth_path(), &tokens).map_err(|err| err.to_string())?;
+            clear_pending_xai_device();
+            let _ = app.emit("softwake://xai-auth", build_xai_auth_ui_status());
+            Ok(XaiDevicePollUi {
+                status: "complete",
+                interval_sec: None,
+                message: None,
+            })
+        }
+        DevicePoll::Expired { message } => {
+            clear_pending_xai_device();
+            Ok(XaiDevicePollUi {
+                status: "expired",
+                interval_sec: None,
+                message: Some(message),
+            })
+        }
+        DevicePoll::Denied { message } => {
+            clear_pending_xai_device();
+            Ok(XaiDevicePollUi {
+                status: "denied",
+                interval_sec: None,
+                message: Some(message),
+            })
+        }
+    }
+}
+
+/// Cancel any pending xAI sign-in flow and delete persisted `xai-auth.json` credentials.
+///
+/// # Errors
+///
+/// Returns an error if deleting `xai-auth.json` fails.
+#[tauri::command]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects an owned AppHandle into window commands"
+)]
+pub fn xai_oauth_sign_out(app: tauri::AppHandle) -> Result<(), String> {
+    clear_pending_xai_device();
+    delete_xai_tokens(&xai_auth_path()).map_err(|err| err.to_string())?;
+    let _ = app.emit("softwake://xai-auth", build_xai_auth_ui_status());
+    Ok(())
+}
+
+/// Open a validated `https://auth.x.ai` verification URL in the user's system browser.
+///
+/// # Errors
+///
+/// Returns an error if `url` fails the strict `https://auth.x.ai` allowlist or
+/// launching the OS browser fails.
+#[tauri::command]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects owned String command arguments"
+)]
+pub fn open_xai_verification_url(url: String) -> Result<(), String> {
+    let valid = validate_xai_verification_url(&url).map_err(|err| err.to_string())?;
+    #[cfg(target_os = "macos")]
+    let spawn = ProcessCommand::new("open")
+        .arg(valid)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    #[cfg(target_os = "windows")]
+    let spawn = ProcessCommand::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", valid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let spawn = ProcessCommand::new("xdg-open")
+        .arg(valid)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+
+    spawn
+        .map(|_| ())
+        .map_err(|err| format!("failed to launch browser: {err}"))
 }
 
 /// Build metadata for the desktop shell.

@@ -1406,7 +1406,35 @@ fn phase15_xai_s2s_e2e_sleep_gate_stream_resample_aec_barge_in_and_sync_close() 
         msg.contains(r#""type":"response.cancel""#)
     });
 
-    // Also verify typed SendTextTurn forwards conversation.item.create + response.create.
+    // Trailing output_audio.done + output_audio_transcript.done + response.done
+    // from the cancelled response must remain suppressed (no stale TurnCompleted).
+    hub.push_server_json(r#"{"type":"response.output_audio.done"}"#);
+    hub.push_server_json(
+        r#"{"type":"response.output_audio_transcript.done","transcript":"Stale cancelled reply"}"#,
+    );
+    hub.push_server_json(r#"{"type":"response.done"}"#);
+
+    // Verify typed SendTextTurn mid-speech cancels the active response before sending
+    // conversation.item.create + response.create.
+    let mid_speech_24k = vec![6_000_i16; 4_800];
+    hub.push_server_pcm24k_delta(&mid_speech_24k);
+    let mid_events = read_events_until(&mut sub, Duration::from_secs(3), |ev| {
+        matches!(
+            ev,
+            DaemonEvent::TurnPhaseChanged {
+                phase: TurnPhase::Speaking
+            }
+        )
+    });
+    assert!(
+        !mid_events.iter().any(|ev| matches!(
+            ev,
+            DaemonEvent::TurnCompleted { reply } if reply.contains("Stale cancelled reply")
+        )),
+        "trailing TranscriptDone after OutputAudioDone must not emit stale TurnCompleted"
+    );
+
+    let sent_before_text = hub.sent_snapshot().len();
     ctl.send_text_turn("Quick check").expect("text turn");
     let _item = hub.wait_sent_matching("conversation.item.create", |msg| {
         msg.contains(r#""type":"conversation.item.create""#) && msg.contains("Quick check")
@@ -1414,6 +1442,19 @@ fn phase15_xai_s2s_e2e_sleep_gate_stream_resample_aec_barge_in_and_sync_close() 
     let _create = hub.wait_sent_matching("response.create", |msg| {
         msg.contains(r#""type":"response.create""#)
     });
+    let sent_tail = &hub.sent_snapshot()[sent_before_text..];
+    let cancel_idx = sent_tail
+        .iter()
+        .position(|m| m.contains(r#""type":"response.cancel""#))
+        .expect("SendTextTurn during active speech must emit response.cancel first");
+    let item_idx = sent_tail
+        .iter()
+        .position(|m| m.contains(r#""type":"conversation.item.create""#))
+        .expect("conversation.item.create present");
+    assert!(
+        cancel_idx < item_idx,
+        "response.cancel ({cancel_idx}) must precede conversation.item.create ({item_idx})"
+    );
 
     // -------------------------------------------------------------------------
     // 6. "softwake sleep" triggers synchronous WS close + Earcon::Sleep + zero-network Sleep!
