@@ -36,10 +36,13 @@ jobs:
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install UI, PipeWire, and AppImage system libraries
+      - name: Install UI, ALSA, and AppImage system libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            libasound2-dev \
+            pkg-config \
+            cmake \
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
@@ -47,19 +50,17 @@ jobs:
             libxdo-dev \
             libssl-dev \
             libdbus-1-dev \
-            libpipewire-0.3-dev \
             libfuse2 \
             desktop-file-utils
 
       - name: Install tauri-cli
         run: cargo install tauri-cli --version "^2" --locked
 
-      - name: Build release binaries
-        # softwaked ctl is the same binary. sherpa-kws omitted so Releases do
-        # not download ONNX weights in CI.
+      - name: Build release binaries (local-full)
+        # Ships sherpa-onnx VAD/KWS/STT/TTS + cpal native audio + AEC3 + Smart Turn + setup downloader.
         run: |
-          cargo build --release -p softwake-daemon --features live-http,pipewire-capture
-          cargo build --release -p softwake-ui --features live-http
+          cargo build --release -p softwake-daemon --features local-full
+          cargo build --release -p softwake-ui
 
       - name: Stage softwaked sidecar for Tauri
         run: ./scripts/stage-sidecar.sh
@@ -68,7 +69,7 @@ jobs:
         working-directory: crates/softwake-ui
         env:
           NO_STRIP: true
-        run: cargo tauri build --bundles appimage --features live-http --config tauri.release.conf.json
+        run: cargo tauri build --bundles appimage --config tauri.release.conf.json
 
       - name: Stage Linux assets
         run: |
@@ -129,11 +130,12 @@ jobs:
         shell: bash
         run: cargo install tauri-cli --version "^2" --locked
 
-      - name: Build release binaries
+      - name: Build release binaries (local-full)
+        # Ships cpal WASAPI + AEC3 + sherpa-onnx VAD/KWS/STT/TTS + Smart Turn + setup downloader.
         shell: bash
         run: |
-          cargo build --release -p softwake-daemon --features live-http,wasapi-capture
-          cargo build --release -p softwake-ui --features live-http
+          cargo build --release -p softwake-daemon --features local-full
+          cargo build --release -p softwake-ui
 
       - name: Stage softwaked sidecar for Tauri
         shell: bash
@@ -142,7 +144,7 @@ jobs:
       - name: Build NSIS setup.exe (softwake-ui + softwaked)
         working-directory: crates/softwake-ui
         shell: bash
-        run: cargo tauri build --bundles nsis --features live-http --config tauri.release.conf.json
+        run: cargo tauri build --bundles nsis --config tauri.release.conf.json
 
       - name: Stage Windows assets
         shell: bash

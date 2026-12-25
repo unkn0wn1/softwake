@@ -1,9 +1,6 @@
-//! System tray: state-aware icon and Controls / Quit menu.
+//! System tray: state-aware icon and Controls / Quit menu driven by push events.
 
-use std::sync::Mutex;
-use std::time::Duration;
-
-use softwake_ipc::{Client, Command, VoiceState, resolve_socket_path};
+use softwake_ipc::VoiceState;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -11,14 +8,14 @@ use tauri::{AppHandle, Manager, Runtime};
 
 const TRAY_ID: &str = "softwake";
 
-struct TrayIcons {
+pub(crate) struct TrayIcons {
     sleep: Image<'static>,
     awake: Image<'static>,
     hibernate: Image<'static>,
 }
 
 impl TrayIcons {
-    fn load() -> tauri::Result<Self> {
+    pub(crate) fn load() -> tauri::Result<Self> {
         Ok(Self {
             sleep: Image::from_bytes(include_bytes!("../icons/tray-sleep.png"))?,
             awake: Image::from_bytes(include_bytes!("../icons/tray-awake.png"))?,
@@ -26,7 +23,7 @@ impl TrayIcons {
         })
     }
 
-    fn for_state(&self, state: VoiceState) -> Image<'_> {
+    pub(crate) fn for_state(&self, state: VoiceState) -> Image<'_> {
         match state {
             VoiceState::Sleep => self.sleep.clone(),
             VoiceState::Awake => self.awake.clone(),
@@ -35,14 +32,15 @@ impl TrayIcons {
     }
 }
 
-/// Build the tray and start a light status poll that refreshes the icon and label.
+/// Build the tray icon and menu, returning the live status [`MenuItem`] updated
+/// by [`crate::events::start_event_bridge`].
 ///
 /// # Errors
 ///
 /// Returns a Tauri error when the menu or tray icon cannot be created.
-pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<MenuItem<R>> {
     let icons = TrayIcons::load()?;
-    let status_item = MenuItem::with_id(app, "status", "Status: …", false, None::<&str>)?;
+    let status_item = MenuItem::with_id(app, "status", "Status: connecting…", false, None::<&str>)?;
     let settings_item = MenuItem::with_id(app, "settings", "Controls", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
@@ -59,51 +57,31 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         })
         .build(app)?;
 
-    let handle = app.clone();
-    let last_state = Mutex::new(None::<VoiceState>);
-    let _ = std::thread::Builder::new()
-        .name("softwake-tray-poll".into())
-        .spawn(move || {
-            let icons = TrayIcons::load().ok();
-            loop {
-                if let Some((state, label)) = fetch_state() {
-                    let _ = status_item.set_text(&label);
-                    let mut guard = last_state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if guard.as_ref() != Some(&state) {
-                        *guard = Some(state);
-                        if let (Some(icons), Some(tray)) =
-                            (icons.as_ref(), handle.tray_by_id(TRAY_ID))
-                        {
-                            let _ = tray.set_icon(Some(icons.for_state(state)));
-                        }
-                    }
-                } else {
-                    let _ = status_item.set_text("Status: daemon unreachable");
-                    let mut guard = last_state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *guard = None;
-                }
-                std::thread::sleep(Duration::from_millis(1500));
-            }
-        });
-
-    Ok(())
+    Ok(status_item)
 }
 
-fn fetch_state() -> Option<(VoiceState, String)> {
-    let path = resolve_socket_path(None).ok()?;
-    let mut client = Client::connect(&path).ok()?;
-    let status = client.call(Command::GetStatus).ok()?;
-    let mute = if status.mic_muted { " · muted" } else { "" };
-    let label = match status.state {
+pub(crate) fn update_tray_state<R: Runtime>(
+    app: &AppHandle<R>,
+    status_item: &MenuItem<R>,
+    icons: Option<&TrayIcons>,
+    last_state: &mut Option<VoiceState>,
+    state: VoiceState,
+    mic_muted: bool,
+) {
+    let mute = if mic_muted { " · muted" } else { "" };
+    let label = match state {
         VoiceState::Awake => format!("Status: awake{mute}"),
         VoiceState::Sleep => format!("Status: sleep (listening){mute}"),
         VoiceState::Hibernate => format!("Status: hibernate (mic off){mute}"),
     };
-    Some((status.state, label))
+    let _ = status_item.set_text(&label);
+
+    if *last_state != Some(state) {
+        *last_state = Some(state);
+        if let (Some(icons), Some(tray)) = (icons, app.tray_by_id(TRAY_ID)) {
+            let _ = tray.set_icon(Some(icons.for_state(state)));
+        }
+    }
 }
 
 pub(crate) fn show_settings<R: Runtime>(app: &AppHandle<R>) {

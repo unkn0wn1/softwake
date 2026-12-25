@@ -1,12 +1,48 @@
-//! Softwake Phase-1 daemon (`softwaked`).
+//! Softwake Phase-1 event-driven local voice daemon (`softwaked`).
 //!
-//! Strictly scoped to local **Wake -> Conversation -> Sleep** (ADR-0054).
-//! Boots into [`softwake_state::VoiceState::Sleep`] with zero network access.
+//! Strictly scoped to local **Sleep -> Wake -> Duplex Conversation (with AEC
+//! barge-in) -> Sleep** (ADR-0054):
+//!
+//! - [`audio_loop`]: Real-time 10 ms DSP thread (`FullDuplexProcessor` WebRTC
+//!   AEC3 + `SleepGate` Silero VAD/KWS + `<20 ms` barge-in + `TurnDetector`).
+//! - [`supervisor`]: State actor owning `softwake-state::Machine`, four-file
+//!   `softwake-soul`, and push-event IPC subscribers. Always boots in `Sleep`
+//!   with zero network I/O.
+//! - [`worker`]: Conversation worker streaming `STT -> LLM -> Kokoro TTS` into
+//!   [`PlaybackAudioSink`] without ever blocking the audio or supervisor threads.
+//! - [`setup`] & [`doctor`]: One-command local model provisioning and consumer
+//!   hardware / Intel Arc Vulkan diagnostics.
 
-mod cli;
-mod runtime;
-mod serve;
+pub mod audio_loop;
+pub mod audio_sink;
+pub mod cli;
+pub mod doctor;
+pub mod serve;
+pub mod setup;
+pub mod supervisor;
+pub mod worker;
 
+pub use audio_sink::{ActiveCancel, AudioControl, DirectPlaybackSink, PlaybackAudioSink};
 pub use cli::execute;
-pub use runtime::{DaemonRuntime, TransitionOutcome, build_stamp};
-pub use serve::{ServeError, run as run_serve};
+pub use doctor::{DoctorOptions, DoctorReport, format_doctor_report, run_doctor};
+pub use serve::{ServeError, ServeOptions, run as run_serve, serve_with_handle};
+pub use setup::{
+    DEFAULT_LLM_URL, PlannedAsset, SetupError, SetupOptions, SetupReport, SttChoice,
+    check_setup_status, ensure_default_soul_pack, format_setup_report, run_setup,
+};
+pub use supervisor::{ActorDaemon, DaemonHandle, SupervisorConfig, SupervisorMsg};
+pub use worker::{
+    BoxLlm, BoxStt, BoxTts, DaemonConversationEngine, LocalEngineAdapter, MissingStt, SilentTts,
+    TextOverrideStt, WorkerCmd,
+};
+
+/// Compile-time daemon build stamp (`0.1.0 · abc1234 · stamp`).
+#[must_use]
+pub fn build_stamp() -> String {
+    format!(
+        "{} · {} · {}",
+        env!("SOFTWAKE_DAEMON_VERSION"),
+        env!("SOFTWAKE_DAEMON_GIT_SHA"),
+        env!("SOFTWAKE_DAEMON_BUILT_AT"),
+    )
+}

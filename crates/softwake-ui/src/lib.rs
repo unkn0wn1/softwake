@@ -1,10 +1,12 @@
-//! Softwake Phase-1 desktop shell: system tray, floating HUD, and voice controls.
+//! Softwake Phase-1 desktop shell: system tray, push-event HUD, and voice controls.
 //!
-//! All state transitions go through [`softwake_ipc`] to `softwaked`. This crate
-//! never decides whether a voice-state transition is legal.
+//! All state transitions go through [`softwake_ipc`] to `softwaked`, and UI
+//! updates arrive via [`events::start_event_bridge`] push notifications
+//! (`softwake://event`) with zero status polling timers.
 
 mod commands;
 mod ensure_daemon;
+mod events;
 mod hud_pos;
 mod tray;
 
@@ -13,8 +15,8 @@ use tauri::{
 };
 
 const HUD_MARGIN: f64 = 16.0;
-const HUD_WIDTH: f64 = 320.0;
-const HUD_HEIGHT: f64 = 180.0;
+const HUD_WIDTH: f64 = 360.0;
+const HUD_HEIGHT: f64 = 460.0;
 
 /// Open the Softwake tray, HUD capsule, and Settings window.
 ///
@@ -25,19 +27,22 @@ pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             commands::status,
+            commands::setup_status,
             commands::wake,
             commands::sleep,
             commands::hibernate,
             commands::resume,
             commands::set_mic_mute,
+            commands::send_text_turn,
             commands::reload_soul,
             commands::show_settings,
             commands::app_build_info,
         ])
         .setup(|app| {
             ensure_daemon::ensure_daemon_running();
-            tray::install(app.handle())?;
+            let status_item = tray::install(app.handle())?;
             open_hud(app.handle())?;
+            events::start_event_bridge(app.handle().clone(), status_item);
             Ok(())
         })
         .on_window_event(|window, event| match window.label() {
@@ -107,7 +112,7 @@ fn open_hud<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let window = WebviewWindowBuilder::new(app, "hud", WebviewUrl::App("hud.html".into()))
         .title("Softwake")
         .inner_size(HUD_WIDTH, HUD_HEIGHT)
-        .resizable(false)
+        .resizable(true)
         .decorations(false)
         .always_on_top(true)
         .skip_taskbar(true)
@@ -139,11 +144,13 @@ pub(crate) fn reassert_hud_placement<R: tauri::Runtime>(app: &AppHandle<R>) {
 mod tests {
     const COMMANDS: &[&str] = &[
         "status",
+        "setup_status",
         "wake",
         "sleep",
         "hibernate",
         "resume",
         "set_mic_mute",
+        "send_text_turn",
         "reload_soul",
         "show_settings",
         "app_build_info",
@@ -151,11 +158,13 @@ mod tests {
 
     const PERMISSIONS: &[&str] = &[
         "allow-status",
+        "allow-setup-status",
         "allow-wake",
         "allow-sleep",
         "allow-hibernate",
         "allow-resume",
         "allow-set-mic-mute",
+        "allow-send-text-turn",
         "allow-reload-soul",
         "allow-show-settings",
         "allow-app-build-info",

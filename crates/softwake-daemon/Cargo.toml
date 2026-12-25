@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 rust-version.workspace = true
-description = "Softwake Phase-1 local voice daemon (softwaked)"
+description = "Softwake Phase-1 event-driven local voice daemon (softwaked)"
 
 [[bin]]
 name = "softwaked"
@@ -23,14 +23,24 @@ softwake-voice.workspace = true
 softwake-wake.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+ureq = { version = "2.12", default-features = false }
+bzip2 = { version = "0.5", optional = true }
+tar = { version = "0.4", optional = true }
 
 [features]
 default = []
-# Real sherpa-onnx KWS when weights are installed. Off in CI.
-sherpa-kws = ["softwake-wake/sherpa-kws"]
-# Temporary no-op shims for existing ci.yml until workflow updates land.
-live-http = []
-wasapi-capture = []
+# Real sherpa-onnx VAD, KWS, Moonshine/Parakeet STT, and Kokoro-82M TTS.
+sherpa-local = ["softwake-wake/sherpa-local", "softwake-voice/sherpa-local"]
+# Backwards-compatible alias for sherpa-local.
+sherpa-kws = ["sherpa-local"]
+# Dynamic ONNX Runtime Smart Turn v3.2 end-of-turn detector.
+smart-turn = ["softwake-voice/smart-turn"]
+# Native cpal full-duplex audio on Linux/BSD (Windows/macOS always enable cpal).
+cpal-native = ["softwake-audio/cpal-native"]
+# HTTPS model downloader + tar.bz2 extraction for `softwaked setup`.
+setup-download = ["ureq/tls", "softwake-voice/https", "dep:bzip2", "dep:tar"]
+# Full Phase-1 local voice bundle shipped in release installers.
+local-full = ["sherpa-local", "smart-turn", "cpal-native", "setup-download"]
 
 [lints]
 workspace = true

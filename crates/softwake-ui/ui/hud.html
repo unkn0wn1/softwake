@@ -7,17 +7,48 @@
     <link rel="stylesheet" href="hud.css" />
   </head>
   <body>
-    <div id="hud" class="hud" data-tauri-drag-region>
-      <div class="hud-top">
-        <span id="hud-dot" class="dot dot-sleep"></span>
-        <span id="hud-state" class="hud-state">sleep</span>
+    <div id="hud" class="hud">
+      <header class="hud-header" data-tauri-drag-region>
+        <div id="hud-orb" class="orb orb-sleep" aria-hidden="true"></div>
+        <div class="hud-title-group" data-tauri-drag-region>
+          <div class="hud-state-row">
+            <span id="hud-state" class="hud-state">sleep</span>
+            <span id="hud-phase" class="phase-pill phase-idle">idle</span>
+          </div>
+          <div id="hud-detail" class="hud-detail">Listening locally</div>
+        </div>
         <button id="hud-controls" class="hud-icon" type="button" title="Controls">⚙</button>
+      </header>
+
+      <div class="level-wrap" aria-label="Audio level">
+        <div id="hud-level-bar" class="level-bar"></div>
       </div>
-      <div id="hud-detail" class="hud-detail">Listening locally</div>
-      <div class="hud-actions">
-        <button id="hud-toggle-wake" type="button">Wake</button>
-        <button id="hud-toggle-mute" type="button">Mute</button>
+
+      <div id="hud-setup-banner" class="setup-banner" hidden>
+        <strong id="hud-setup-title">Setup incomplete</strong>
+        <span id="hud-setup-detail">Run <code>softwaked setup</code> and <code>softwaked doctor</code>.</span>
       </div>
+
+      <section id="hud-feed" class="hud-feed" aria-live="polite"></section>
+
+      <form id="hud-text-form" class="hud-composer">
+        <input
+          id="hud-text-input"
+          type="text"
+          placeholder="Wake Softwake to type a turn…"
+          autocomplete="off"
+          disabled
+        />
+        <button id="hud-text-send" type="submit" disabled>Send</button>
+      </form>
+
+      <footer class="hud-actions">
+        <button id="hud-btn-wake" type="button">Wake</button>
+        <button id="hud-btn-sleep" type="button" disabled>Sleep</button>
+        <button id="hud-btn-hibernate" type="button">Hibernate</button>
+        <button id="hud-btn-resume" type="button" hidden>Resume</button>
+        <button id="hud-btn-mute" type="button">Mute Mic</button>
+      </footer>
     </div>
     <script src="hud.js"></script>
   </body>

@@ -1,0 +1,383 @@
+//! Diagnostic checks for `softwaked doctor`.
+//!
+//! Verifies OS/arch, compiled features, audio input/output devices, pure-Rust
+//! WebRTC AEC3 self-check, four-file soul pack, all Phase-1 ONNX & GGUF models,
+//! `llama-server` presence on `PATH`, local LLM endpoint reachability, and
+//! prints Intel Arc Vulkan launch guidance.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use softwake_audio::{
+    AudioDeviceDirection, AudioDeviceInfo, EchoCanceller, FRAME_SAMPLES, list_audio_devices,
+};
+use softwake_ipc::SetupStatus;
+use softwake_soul::SoulDir;
+
+use crate::build_stamp;
+use crate::setup::{DEFAULT_LLM_URL, check_setup_status, detect_installed_gguf};
+
+/// Options controlling `softwaked doctor`.
+#[derive(Debug, Clone)]
+pub struct DoctorOptions {
+    /// Root local model data directory.
+    pub data_dir: PathBuf,
+    /// Four-file soul pack directory.
+    pub soul_dir: SoulDir,
+    /// Local LLM base URL to probe (default `http://127.0.0.1:8080`).
+    pub llm_url: String,
+}
+
+impl DoctorOptions {
+    /// Construct default doctor options for `soul_dir`.
+    #[must_use]
+    pub fn with_defaults(soul_dir: SoulDir) -> Self {
+        Self {
+            data_dir: softwake_wake::softwake_data_dir(),
+            soul_dir,
+            llm_url: DEFAULT_LLM_URL.to_owned(),
+        }
+    }
+}
+
+/// Summary of `softwaked doctor` checks.
+#[derive(Debug, Clone)]
+pub struct DoctorReport {
+    /// OS name (`linux`, `windows`, `macos`, ...).
+    pub os: &'static str,
+    /// CPU architecture (`x86_64`, `aarch64`, ...).
+    pub arch: &'static str,
+    /// Compile-time daemon build stamp.
+    pub build: String,
+    /// Compiled Phase-1 capability flags.
+    pub compiled_features: Vec<&'static str>,
+    /// Enumerated audio devices or reason unavailable.
+    pub audio_devices: Result<Vec<AudioDeviceInfo>, String>,
+    /// Whether the pure-Rust WebRTC AEC3 self-check passed.
+    pub aec3_ok: bool,
+    /// AEC3 self-check diagnostic detail.
+    pub aec3_detail: String,
+    /// Soul pack and Phase-1 model installation status.
+    pub setup: SetupStatus,
+    /// Resolved `llama-server` path on `PATH`, if found.
+    pub llama_server_path: Option<PathBuf>,
+    /// Whether the configured LLM endpoint answered `/health` or `/v1/models`.
+    pub llm_reachable: bool,
+    /// Short LLM endpoint reachability summary.
+    pub llm_probe_detail: String,
+    /// Detected GGUF path (or recommended target path for Intel Arc guidance).
+    pub gguf_hint_path: PathBuf,
+}
+
+/// Execute all `softwaked doctor` diagnostics.
+#[must_use]
+pub fn run_doctor(options: &DoctorOptions) -> DoctorReport {
+    let mut compiled_features = Vec::new();
+    if cfg!(any(
+        feature = "cpal-native",
+        target_os = "windows",
+        target_os = "macos"
+    )) {
+        compiled_features.push("cpal-native");
+    }
+    if cfg!(feature = "sherpa-local") {
+        compiled_features.push("sherpa-local");
+    }
+    if cfg!(feature = "smart-turn") {
+        compiled_features.push("smart-turn");
+    }
+    if cfg!(feature = "setup-download") {
+        compiled_features.push("setup-download");
+    }
+
+    let audio_devices = list_audio_devices().map_err(|err| err.to_string());
+    let (aec3_ok, aec3_detail) = run_aec3_self_check();
+    let setup = check_setup_status(&options.soul_dir, &options.data_dir, &options.llm_url);
+    let llama_server_path = find_on_path(llama_server_binary_name());
+    let (llm_reachable, llm_probe_detail) = probe_llm_endpoint(&options.llm_url);
+    let gguf_hint_path = detect_installed_gguf(&options.data_dir).unwrap_or_else(|| {
+        options
+            .data_dir
+            .join("llm")
+            .join("Qwen2.5-3B-Instruct-Q4_K_M.gguf")
+    });
+
+    DoctorReport {
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        build: build_stamp(),
+        compiled_features,
+        audio_devices,
+        aec3_ok,
+        aec3_detail,
+        setup,
+        llama_server_path,
+        llm_reachable,
+        llm_probe_detail,
+        gguf_hint_path,
+    }
+}
+
+/// Format [`DoctorReport`] as a crisp terminal report.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn format_doctor_report(report: &DoctorReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Softwake Doctor");
+    let _ = writeln!(out, "===============");
+    let _ = writeln!(out, "Platform : {} / {}", report.os, report.arch);
+    let _ = writeln!(out, "Build    : {}", report.build);
+    let features = if report.compiled_features.is_empty() {
+        "none (mock-only build; rebuild with `--features local-full`)".to_owned()
+    } else {
+        report.compiled_features.join(", ")
+    };
+    let _ = writeln!(out, "Features : {features}");
+
+    let _ = writeln!(out, "\n[Audio Devices]");
+    match &report.audio_devices {
+        Ok(devices) if devices.is_empty() => {
+            let _ = writeln!(out, "  WARN  No audio devices detected by host.");
+        }
+        Ok(devices) => {
+            let inputs: Vec<&AudioDeviceInfo> = devices
+                .iter()
+                .filter(|d| {
+                    matches!(
+                        d.direction,
+                        AudioDeviceDirection::Input | AudioDeviceDirection::Duplex
+                    )
+                })
+                .collect();
+            let outputs: Vec<&AudioDeviceInfo> = devices
+                .iter()
+                .filter(|d| {
+                    matches!(
+                        d.direction,
+                        AudioDeviceDirection::Output | AudioDeviceDirection::Duplex
+                    )
+                })
+                .collect();
+            let _ = writeln!(
+                out,
+                "  OK    Detected {} input(s), {} output(s):",
+                inputs.len(),
+                outputs.len()
+            );
+            for dev in devices {
+                let mut tags = Vec::new();
+                if dev.is_default_input {
+                    tags.push("default-in");
+                }
+                if dev.is_default_output {
+                    tags.push("default-out");
+                }
+                let tag_str = if tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", tags.join(", "))
+                };
+                let rate = dev
+                    .default_sample_rate_hz
+                    .map_or_else(|| "?".to_owned(), |r| format!("{r} Hz"));
+                let _ = writeln!(
+                    out,
+                    "        - {:?}: {} ({rate}){tag_str}",
+                    dev.direction, dev.name
+                );
+            }
+        }
+        Err(reason) => {
+            let _ = writeln!(out, "  WARN  Audio enumeration unavailable: {reason}");
+        }
+    }
+
+    let _ = writeln!(out, "\n[WebRTC AEC3]");
+    let aec_mark = if report.aec3_ok { "OK  " } else { "FAIL" };
+    let _ = writeln!(out, "  {aec_mark}  {}", report.aec3_detail);
+
+    let _ = writeln!(out, "\n[Soul Pack]");
+    if report.setup.soul_ready {
+        let _ = writeln!(out, "  OK    {}", report.setup.soul_dir);
+    } else {
+        let _ = writeln!(
+            out,
+            "  MISS  {} ({})",
+            report.setup.soul_dir,
+            report
+                .setup
+                .soul_reason
+                .as_deref()
+                .unwrap_or("run `softwaked setup`")
+        );
+    }
+
+    let _ = writeln!(out, "\n[Phase-1 Local Models]");
+    for model in &report.setup.models {
+        let mark = if model.installed { "OK  " } else { "MISS" };
+        let _ = writeln!(
+            out,
+            "  {mark}  [{:<4}] {} -> {}",
+            model.stage, model.name, model.path
+        );
+        if !model.missing_files.is_empty() {
+            let _ = writeln!(
+                out,
+                "               missing: {}",
+                model.missing_files.join(", ")
+            );
+        }
+    }
+
+    let _ = writeln!(out, "\n[Local LLM / llama-server]");
+    match &report.llama_server_path {
+        Some(path) => {
+            let _ = writeln!(out, "  OK    llama-server found: {}", path.display());
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "  MISS  `llama-server` not found on PATH (download official Vulkan release from https://github.com/ggml-org/llama.cpp/releases)"
+            );
+        }
+    }
+    let llm_mark = if report.llm_reachable { "OK  " } else { "INFO" };
+    let _ = writeln!(
+        out,
+        "  {llm_mark}  Endpoint {} -> {}",
+        report.setup.llm_endpoint, report.llm_probe_detail
+    );
+
+    let _ = writeln!(out, "\n[Intel Arc / Consumer Vulkan Quickstart]");
+    let _ = writeln!(
+        out,
+        "  llama-server --device Vulkan -ngl 99 --model \"{}\" --host 127.0.0.1 --port 8080 --ctx-size 4096",
+        report.gguf_hint_path.display()
+    );
+    let _ = writeln!(
+        out,
+        "  (Or point Softwake at Ollama / OpenVINO: `softwaked serve --llm-url http://127.0.0.1:11434/v1/chat/completions`)"
+    );
+
+    out
+}
+
+fn run_aec3_self_check() -> (bool, String) {
+    let mut aec = EchoCanceller::new();
+    let far = [0.15_f32; FRAME_SAMPLES];
+    let near = [0.075_f32; FRAME_SAMPLES];
+    let mut clean = [0.0_f32; FRAME_SAMPLES];
+    let mut last_metrics = None;
+
+    for _ in 0..5 {
+        aec.feed_render_frame(&far);
+        last_metrics = Some(aec.process_capture_frame(&near, &mut clean));
+    }
+
+    let all_finite = clean.iter().all(|s| s.is_finite());
+    if all_finite {
+        let delay = last_metrics.map_or(0, |m| m.delay_ms);
+        (
+            true,
+            format!("pure-Rust WebRTC AEC3 active (16 kHz / 10 ms frames, delay_est={delay} ms)"),
+        )
+    } else {
+        (false, "AEC3 produced non-finite output".to_owned())
+    }
+}
+
+/// Platform filename for the `llama-server` binary.
+#[must_use]
+pub const fn llama_server_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    }
+}
+
+/// Search `PATH` for an executable file named `binary`.
+#[must_use]
+pub fn find_on_path(binary: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn probe_llm_endpoint(base_url: &str) -> (bool, String) {
+    let trimmed = base_url.trim_end_matches('/');
+    let root = trimmed
+        .strip_suffix("/v1/chat/completions")
+        .or_else(|| trimmed.strip_suffix("/v1"))
+        .unwrap_or(trimmed);
+
+    if !root.starts_with("http://") {
+        return (
+            false,
+            "not probed (HTTPS endpoints require `--features setup-download` / `https`)".to_owned(),
+        );
+    }
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_millis(500))
+        .timeout_read(Duration::from_millis(800))
+        .build();
+
+    let health_url = format!("{root}/health");
+    if let Ok(resp) = agent.get(&health_url).call() {
+        if resp.status() == 200 {
+            return (true, format!("reachable ({health_url} -> 200 OK)"));
+        }
+    }
+
+    let models_url = format!("{root}/v1/models");
+    match agent.get(&models_url).call() {
+        Ok(resp) if resp.status() == 200 => (true, format!("reachable ({models_url} -> 200 OK)")),
+        Ok(resp) => (
+            false,
+            format!("responded HTTP {} on {models_url}", resp.status()),
+        ),
+        Err(_) => (
+            false,
+            "not currently running (starts on demand when managed, or launch llama-server)"
+                .to_owned(),
+        ),
+    }
+}
+
+/// Check whether `path` exists as a regular file.
+#[must_use]
+pub fn path_is_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use softwake_soul::SoulDir;
+
+    use super::{DoctorOptions, format_doctor_report, run_doctor};
+
+    #[test]
+    fn doctor_runs_aec3_self_check_and_formats_intel_arc_guidance() {
+        let opts = DoctorOptions {
+            data_dir: PathBuf::from("/nonexistent/softwake-doctor-test"),
+            soul_dir: SoulDir::new(PathBuf::from("/nonexistent/softwake-doctor-soul")),
+            llm_url: "http://127.0.0.1:1".to_owned(),
+        };
+        let report = run_doctor(&opts);
+        assert!(report.aec3_ok);
+        assert!(!report.setup.ready);
+        let text = format_doctor_report(&report);
+        assert!(text.contains("WebRTC AEC3"));
+        assert!(text.contains("--device Vulkan -ngl 99"));
+        assert!(text.contains("silero-vad") || text.contains("Silero VAD v5"));
+    }
+}
