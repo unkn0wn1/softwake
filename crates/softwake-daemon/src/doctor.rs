@@ -14,7 +14,10 @@ use softwake_audio::{
 };
 use softwake_ipc::SetupStatus;
 use softwake_soul::SoulDir;
-use softwake_voice::{ORT_REQUIRED_VERSION, discover_ort_dylib, managed_ort_dylib_path};
+use softwake_voice::{
+    ORT_REQUIRED_VERSION, XaiAuthStatus, current_xai_auth_status, discover_ort_dylib,
+    managed_ort_dylib_path, xai_auth_path,
+};
 
 use crate::build_stamp;
 use crate::setup::{DEFAULT_LLM_URL, check_setup_status, detect_installed_gguf};
@@ -73,6 +76,10 @@ pub struct DoctorReport {
     pub llm_probe_detail: String,
     /// Detected GGUF path (or recommended target path for Intel Arc guidance).
     pub gguf_hint_path: PathBuf,
+    /// Local xAI OAuth / API-key status (never contains raw tokens).
+    pub xai_auth: XaiAuthStatus,
+    /// Path where `xai-auth.json` is stored.
+    pub xai_auth_path: PathBuf,
 }
 
 /// Execute all `softwaked doctor` diagnostics.
@@ -94,6 +101,9 @@ pub fn run_doctor(options: &DoctorOptions) -> DoctorReport {
     }
     if cfg!(feature = "setup-download") {
         compiled_features.push("setup-download");
+    }
+    if cfg!(feature = "xai-s2s") {
+        compiled_features.push("xai-s2s");
     }
 
     let audio_devices = list_audio_devices().map_err(|err| err.to_string());
@@ -125,6 +135,8 @@ pub fn run_doctor(options: &DoctorOptions) -> DoctorReport {
         llm_reachable,
         llm_probe_detail,
         gguf_hint_path,
+        xai_auth: current_xai_auth_status(),
+        xai_auth_path: xai_auth_path(),
     }
 }
 
@@ -272,6 +284,37 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
         report.setup.llm_endpoint, report.llm_probe_detail
     );
 
+    let _ = writeln!(out, "\n[xAI OAuth / S2S]");
+    match &report.xai_auth {
+        XaiAuthStatus::SignedInOAuth {
+            needs_refresh,
+            has_refresh_token,
+            ..
+        } => {
+            let note = if *needs_refresh && *has_refresh_token {
+                " (token refresh pending on wake)"
+            } else if *needs_refresh {
+                " (expired; run `softwaked login xai`)"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "  OK    Signed in (OAuth){note} -> {}",
+                report.xai_auth_path.display()
+            );
+        }
+        XaiAuthStatus::ApiKeyEnv => {
+            let _ = writeln!(out, "  OK    API key env (XAI_API_KEY)");
+        }
+        XaiAuthStatus::NotSignedIn => {
+            let _ = writeln!(
+                out,
+                "  INFO  Not signed in (run `softwaked login xai` or set XAI_API_KEY)"
+            );
+        }
+    }
+
     let _ = writeln!(out, "\n[Intel Arc / Consumer Vulkan Quickstart]");
     let _ = writeln!(
         out,
@@ -405,6 +448,7 @@ mod tests {
         let text = format_doctor_report(&report);
         assert!(text.contains("WebRTC AEC3"));
         assert!(text.contains("[ONNX Runtime (Smart Turn)]"));
+        assert!(text.contains("[xAI OAuth / S2S]"));
         assert!(text.contains("--parallel 1 --flash-attn auto"));
         assert!(text.contains("llama-server --list-devices"));
         assert!(text.contains("--device Vulkan0"));

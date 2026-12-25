@@ -35,7 +35,7 @@ use serde::de::DeserializeOwned;
 use crate::framing::{TransportError, read_message, write_message};
 use crate::{
     ClientMessage, Command, DaemonEvent, IpcError, PROTOCOL_VERSION, ServerMessage, SetupStatus,
-    Status,
+    Status, VoiceBackend,
 };
 
 /// File name inside the softwake runtime directory.
@@ -476,7 +476,8 @@ impl ServerConnection {
             }
             ClientMessage::Request { .. }
             | ClientMessage::SetMicMute { .. }
-            | ClientMessage::SendTextTurn { .. } => {
+            | ClientMessage::SendTextTurn { .. }
+            | ClientMessage::SetBackend { .. } => {
                 let message = "expected a hello message".to_owned();
                 endpoint.write(&ServerMessage::HelloRejected {
                     protocol_version: PROTOCOL_VERSION,
@@ -668,6 +669,20 @@ impl Client {
             },
             id,
         )
+    }
+
+    /// Switch the active awake voice backend (`local` or `xai-s2s`) and optional xAI voice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallError`] on transport failure or a rejected request.
+    pub fn set_backend(
+        &mut self,
+        backend: VoiceBackend,
+        voice: Option<String>,
+    ) -> Result<Status, CallError> {
+        let id = self.allocate_id();
+        self.round_trip(&ClientMessage::SetBackend { id, backend, voice }, id)
     }
 
     /// Inspect local model and soul-pack setup status.
@@ -899,6 +914,9 @@ mod tests {
                         soul_ready: true,
                         capture_running: true,
                         detail: None,
+                        backend: crate::VoiceBackend::Local,
+                        xai_signed_in: false,
+                        xai_voice: "eve".to_owned(),
                     },
                 })
                 .expect("event");
@@ -916,6 +934,9 @@ mod tests {
                         setup: None,
                         detail: None,
                         build: None,
+                        backend: crate::VoiceBackend::Local,
+                        xai_signed_in: false,
+                        xai_voice: "eve".to_owned(),
                     }),
                 })
                 .expect("response");

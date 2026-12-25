@@ -26,10 +26,10 @@ use softwake_audio::{
 };
 use softwake_ipc::TurnPhase;
 use softwake_state::VoiceState;
-use softwake_voice::TurnDetector;
+use softwake_voice::{TurnDetector, f32_to_pcm16_samples};
 use softwake_wake::{PhraseKind, SleepGate, VadEngine, WakeDetector};
 
-use crate::audio_sink::{ActiveCancel, AudioControl};
+use crate::audio_sink::{ActiveCancel, AudioControl, AwakeAudioMode};
 use crate::supervisor::SupervisorMsg;
 
 /// Consecutive AEC-cleaned speech frames required to trigger barge-in (12 * 10 ms = 120 ms).
@@ -49,6 +49,9 @@ const MAX_UTTERANCE_SAMPLES: usize = (SAMPLE_RATE_HZ as usize) * 30;
 
 /// Minimum speech burst length (150 ms) before discarding tiny noise clicks on hangover end.
 const MIN_UTTERANCE_SAMPLES: usize = FRAME_SAMPLES * 15;
+
+/// Continuous S2S stream batch size: 2 * 10 ms frames = 20 ms = 320 `i16` samples at 16 kHz.
+const STREAM_BATCH_SAMPLES: usize = FRAME_SAMPLES * 2;
 
 /// Spawn the real-time Audio / DSP thread.
 ///
@@ -82,6 +85,9 @@ where
                 active_cancel,
                 state: VoiceState::Sleep,
                 turn_phase: TurnPhase::Idle,
+                awake_mode: AwakeAudioMode::Utterance,
+                stream_tx: None,
+                stream_batch: Vec::with_capacity(STREAM_BATCH_SAMPLES),
                 mic_muted: false,
                 tts_playback_gen: None,
                 barge_in_streak: 0,
@@ -108,6 +114,9 @@ struct AudioActor<D, V, K, T> {
     active_cancel: ActiveCancel,
     state: VoiceState,
     turn_phase: TurnPhase,
+    awake_mode: AwakeAudioMode,
+    stream_tx: Option<SyncSender<Vec<i16>>>,
+    stream_batch: Vec<i16>,
     mic_muted: bool,
     tts_playback_gen: Option<u64>,
     barge_in_streak: usize,
@@ -236,6 +245,15 @@ where
                     self.barge_in_preroll.clear();
                 }
             }
+            AudioControl::SetAwakeAudioMode(mode) => {
+                self.awake_mode = mode;
+                self.stream_batch.clear();
+                self.clear_utterance_and_barge_in();
+            }
+            AudioControl::SetStreamSender(tx) => {
+                self.stream_tx = tx;
+                self.stream_batch.clear();
+            }
             AudioControl::SetMicMuted(muted) => {
                 self.mic_muted = muted;
                 if muted {
@@ -290,6 +308,7 @@ where
         self.utterance_buf.clear();
         self.utterance_active = false;
         self.trailing_silence_ms = 0;
+        self.stream_batch.clear();
     }
 
     fn maybe_emit_audio_level(&mut self, rms: f32, speech_active: bool) {
@@ -376,6 +395,7 @@ where
         }
 
         // 2. AEC-clean Barge-in check while speaking (or while TTS audio is still playing).
+        // Runs in BOTH Utterance and ContinuousStream modes for <20 ms local speaker flush.
         let tts_playing =
             self.duplex.is_playing() && self.tts_playback_gen == Some(self.duplex.generation());
         let barge_in_eligible = self.turn_phase == TurnPhase::Speaking || tts_playing;
@@ -383,7 +403,9 @@ where
         if barge_in_eligible {
             if gate.vad.is_speech && gate.speech_active {
                 self.barge_in_streak += 1;
-                self.barge_in_preroll.extend_from_slice(samples);
+                if self.awake_mode == AwakeAudioMode::Utterance {
+                    self.barge_in_preroll.extend_from_slice(samples);
+                }
                 if self.barge_in_streak >= BARGE_IN_CONSECUTIVE_FRAMES {
                     // Instantaneous (<20 ms) barge-in flush + cancel!
                     let flush_start = Instant::now();
@@ -398,11 +420,13 @@ where
                     );
                     self.turn_phase = TurnPhase::Listening;
 
-                    // Preserve the 120 ms speech onset that triggered barge-in.
-                    self.utterance_buf.clear();
-                    self.utterance_buf.extend_from_slice(&self.barge_in_preroll);
-                    self.utterance_active = true;
-                    self.trailing_silence_ms = 0;
+                    if self.awake_mode == AwakeAudioMode::Utterance {
+                        // Preserve the 120 ms speech onset that triggered barge-in.
+                        self.utterance_buf.clear();
+                        self.utterance_buf.extend_from_slice(&self.barge_in_preroll);
+                        self.utterance_active = true;
+                        self.trailing_silence_ms = 0;
+                    }
                     self.barge_in_streak = 0;
                     self.barge_in_preroll.clear();
 
@@ -414,10 +438,19 @@ where
                 self.barge_in_streak = 0;
                 self.barge_in_preroll.clear();
             }
+            if self.awake_mode == AwakeAudioMode::Utterance {
+                return;
+            }
+        }
+
+        // 3. Continuous S2S streaming mode: batch 20 ms AEC-cleaned frames and try_send
+        // (never blocks audio_loop; bypasses local utterance_buf / TurnDetector).
+        if self.awake_mode == AwakeAudioMode::ContinuousStream {
+            self.forward_continuous_stream_frame(samples);
             return;
         }
 
-        // 3. Do not start overlapping utterances while the worker is thinking.
+        // 4. Do not start overlapping utterances while the worker is thinking.
         if self.turn_phase == TurnPhase::Thinking {
             return;
         }
@@ -486,5 +519,20 @@ where
         let _ = self
             .supervisor_tx
             .try_send(SupervisorMsg::UtteranceFinalized { pcm });
+    }
+
+    fn forward_continuous_stream_frame(&mut self, samples: &[f32; FRAME_SAMPLES]) {
+        let Some(tx) = &self.stream_tx else {
+            return;
+        };
+        let converted = f32_to_pcm16_samples(samples);
+        self.stream_batch.extend_from_slice(&converted);
+        if self.stream_batch.len() >= STREAM_BATCH_SAMPLES {
+            let chunk = std::mem::replace(
+                &mut self.stream_batch,
+                Vec::with_capacity(STREAM_BATCH_SAMPLES),
+            );
+            let _ = tx.try_send(chunk);
+        }
     }
 }

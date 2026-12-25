@@ -10,13 +10,20 @@
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command as ProcessCommand, ExitCode, Stdio};
+use std::thread;
 use std::time::Duration;
 
-use softwake_ipc::{Client, Command, DaemonEvent, ServerMessage, Status, resolve_socket_path};
+use softwake_ipc::{
+    Client, Command, DaemonEvent, ServerMessage, Status, VoiceBackend, resolve_socket_path,
+};
 use softwake_soul::resolve_soul_dir;
 use softwake_state::{CooldownConfig, Machine};
-use softwake_voice::GpuBackend;
+use softwake_voice::{
+    DevicePoll, GpuBackend, UreqXaiTransport, XaiAuthStatus, current_xai_auth_status,
+    delete_xai_tokens, now_unix_ms, poll_device_token, save_xai_tokens, start_device_auth,
+    validate_xai_verification_url, validate_xai_voice, xai_auth_path,
+};
 use tracing_subscriber::EnvFilter;
 
 use crate::doctor::{DoctorOptions, format_doctor_report, run_doctor};
@@ -35,6 +42,10 @@ enum CtlAction {
     Unmute,
     ReloadSoul,
     Say(String),
+    Backend {
+        backend: VoiceBackend,
+        voice: Option<String>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -61,6 +72,8 @@ enum Mode {
         keep_llm_warm: bool,
         mock_audio: bool,
         mock_voice: bool,
+        backend: Option<VoiceBackend>,
+        xai_voice: Option<String>,
     },
     Setup {
         soul_dir: Option<PathBuf>,
@@ -74,6 +87,9 @@ enum Mode {
         data_dir: Option<PathBuf>,
         llm_url: Option<String>,
     },
+    LoginXai,
+    LogoutXai,
+    AuthStatus,
     Ctl {
         socket: Option<PathBuf>,
         action: CtlAction,
@@ -152,6 +168,8 @@ where
             keep_llm_warm,
             mock_audio,
             mock_voice,
+            backend,
+            xai_voice,
         } => {
             let dir = match resolve_soul_dir(soul_dir.as_deref()) {
                 Ok(dir) => dir,
@@ -185,6 +203,12 @@ where
             opts.keep_llm_warm = keep_llm_warm;
             opts.mock_audio = mock_audio;
             opts.mock_voice = mock_voice;
+            if let Some(b) = backend {
+                opts.backend = b;
+            }
+            if let Some(voice) = xai_voice {
+                opts.xai_voice = voice;
+            }
 
             match serve::run(&opts) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -255,8 +279,143 @@ where
             print!("{}", format_doctor_report(&report));
             ExitCode::SUCCESS
         }
+        Mode::LoginXai => run_login_xai(),
+        Mode::LogoutXai => run_logout_xai(),
+        Mode::AuthStatus => run_auth_status(),
         Mode::Ctl { socket, action } => run_ctl(socket.as_deref(), &action),
     }
+}
+
+fn run_login_xai() -> ExitCode {
+    let transport = UreqXaiTransport::new();
+    let start = match start_device_auth(&transport, now_unix_ms()) {
+        Ok(start) => start,
+        Err(err) => {
+            eprintln!("softwaked login xai: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    println!("Sign in to xAI (device code):");
+    println!("  Code : {}", start.user_code);
+    println!("  URL  : {}", start.verification_url);
+    if try_open_browser(&start.verification_url) {
+        println!("Opened browser for xAI authorization.");
+    } else {
+        println!("Open the URL above in your browser and confirm the code.");
+    }
+    println!("Waiting for authorization...");
+
+    let mut interval_sec = start.interval_sec.max(1);
+    loop {
+        if now_unix_ms() >= start.expires_at_ms {
+            eprintln!("softwaked login xai: device code expired before sign-in completed.");
+            return ExitCode::from(1);
+        }
+        thread::sleep(Duration::from_secs(interval_sec));
+
+        match poll_device_token(&transport, &start.device_code, interval_sec, now_unix_ms()) {
+            Ok(
+                DevicePoll::Pending { interval_sec: next }
+                | DevicePoll::SlowDown { interval_sec: next },
+            ) => {
+                interval_sec = next.max(1);
+            }
+            Ok(DevicePoll::Tokens(tokens)) => {
+                let path = xai_auth_path();
+                if let Err(err) = save_xai_tokens(&path, &tokens) {
+                    eprintln!("softwaked login xai: failed to save credentials: {err}");
+                    return ExitCode::from(1);
+                }
+                println!("Signed in to xAI. Credentials saved to {}", path.display());
+                return ExitCode::SUCCESS;
+            }
+            Ok(DevicePoll::Denied { message } | DevicePoll::Expired { message }) => {
+                eprintln!("softwaked login xai: {message}");
+                return ExitCode::from(1);
+            }
+            Err(err) => {
+                eprintln!("softwaked login xai: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+}
+
+fn try_open_browser(url: &str) -> bool {
+    if validate_xai_verification_url(url).is_err() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    let spawn = ProcessCommand::new("open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    #[cfg(target_os = "windows")]
+    let spawn = ProcessCommand::new("cmd")
+        .args(["/C", "start", "", url])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let spawn = ProcessCommand::new("xdg-open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    spawn.is_ok()
+}
+
+fn run_logout_xai() -> ExitCode {
+    let path = xai_auth_path();
+    match delete_xai_tokens(&path) {
+        Ok(true) => {
+            println!("Signed out of xAI (removed {}).", path.display());
+            ExitCode::SUCCESS
+        }
+        Ok(false) => {
+            println!(
+                "Already signed out of xAI (no credentials at {}).",
+                path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("softwaked logout xai: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_auth_status() -> ExitCode {
+    let path = xai_auth_path();
+    match current_xai_auth_status() {
+        XaiAuthStatus::SignedInOAuth {
+            needs_refresh,
+            has_refresh_token,
+            ..
+        } => {
+            let state = if needs_refresh && has_refresh_token {
+                "signed-in (OAuth; refresh pending on next wake)"
+            } else if needs_refresh {
+                "expired (OAuth; run `softwaked login xai`)"
+            } else {
+                "signed-in (OAuth)"
+            };
+            println!("xAI: {state} [{}]", path.display());
+        }
+        XaiAuthStatus::ApiKeyEnv => {
+            println!("xAI: signed-in (XAI_API_KEY env)");
+        }
+        XaiAuthStatus::NotSignedIn => {
+            println!("xAI: not signed in (run `softwaked login xai` or set XAI_API_KEY)");
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn run_ctl(socket: Option<&Path>, action: &CtlAction) -> ExitCode {
@@ -310,6 +469,7 @@ fn run_ctl(socket: Option<&Path>, action: &CtlAction) -> ExitCode {
         CtlAction::Mute => client.set_mic_mute(true),
         CtlAction::Unmute => client.set_mic_mute(false),
         CtlAction::ReloadSoul => client.call(Command::ReloadSoul),
+        CtlAction::Backend { backend, voice } => client.set_backend(*backend, voice.clone()),
         CtlAction::SetupStatus | CtlAction::Say(_) => unreachable!(),
     };
     match result {
@@ -391,14 +551,19 @@ fn format_status(status: &Status) -> String {
     } else {
         "capture=off"
     };
+    let voice = if status.backend == VoiceBackend::XaiS2s {
+        format!(" voice={}", status.xai_voice)
+    } else {
+        String::new()
+    };
     match status.detail.as_deref() {
         Some(detail) => format!(
-            "state={} phase={} {capture}{mute} ({detail})",
-            status.state, status.turn_phase
+            "state={} phase={} backend={}{voice} {capture}{mute} ({detail})",
+            status.state, status.turn_phase, status.backend
         ),
         None => format!(
-            "state={} phase={} {capture}{mute}",
-            status.state, status.turn_phase
+            "state={} phase={} backend={}{voice} {capture}{mute}",
+            status.state, status.turn_phase, status.backend
         ),
     }
 }
@@ -451,6 +616,9 @@ where
         "serve" => parse_serve(iter, &mut verbosity)?,
         "setup" => parse_setup(iter, &mut verbosity)?,
         "doctor" => parse_doctor(iter, &mut verbosity)?,
+        "login" => parse_login(iter, &mut verbosity)?,
+        "logout" => parse_logout(iter, &mut verbosity)?,
+        "auth" => parse_auth(iter, &mut verbosity)?,
         "ctl" => parse_ctl(iter, &mut verbosity)?,
         other => return Err(format!("unknown subcommand `{other}`")),
     };
@@ -458,6 +626,7 @@ where
     Ok(ParsedCli { verbosity, mode })
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_serve<I>(mut iter: I, verbosity: &mut u8) -> Result<Mode, String>
 where
     I: Iterator<Item = String>,
@@ -475,6 +644,8 @@ where
     let mut keep_llm_warm = false;
     let mut mock_audio = false;
     let mut mock_voice = false;
+    let mut backend = None;
+    let mut xai_voice = None;
 
     while let Some(arg) = iter.next() {
         if let Some(inc) = parse_verbose_flag(&arg) {
@@ -534,6 +705,18 @@ where
             "--keep-llm-warm" => keep_llm_warm = true,
             "--mock-audio" => mock_audio = true,
             "--mock-voice" => mock_voice = true,
+            "--backend" => {
+                let raw = next_value(&mut iter, "--backend")?;
+                let parsed = VoiceBackend::parse(&raw).ok_or_else(|| {
+                    format!("unknown --backend value `{raw}` (expected local|xai-s2s)")
+                })?;
+                backend = Some(parsed);
+            }
+            "--xai-voice" => {
+                let raw = next_value(&mut iter, "--xai-voice")?;
+                let validated = validate_xai_voice(&raw).map_err(|err| err.to_string())?;
+                xai_voice = Some(validated);
+            }
             other => return Err(format!("unknown serve flag `{other}`")),
         }
     }
@@ -551,6 +734,8 @@ where
         keep_llm_warm,
         mock_audio,
         mock_voice,
+        backend,
+        xai_voice,
     })
 }
 
@@ -638,6 +823,87 @@ where
     })
 }
 
+fn parse_login<I>(iter: I, verbosity: &mut u8) -> Result<Mode, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut provider = None;
+    for arg in iter {
+        if let Some(inc) = parse_verbose_flag(&arg) {
+            *verbosity = verbosity.saturating_add(inc);
+            continue;
+        }
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Mode::Help),
+            "xai" if provider.is_none() => provider = Some("xai"),
+            other => {
+                return Err(format!(
+                    "unknown login argument `{other}` (expected `softwaked login xai`)"
+                ));
+            }
+        }
+    }
+    if provider == Some("xai") {
+        Ok(Mode::LoginXai)
+    } else {
+        Err("login requires a provider (e.g. `softwaked login xai`)".to_owned())
+    }
+}
+
+fn parse_logout<I>(iter: I, verbosity: &mut u8) -> Result<Mode, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut provider = None;
+    for arg in iter {
+        if let Some(inc) = parse_verbose_flag(&arg) {
+            *verbosity = verbosity.saturating_add(inc);
+            continue;
+        }
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Mode::Help),
+            "xai" if provider.is_none() => provider = Some("xai"),
+            other => {
+                return Err(format!(
+                    "unknown logout argument `{other}` (expected `softwaked logout xai`)"
+                ));
+            }
+        }
+    }
+    if provider == Some("xai") {
+        Ok(Mode::LogoutXai)
+    } else {
+        Err("logout requires a provider (e.g. `softwaked logout xai`)".to_owned())
+    }
+}
+
+fn parse_auth<I>(iter: I, verbosity: &mut u8) -> Result<Mode, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut sub = None;
+    for arg in iter {
+        if let Some(inc) = parse_verbose_flag(&arg) {
+            *verbosity = verbosity.saturating_add(inc);
+            continue;
+        }
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Mode::Help),
+            "status" if sub.is_none() => sub = Some("status"),
+            other => {
+                return Err(format!(
+                    "unknown auth command `{other}` (expected `softwaked auth status`)"
+                ));
+            }
+        }
+    }
+    if sub == Some("status") {
+        Ok(Mode::AuthStatus)
+    } else {
+        Err("auth requires a subcommand (e.g. `softwaked auth status`)".to_owned())
+    }
+}
+
 fn parse_ctl<I>(mut iter: I, verbosity: &mut u8) -> Result<Mode, String>
 where
     I: Iterator<Item = String>,
@@ -663,6 +929,33 @@ where
             "mute" => action = Some(CtlAction::Mute),
             "unmute" => action = Some(CtlAction::Unmute),
             "reload-soul" => action = Some(CtlAction::ReloadSoul),
+            "backend" => {
+                let raw = next_value(&mut iter, "backend")?;
+                let backend = VoiceBackend::parse(&raw).ok_or_else(|| {
+                    format!("unknown ctl backend `{raw}` (expected local|xai-s2s)")
+                })?;
+                let mut voice = None;
+                while let Some(flag) = iter.next() {
+                    if let Some(inc) = parse_verbose_flag(&flag) {
+                        *verbosity = verbosity.saturating_add(inc);
+                        continue;
+                    }
+                    match flag.as_str() {
+                        "--voice" | "--xai-voice" => {
+                            let v = next_value(&mut iter, &flag)?;
+                            voice = Some(validate_xai_voice(&v).map_err(|err| err.to_string())?);
+                        }
+                        "--socket" => {
+                            socket = Some(PathBuf::from(next_value(&mut iter, "--socket")?));
+                        }
+                        other => {
+                            return Err(format!("unknown ctl backend flag `{other}`"));
+                        }
+                    }
+                }
+                action = Some(CtlAction::Backend { backend, voice });
+                break;
+            }
             "say" => {
                 let parts: Vec<String> = iter.collect();
                 let text = parts.join(" ");
@@ -679,7 +972,7 @@ where
     }
     let Some(action) = action else {
         return Err(
-            "ctl requires a command (status|setup-status|wake|sleep|hibernate|resume|mute|unmute|reload-soul|say)"
+            "ctl requires a command (status|setup-status|wake|sleep|hibernate|resume|mute|unmute|reload-soul|backend|say)"
                 .to_owned(),
         );
     };
@@ -702,16 +995,20 @@ softwaked - Softwake Phase-1 local voice daemon
 USAGE:
   softwaked [-v|-vv|--verbose] [status]
   softwaked [-v|-vv|--verbose] serve [--socket <path>] [--soul-dir <dir>] [--data-dir <dir>]
+                  [--backend local|xai-s2s] [--xai-voice eve|ara|leo|rex|sal]
                   [--llm-url <url>] [--llm-model <name>] [--llama-bin <path>]
                   [--gguf <path>] [--gpu-backend auto|vulkan|metal|cpu]
                   [--ctx-size <n>] [--llama-device <name>] [--keep-llm-warm]
                   [--mock-audio] [--mock-voice] [-v|-vv|--verbose]
+  softwaked [-v|-vv|--verbose] login xai
+  softwaked [-v|-vv|--verbose] logout xai
+  softwaked [-v|-vv|--verbose] auth status
   softwaked [-v|-vv|--verbose] setup [--dry-run] [--with-llm] [--stt tiny|base|parakeet]
                   [--soul-dir <dir>] [--data-dir <dir>] [-v|-vv|--verbose]
   softwaked [-v|-vv|--verbose] doctor [--soul-dir <dir>] [--data-dir <dir>]
                   [--llm-url <url>] [-v|-vv|--verbose]
   softwaked [-v|-vv|--verbose] ctl [--socket <path>] [-v|-vv|--verbose]
-                <status|setup-status|wake|sleep|hibernate|resume|mute|unmute|reload-soul|say \"...\">
+                <status|setup-status|wake|sleep|hibernate|resume|mute|unmute|reload-soul|backend <local|xai-s2s> [--voice <name>]|say \"...\">
 "
     );
 }
@@ -720,6 +1017,7 @@ USAGE:
 mod tests {
     use std::path::PathBuf;
 
+    use softwake_ipc::VoiceBackend;
     use softwake_voice::GpuBackend;
 
     use super::{CtlAction, Mode, ParsedCli, default_log_directive, parse_args};
@@ -730,6 +1028,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn parses_serve_setup_doctor_and_ctl_flags() {
         assert_eq!(
             parse_args(args(&[])).expect("default"),
@@ -774,6 +1073,75 @@ mod tests {
                     keep_llm_warm: true,
                     mock_audio: true,
                     mock_voice: false,
+                    backend: None,
+                    xai_voice: None,
+                },
+            }
+        );
+
+        assert_eq!(
+            parse_args(args(&[
+                "serve",
+                "--backend",
+                "xai-s2s",
+                "--xai-voice",
+                "ARA",
+            ]))
+            .expect("serve xai"),
+            ParsedCli {
+                verbosity: 0,
+                mode: Mode::Serve {
+                    socket: None,
+                    soul_dir: None,
+                    data_dir: None,
+                    llm_url: None,
+                    llm_model: None,
+                    llama_bin: None,
+                    gguf_path: None,
+                    gpu_backend: None,
+                    ctx_size: None,
+                    llama_device: None,
+                    keep_llm_warm: false,
+                    mock_audio: false,
+                    mock_voice: false,
+                    backend: Some(VoiceBackend::XaiS2s),
+                    xai_voice: Some("ara".to_owned()),
+                },
+            }
+        );
+
+        assert_eq!(
+            parse_args(args(&["login", "xai"])).expect("login xai"),
+            ParsedCli {
+                verbosity: 0,
+                mode: Mode::LoginXai,
+            }
+        );
+        assert_eq!(
+            parse_args(args(&["logout", "xai"])).expect("logout xai"),
+            ParsedCli {
+                verbosity: 0,
+                mode: Mode::LogoutXai,
+            }
+        );
+        assert_eq!(
+            parse_args(args(&["auth", "status"])).expect("auth status"),
+            ParsedCli {
+                verbosity: 0,
+                mode: Mode::AuthStatus,
+            }
+        );
+        assert_eq!(
+            parse_args(args(&["ctl", "backend", "xai-s2s", "--voice", "Rex"]))
+                .expect("ctl backend"),
+            ParsedCli {
+                verbosity: 0,
+                mode: Mode::Ctl {
+                    socket: None,
+                    action: CtlAction::Backend {
+                        backend: VoiceBackend::XaiS2s,
+                        voice: Some("rex".to_owned()),
+                    },
                 },
             }
         );
@@ -830,6 +1198,11 @@ mod tests {
         assert!(parse_args(args(&["serve", "--gpu-backend", "cuda"])).is_err());
         assert!(parse_args(args(&["serve", "--ctx-size", "0"])).is_err());
         assert!(parse_args(args(&["serve", "--ctx-size", "abc"])).is_err());
+        assert!(parse_args(args(&["serve", "--backend", "cloud"])).is_err());
+        assert!(parse_args(args(&["serve", "--xai-voice", "bogus"])).is_err());
+        assert!(parse_args(args(&["login"])).is_err());
+        assert!(parse_args(args(&["logout", "other"])).is_err());
+        assert!(parse_args(args(&["auth", "revoke"])).is_err());
     }
 
     #[test]

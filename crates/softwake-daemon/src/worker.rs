@@ -16,6 +16,7 @@ use softwake_voice::{
 };
 
 use crate::audio_sink::PlaybackAudioSink;
+use crate::s2s_bridge::{S2sBridgeHandle, S2sProvider, S2sSessionConfig};
 use crate::supervisor::SupervisorMsg;
 
 /// Commands dispatched from Supervisor to the Conversation Worker thread.
@@ -44,9 +45,26 @@ pub enum WorkerCmd {
         /// Per-turn cancellation token.
         cancel: CancelToken,
     },
-    /// Synchronously clear history and tear down active stream / managed `llama-server`.
+    /// Start an awake xAI realtime S2S session thread.
+    StartS2sSession {
+        /// Session parameters (`session_id`, model, voice, soul instructions, speed).
+        config: S2sSessionConfig,
+        /// Bounded mic stream receiver fed by `audio_loop`.
+        mic_rx: Receiver<Vec<i16>>,
+    },
+    /// Forward local AEC3 barge-in to an active S2S session (`response.cancel`).
+    S2sBargeIn {
+        /// New playback generation counter after local flush.
+        generation: u64,
+    },
+    /// Send a typed text turn over an active S2S session.
+    S2sTextTurn {
+        /// User message text.
+        text: String,
+    },
+    /// Synchronously clear history and tear down active stream / S2S thread / managed `llama-server`.
     Shutdown {
-        /// Acknowledged only after [`DaemonConversationEngine::shutdown`] completes.
+        /// Acknowledged only after [`DaemonConversationEngine::shutdown`] and any S2S thread join complete.
         ack: SyncSender<()>,
     },
     /// Terminate the worker thread on daemon exit.
@@ -325,6 +343,7 @@ impl TtsEngine for BoxTts {
 /// Panics if the OS refuses to spawn the worker thread.
 pub fn spawn_worker<E: DaemonConversationEngine>(
     mut engine: E,
+    s2s_provider: Arc<dyn S2sProvider>,
     worker_rx: Receiver<WorkerCmd>,
     supervisor_tx: SyncSender<SupervisorMsg>,
     mut audio_sink: PlaybackAudioSink,
@@ -332,6 +351,7 @@ pub fn spawn_worker<E: DaemonConversationEngine>(
     thread::Builder::new()
         .name("softwaked-conv-worker".to_owned())
         .spawn(move || {
+            let mut active_s2s: Option<S2sBridgeHandle> = None;
             while let Ok(cmd) = worker_rx.recv() {
                 match cmd {
                     WorkerCmd::PrepareSession => {
@@ -377,8 +397,33 @@ pub fn spawn_worker<E: DaemonConversationEngine>(
                         );
                         report_turn_outcome(tx, turn_id, &metrics, outcome);
                     }
+                    WorkerCmd::StartS2sSession { config, mic_rx } => {
+                        if let Some(prev) = active_s2s.take() {
+                            prev.shutdown_sync();
+                        }
+                        active_s2s = Some(S2sBridgeHandle::spawn(
+                            Arc::clone(&s2s_provider),
+                            config,
+                            mic_rx,
+                            audio_sink.clone(),
+                            supervisor_tx.clone(),
+                        ));
+                    }
+                    WorkerCmd::S2sBargeIn { generation } => {
+                        if let Some(handle) = &active_s2s {
+                            handle.notify_local_barge_in(generation);
+                        }
+                    }
+                    WorkerCmd::S2sTextTurn { text } => {
+                        if let Some(handle) = &active_s2s {
+                            handle.send_text_turn(text);
+                        }
+                    }
                     WorkerCmd::Shutdown { ack } => {
                         let start = Instant::now();
+                        if let Some(handle) = active_s2s.take() {
+                            handle.shutdown_sync();
+                        }
                         engine.shutdown();
                         tracing::debug!(
                             elapsed_ms = elapsed_ms(start),
@@ -387,6 +432,9 @@ pub fn spawn_worker<E: DaemonConversationEngine>(
                         let _ = ack.send(());
                     }
                     WorkerCmd::Stop => {
+                        if let Some(handle) = active_s2s.take() {
+                            handle.shutdown_sync();
+                        }
                         engine.shutdown();
                         break;
                     }

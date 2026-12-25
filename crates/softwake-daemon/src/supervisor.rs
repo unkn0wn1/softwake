@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -18,24 +19,29 @@ use std::time::{Duration, Instant};
 use softwake_audio::{AudioDuplex, Earcon, PlaybackControl};
 use softwake_ipc::{
     Command, DaemonEvent, IpcError, ServerMessage, SetupStatus, SoulReport, Status, TurnPhase,
-    VoiceState as IpcVoiceState,
+    VoiceBackend, VoiceState as IpcVoiceState,
 };
 use softwake_soul::{SoulDir, SoulPack, SoulStatus};
 use softwake_state::{
     CooldownConfig, Effect, Event as StateEvent, Machine, StateError, VoiceState,
 };
-use softwake_voice::{TurnDetector, TurnEvent};
+use softwake_voice::{
+    TurnDetector, TurnEvent, XAI_S2S_DEFAULT_SPEED, XAI_S2S_DEFAULT_VOICE, XAI_S2S_MODEL_DEFAULT,
+    clamp_s2s_speed, validate_xai_voice,
+};
 use softwake_wake::{SleepGate, VadEngine, WakeDetector};
 
 use crate::audio_loop::spawn_audio_loop;
-use crate::audio_sink::{ActiveCancel, AudioControl, PlaybackAudioSink};
+use crate::audio_sink::{ActiveCancel, AudioControl, AwakeAudioMode, PlaybackAudioSink};
 use crate::build_stamp;
+use crate::s2s_bridge::{LiveS2sProvider, S2sBridgeEvent, S2sProvider, S2sSessionConfig};
 use crate::setup::{DEFAULT_LLM_URL, check_setup_status};
 use crate::worker::{DaemonConversationEngine, WorkerCmd, spawn_worker};
 
 const SUPERVISOR_CHANNEL_CAP: usize = 512;
 const AUDIO_CHANNEL_CAP: usize = 256;
 const WORKER_CHANNEL_CAP: usize = 64;
+const S2S_MIC_STREAM_CAP: usize = 64;
 const SHUTDOWN_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -50,6 +56,14 @@ pub struct SupervisorConfig {
     pub llm_endpoint: String,
     /// Phrase cooldown durations (default 800 ms post-wake / post-sleep).
     pub cooldowns: CooldownConfig,
+    /// Initial awake voice backend (`local` or `xai-s2s`).
+    pub backend: VoiceBackend,
+    /// Configured xAI S2S voice name (`eve`, `ara`, `leo`, `rex`, `sal`).
+    pub xai_voice: String,
+    /// Configured xAI S2S speech speed (`0.7..=1.5`).
+    pub xai_speed: f64,
+    /// Configured xAI realtime model ID (default `"grok-voice-latest"`).
+    pub xai_model: String,
 }
 
 impl SupervisorConfig {
@@ -61,6 +75,10 @@ impl SupervisorConfig {
             data_dir: softwake_wake::softwake_data_dir(),
             llm_endpoint: DEFAULT_LLM_URL.to_owned(),
             cooldowns: CooldownConfig::default(),
+            backend: VoiceBackend::Local,
+            xai_voice: XAI_S2S_DEFAULT_VOICE.to_owned(),
+            xai_speed: XAI_S2S_DEFAULT_SPEED,
+            xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
         }
     }
 }
@@ -85,6 +103,15 @@ pub enum SupervisorMsg {
     SendTextTurn {
         /// User message text.
         text: String,
+        /// One-shot reply channel.
+        reply: SyncSender<Result<Status, IpcError>>,
+    },
+    /// IPC client backend switch (`SetBackend`).
+    SetBackend {
+        /// Target awake voice backend (`local` or `xai-s2s`).
+        backend: VoiceBackend,
+        /// Optional xAI voice name.
+        voice: Option<String>,
         /// One-shot reply channel.
         reply: SyncSender<Result<Status, IpcError>>,
     },
@@ -163,6 +190,13 @@ pub enum SupervisorMsg {
         /// Human-readable error detail.
         message: String,
     },
+    /// Event emitted by an active awake xAI S2S session thread.
+    S2sEvent {
+        /// Monotonic S2S session sequence ID for stale-event filtering.
+        session_id: u64,
+        /// Bridge event payload.
+        event: S2sBridgeEvent,
+    },
     /// Deterministic clock advance helper for unit/integration tests.
     AdvanceClock(Duration),
     /// Shut down supervisor, audio thread, and worker thread cleanly.
@@ -223,6 +257,29 @@ impl DaemonHandle {
         self.tx
             .send(SupervisorMsg::SendTextTurn {
                 text,
+                reply: reply_tx,
+            })
+            .map_err(|_| IpcError::io("daemon supervisor stopped"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| IpcError::io("daemon supervisor closed reply channel"))?
+    }
+
+    /// Switch the active awake voice backend (`local` or `xai-s2s`) and optional xAI voice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] if the voice name is invalid or the daemon is stopped.
+    pub fn set_backend(
+        &self,
+        backend: VoiceBackend,
+        voice: Option<String>,
+    ) -> Result<Status, IpcError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(SupervisorMsg::SetBackend {
+                backend,
+                voice,
                 reply: reply_tx,
             })
             .map_err(|_| IpcError::io("daemon supervisor stopped"))?;
@@ -301,6 +358,40 @@ impl ActorDaemon {
         T: TurnDetector + Send + 'static,
         E: DaemonConversationEngine,
     {
+        Self::spawn_with_s2s(
+            config,
+            duplex,
+            playback_ctrl,
+            sleep_gate,
+            turn_detector,
+            engine,
+            Arc::new(LiveS2sProvider::default()),
+        )
+    }
+
+    /// Spawn all three decoupled actor threads with an explicit [`S2sProvider`]
+    /// (used for deterministic offline S2S integration testing).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OS refuses to spawn a daemon thread.
+    #[must_use]
+    pub fn spawn_with_s2s<D, V, K, T, E>(
+        config: SupervisorConfig,
+        duplex: D,
+        playback_ctrl: PlaybackControl,
+        sleep_gate: SleepGate<V, K>,
+        turn_detector: T,
+        engine: E,
+        s2s_provider: Arc<dyn S2sProvider>,
+    ) -> Self
+    where
+        D: AudioDuplex + Send + 'static,
+        V: VadEngine + Send + 'static,
+        K: WakeDetector + Send + 'static,
+        T: TurnDetector + Send + 'static,
+        E: DaemonConversationEngine,
+    {
         let (supervisor_tx, supervisor_rx) = mpsc::sync_channel(SUPERVISOR_CHANNEL_CAP);
         let (audio_tx, audio_rx) = mpsc::sync_channel(AUDIO_CHANNEL_CAP);
         let (worker_tx, worker_rx) = mpsc::sync_channel(WORKER_CHANNEL_CAP);
@@ -316,7 +407,13 @@ impl ActorDaemon {
         );
 
         let audio_sink = PlaybackAudioSink::new(playback_ctrl.clone(), audio_tx.clone());
-        let worker_thread = spawn_worker(engine, worker_rx, supervisor_tx.clone(), audio_sink);
+        let worker_thread = spawn_worker(
+            engine,
+            Arc::clone(&s2s_provider),
+            worker_rx,
+            supervisor_tx.clone(),
+            audio_sink,
+        );
 
         let supervisor_thread = spawn_supervisor(
             config,
@@ -325,6 +422,7 @@ impl ActorDaemon {
             worker_tx,
             playback_ctrl,
             active_cancel,
+            s2s_provider,
         );
 
         Self {
@@ -373,12 +471,19 @@ fn spawn_supervisor(
     worker_tx: SyncSender<WorkerCmd>,
     playback_ctrl: PlaybackControl,
     active_cancel: ActiveCancel,
+    s2s_provider: Arc<dyn S2sProvider>,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("softwaked-supervisor".to_owned())
         .spawn(move || {
-            let mut actor =
-                SupervisorActor::new(config, audio_tx, worker_tx, playback_ctrl, active_cancel);
+            let mut actor = SupervisorActor::new(
+                config,
+                audio_tx,
+                worker_tx,
+                playback_ctrl,
+                active_cancel,
+                s2s_provider,
+            );
             actor.run(&rx);
         })
         .expect("spawn softwaked-supervisor thread")
@@ -390,6 +495,11 @@ struct SupervisorActor {
     soul_dir: SoulDir,
     data_dir: PathBuf,
     llm_endpoint: String,
+    backend: VoiceBackend,
+    xai_voice: String,
+    xai_speed: f64,
+    xai_model: String,
+    s2s_provider: Arc<dyn S2sProvider>,
     soul_status: SoulStatus,
     loaded_pack: Option<SoulPack>,
     active_instructions: Option<String>,
@@ -405,6 +515,7 @@ struct SupervisorActor {
     playback_ctrl: PlaybackControl,
     active_cancel: ActiveCancel,
     turn_seq: u64,
+    s2s_session_seq: u64,
 }
 
 impl SupervisorActor {
@@ -414,17 +525,20 @@ impl SupervisorActor {
         worker_tx: SyncSender<WorkerCmd>,
         playback_ctrl: PlaybackControl,
         active_cancel: ActiveCancel,
+        s2s_provider: Arc<dyn S2sProvider>,
     ) -> Self {
         let machine = Machine::new(config.cooldowns);
         debug_assert_eq!(machine.state(), VoiceState::Sleep);
 
         // Strict boot invariant: local-only soul read, start local audio capture,
-        // ZERO network calls, ZERO LLM/STT/TTS invocations.
+        // ZERO network calls, ZERO LLM/STT/TTS/S2S invocations.
         let initial_load = config.soul_dir.load();
         let soul_status = SoulStatus::from_result(&initial_load);
         let loaded_pack = initial_load.ok();
 
         let capture_running = start_capture_sync(&audio_tx);
+        let xai_voice = validate_xai_voice(&config.xai_voice)
+            .unwrap_or_else(|_| XAI_S2S_DEFAULT_VOICE.to_owned());
 
         Self {
             machine,
@@ -432,6 +546,11 @@ impl SupervisorActor {
             soul_dir: config.soul_dir,
             data_dir: config.data_dir,
             llm_endpoint: config.llm_endpoint,
+            backend: config.backend,
+            xai_voice,
+            xai_speed: clamp_s2s_speed(config.xai_speed),
+            xai_model: config.xai_model,
+            s2s_provider,
             soul_status,
             loaded_pack,
             active_instructions: None,
@@ -447,6 +566,7 @@ impl SupervisorActor {
             playback_ctrl,
             active_cancel,
             turn_seq: 0,
+            s2s_session_seq: 0,
         }
     }
 
@@ -485,6 +605,15 @@ impl SupervisorActor {
             SupervisorMsg::SendTextTurn { text, reply } => {
                 self.advance_wall_clock();
                 let result = self.handle_text_turn(&text);
+                let _ = reply.send(result);
+            }
+            SupervisorMsg::SetBackend {
+                backend,
+                voice,
+                reply,
+            } => {
+                self.advance_wall_clock();
+                let result = self.handle_set_backend(backend, voice.as_deref());
                 let _ = reply.send(result);
             }
             SupervisorMsg::Subscribe {
@@ -558,9 +687,12 @@ impl SupervisorActor {
             }
             SupervisorMsg::BargeIn { generation } => {
                 if self.machine.state() == VoiceState::Awake {
-                    tracing::info!(generation, "AEC-clean barge-in triggered");
+                    tracing::info!(generation, backend = %self.backend, "AEC-clean barge-in triggered");
                     self.active_cancel.cancel_current();
                     self.turn_seq = self.turn_seq.wrapping_add(1);
+                    if self.backend == VoiceBackend::XaiS2s {
+                        let _ = self.worker_tx.send(WorkerCmd::S2sBargeIn { generation });
+                    }
                     self.last_detail = Some("barge-in".to_owned());
                     self.broadcast(&DaemonEvent::BargeIn);
                     self.set_turn_phase(TurnPhase::Listening);
@@ -595,6 +727,9 @@ impl SupervisorActor {
                     self.broadcast(&DaemonEvent::Error { message });
                     self.set_turn_phase(TurnPhase::Listening);
                 }
+            }
+            SupervisorMsg::S2sEvent { session_id, event } => {
+                self.handle_s2s_event(session_id, event);
             }
             SupervisorMsg::AdvanceClock(elapsed) => {
                 self.machine.advance(elapsed);
@@ -660,6 +795,20 @@ impl SupervisorActor {
         });
         let _ = flush_rx.recv_timeout(CONTROL_ACK_TIMEOUT);
 
+        if self.backend == VoiceBackend::XaiS2s {
+            self.last_detail = Some("thinking".to_owned());
+            self.broadcast(&DaemonEvent::Transcript {
+                text: trimmed.to_owned(),
+            });
+            self.set_turn_phase(TurnPhase::Thinking);
+            self.worker_tx
+                .send(WorkerCmd::S2sTextTurn {
+                    text: trimmed.to_owned(),
+                })
+                .map_err(|_| IpcError::io("conversation worker stopped"))?;
+            return Ok(self.status(None));
+        }
+
         self.turn_seq = self.turn_seq.wrapping_add(1);
         let turn_id = self.turn_seq;
         self.last_detail = Some("thinking".to_owned());
@@ -674,6 +823,50 @@ impl SupervisorActor {
             })
             .map_err(|_| IpcError::io("conversation worker stopped"))?;
 
+        Ok(self.status(None))
+    }
+
+    fn handle_set_backend(
+        &mut self,
+        backend: VoiceBackend,
+        voice: Option<&str>,
+    ) -> Result<Status, IpcError> {
+        let next_voice = match voice {
+            Some(v) => {
+                Some(validate_xai_voice(v).map_err(|err| IpcError::protocol(err.to_string()))?)
+            }
+            None => None,
+        };
+
+        let backend_changed = self.backend != backend;
+        let voice_changed = next_voice
+            .as_deref()
+            .is_some_and(|v| v != self.xai_voice.as_str());
+
+        self.backend = backend;
+        if let Some(v) = next_voice {
+            self.xai_voice = v;
+        }
+
+        // If already Awake and backend (or S2S voice) changed, tear down the old
+        // session synchronously and spin up the newly selected backend cleanly.
+        if self.machine.state() == VoiceState::Awake
+            && (backend_changed || (self.backend == VoiceBackend::XaiS2s && voice_changed))
+        {
+            self.teardown_awake_backend_sync();
+            let instructions = self.active_instructions.clone().unwrap_or_default();
+            self.start_awake_backend(&instructions);
+            self.set_turn_phase(TurnPhase::Listening);
+        }
+
+        self.last_detail = Some(format!("backend={} voice={}", self.backend, self.xai_voice));
+        tracing::info!(
+            backend = %self.backend,
+            xai_voice = %self.xai_voice,
+            state = %self.machine.state(),
+            "voice backend updated"
+        );
+        self.broadcast_state_changed();
         Ok(self.status(None))
     }
 
@@ -776,8 +969,12 @@ impl SupervisorActor {
         for effect in effects {
             match effect {
                 Effect::OpenSession => {
-                    self.active_instructions = wake_pack.map(SoulPack::render_instructions);
+                    let instructions = wake_pack
+                        .map(SoulPack::render_instructions)
+                        .unwrap_or_default();
+                    self.active_instructions = Some(instructions.clone());
                     self.turn_phase = TurnPhase::Listening;
+                    self.start_awake_backend(&instructions);
                     let _ = self
                         .audio_tx
                         .send(AudioControl::SetVoiceState(VoiceState::Awake));
@@ -787,37 +984,19 @@ impl SupervisorActor {
                     let _ = self.audio_tx.send(AudioControl::PlayEarcon {
                         earcon: Earcon::Wake,
                     });
-                    let _ = self.worker_tx.send(WorkerCmd::PrepareSession);
                 }
                 Effect::ReleaseActingResources => {
-                    // Synchronous teardown: cancel active turn, flush speaker, play local chime,
-                    // wait for ConversationEngine::shutdown() (including any managed llama-server).
+                    // Synchronous teardown: detach S2S stream sender, cancel active turn,
+                    // flush speaker, play local chime, and wait for WorkerCmd::Shutdown
+                    // (which sends response.cancel, closes WS, joins S2S thread, and stops
+                    // any managed llama-server).
                     let teardown_start = Instant::now();
-                    self.active_cancel.cancel_current();
-                    self.turn_seq = self.turn_seq.wrapping_add(1);
-                    let (flush_tx, flush_rx) = mpsc::sync_channel(1);
-                    let _ = self.audio_tx.send(AudioControl::Flush {
-                        ack: Some(flush_tx),
-                    });
-                    let _ = flush_rx.recv_timeout(CONTROL_ACK_TIMEOUT);
-
                     let chime = if target_state == VoiceState::Hibernate {
                         Earcon::Hibernate
                     } else {
                         Earcon::Sleep
                     };
-                    let _ = self
-                        .audio_tx
-                        .send(AudioControl::PlayEarcon { earcon: chime });
-
-                    let (shutdown_tx, shutdown_rx) = mpsc::sync_channel(1);
-                    if self
-                        .worker_tx
-                        .send(WorkerCmd::Shutdown { ack: shutdown_tx })
-                        .is_ok()
-                    {
-                        let _ = shutdown_rx.recv_timeout(SHUTDOWN_ACK_TIMEOUT);
-                    }
+                    self.teardown_awake_backend_with_chime(Some(chime));
 
                     self.active_instructions = None;
                     self.turn_phase = TurnPhase::Idle;
@@ -829,6 +1008,7 @@ impl SupervisorActor {
                         .send(AudioControl::SetTurnPhase(TurnPhase::Idle));
                     tracing::info!(
                         target = %target_state,
+                        backend = %self.backend,
                         teardown_ms = u64::try_from(teardown_start.elapsed().as_millis()).unwrap_or(u64::MAX),
                         "synchronous sleep teardown complete"
                     );
@@ -858,6 +1038,118 @@ impl SupervisorActor {
                         .audio_tx
                         .send(AudioControl::SetTurnPhase(TurnPhase::Idle));
                     self.turn_phase = TurnPhase::Idle;
+                }
+            }
+        }
+    }
+
+    fn start_awake_backend(&mut self, instructions: &str) {
+        match self.backend {
+            VoiceBackend::Local => {
+                let _ = self.audio_tx.send(AudioControl::SetStreamSender(None));
+                let _ = self
+                    .audio_tx
+                    .send(AudioControl::SetAwakeAudioMode(AwakeAudioMode::Utterance));
+                let _ = self.worker_tx.send(WorkerCmd::PrepareSession);
+            }
+            VoiceBackend::XaiS2s => {
+                self.s2s_session_seq = self.s2s_session_seq.wrapping_add(1);
+                let session_id = self.s2s_session_seq;
+                let (stream_tx, stream_rx) = mpsc::sync_channel(S2S_MIC_STREAM_CAP);
+                let _ = self.audio_tx.send(AudioControl::SetAwakeAudioMode(
+                    AwakeAudioMode::ContinuousStream,
+                ));
+                let _ = self
+                    .audio_tx
+                    .send(AudioControl::SetStreamSender(Some(stream_tx)));
+                let config = S2sSessionConfig {
+                    session_id,
+                    model: self.xai_model.clone(),
+                    voice: self.xai_voice.clone(),
+                    instructions: instructions.to_owned(),
+                    speed: self.xai_speed,
+                };
+                let _ = self.worker_tx.send(WorkerCmd::StartS2sSession {
+                    config,
+                    mic_rx: stream_rx,
+                });
+            }
+        }
+    }
+
+    fn teardown_awake_backend_sync(&mut self) {
+        self.teardown_awake_backend_with_chime(None);
+    }
+
+    fn teardown_awake_backend_with_chime(&mut self, chime: Option<Earcon>) {
+        self.active_cancel.cancel_current();
+        self.turn_seq = self.turn_seq.wrapping_add(1);
+        self.s2s_session_seq = self.s2s_session_seq.wrapping_add(1);
+
+        let _ = self.audio_tx.send(AudioControl::SetStreamSender(None));
+        let _ = self
+            .audio_tx
+            .send(AudioControl::SetAwakeAudioMode(AwakeAudioMode::Utterance));
+
+        let (flush_tx, flush_rx) = mpsc::sync_channel(1);
+        let _ = self.audio_tx.send(AudioControl::Flush {
+            ack: Some(flush_tx),
+        });
+        let _ = flush_rx.recv_timeout(CONTROL_ACK_TIMEOUT);
+
+        if let Some(earcon) = chime {
+            let _ = self.audio_tx.send(AudioControl::PlayEarcon { earcon });
+        }
+
+        let (shutdown_tx, shutdown_rx) = mpsc::sync_channel(1);
+        if self
+            .worker_tx
+            .send(WorkerCmd::Shutdown { ack: shutdown_tx })
+            .is_ok()
+        {
+            let _ = shutdown_rx.recv_timeout(SHUTDOWN_ACK_TIMEOUT);
+        }
+    }
+
+    fn handle_s2s_event(&mut self, session_id: u64, event: S2sBridgeEvent) {
+        if session_id != self.s2s_session_seq || self.machine.state() != VoiceState::Awake {
+            return;
+        }
+        match event {
+            S2sBridgeEvent::Transcript(text) => {
+                self.broadcast(&DaemonEvent::Transcript { text });
+            }
+            S2sBridgeEvent::AssistantDelta(text) => {
+                self.broadcast(&DaemonEvent::AssistantDelta { text });
+            }
+            S2sBridgeEvent::ThinkingStarted => {
+                self.last_detail = Some("thinking".to_owned());
+                self.set_turn_phase(TurnPhase::Thinking);
+            }
+            S2sBridgeEvent::SpeakingStarted => {
+                self.last_detail = Some("speaking".to_owned());
+                self.set_turn_phase(TurnPhase::Speaking);
+            }
+            S2sBridgeEvent::TurnCompleted { full_reply } => {
+                self.last_detail = Some("turn completed".to_owned());
+                self.broadcast(&DaemonEvent::TurnCompleted { reply: full_reply });
+                if self.turn_phase == TurnPhase::Speaking {
+                    let _ = self.audio_tx.try_send(AudioControl::CheckPlaybackDrained);
+                } else {
+                    self.set_turn_phase(TurnPhase::Listening);
+                }
+            }
+            S2sBridgeEvent::ServerBargeIn { generation } => {
+                tracing::info!(generation, "xAI S2S server VAD barge-in triggered");
+                self.last_detail = Some("barge-in".to_owned());
+                self.broadcast(&DaemonEvent::BargeIn);
+                self.set_turn_phase(TurnPhase::Listening);
+            }
+            S2sBridgeEvent::Error(message) => {
+                self.last_detail = Some(message.clone());
+                self.broadcast(&DaemonEvent::Error { message });
+                if self.turn_phase != TurnPhase::Listening {
+                    self.set_turn_phase(TurnPhase::Listening);
                 }
             }
         }
@@ -938,6 +1230,9 @@ impl SupervisorActor {
             soul_ready: self.soul_status.is_valid(),
             capture_running: self.capture_running,
             detail: self.last_detail.clone(),
+            backend: self.backend,
+            xai_signed_in: self.s2s_provider.is_signed_in(),
+            xai_voice: self.xai_voice.clone(),
         });
     }
 
@@ -984,6 +1279,9 @@ impl SupervisorActor {
             setup,
             detail: self.last_detail.clone(),
             build: Some(build_stamp()),
+            backend: self.backend,
+            xai_signed_in: self.s2s_provider.is_signed_in(),
+            xai_voice: self.xai_voice.clone(),
         }
     }
 }

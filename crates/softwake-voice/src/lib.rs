@@ -31,6 +31,9 @@ pub mod stt;
 pub mod traits;
 pub mod tts;
 pub mod turn;
+pub mod xai_oauth;
+pub mod xai_s2s;
+pub mod xai_secrets;
 mod xdg;
 
 pub use engine::{ConversationEngineConfig, LocalConversationEngine, MockConversationEngine};
@@ -69,6 +72,29 @@ pub use traits::{
 pub use tts::SherpaKokoroTts;
 pub use tts::{KokoroTtsConfig, MockTts, TTS_OUTPUT_SAMPLE_RATE_HZ, TtsEngine, resample_to_16khz};
 pub use turn::{TurnDecision, TurnDetector, VadSilenceConfig, VadSilenceTurnDetector};
+pub use xai_oauth::{
+    DeviceCodeStart, DevicePoll, UreqXaiTransport, XAI_API_BASE, XAI_OAUTH_CLIENT_ID,
+    XAI_OAUTH_DEVICE_URL, XAI_OAUTH_GRANT_DEVICE, XAI_OAUTH_ISSUER, XAI_OAUTH_SCOPE,
+    XAI_OAUTH_TOKEN_URL, XAI_REFRESH_SKEW_MS, XaiHttpResponse, XaiTransport, access_needs_refresh,
+    device_code_body, merge_refresh, now_unix_ms, parse_device_poll, parse_device_start,
+    parse_token_response, poll_device_token, refresh_access_token, refresh_body,
+    resolve_valid_bearer, start_device_auth, token_poll_body, validate_xai_verification_url,
+};
+pub use xai_s2s::{
+    S2sConnector, S2sFrame, S2sSocket, VoiceAgentEvent, XAI_S2S_DEFAULT_SPEED,
+    XAI_S2S_DEFAULT_VOICE, XAI_S2S_INPUT_RATE_HZ, XAI_S2S_INSTRUCTIONS_MAX_CHARS,
+    XAI_S2S_MAX_SPEED, XAI_S2S_MIN_SPEED, XAI_S2S_MODEL_DEFAULT, XAI_S2S_OUTPUT_RATE_HZ,
+    XAI_S2S_READ_TIMEOUT_MS, XAI_S2S_VOICES, XaiS2sClient, XaiS2sSession, append_audio_json,
+    clamp_s2s_speed, clip_s2s_instructions, encode_pcm16_base64, f32_to_pcm16_samples,
+    is_benign_cancel_error, parse_voice_agent_event, pcm16_le_bytes, pcm16_le_to_f32,
+    response_cancel_json, response_create_json, session_update_json, text_turn_item_json,
+    validate_xai_voice, xai_realtime_url,
+};
+pub use xai_secrets::{
+    OAuthTokenSet, XAI_API_KEY_ENV, XAI_AUTH_FILENAME, XaiAuthStatus, current_xai_auth_status,
+    delete_xai_tokens, env_xai_api_key, load_xai_tokens, save_xai_tokens, softwake_state_dir,
+    xai_auth_path, xai_auth_status,
+};
 pub use xdg::{asr_model_dir, llm_model_dir, softwake_data_dir, tts_model_dir, turn_model_dir};
 
 #[cfg(test)]

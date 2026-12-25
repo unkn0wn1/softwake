@@ -212,6 +212,9 @@ mod tests {
                     setup: None,
                     detail: Some("has\na newline".to_owned()),
                     build: None,
+                    backend: crate::VoiceBackend::Local,
+                    xai_signed_in: false,
+                    xai_voice: "eve".to_owned(),
                 }),
             }),
             line(&ServerMessage::Event {
@@ -222,6 +225,9 @@ mod tests {
                     soul_ready: true,
                     capture_running: false,
                     detail: Some("sleep -> hibernate".to_owned()),
+                    backend: crate::VoiceBackend::Local,
+                    xai_signed_in: false,
+                    xai_voice: "eve".to_owned(),
                 },
             }),
         ];

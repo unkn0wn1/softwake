@@ -1,0 +1,448 @@
+//! xAI `grok-voice-latest` realtime Speech-to-Speech (S2S) session bridge.
+//!
+//! Runs a dedicated `softwaked-xai-s2s` socket thread while `Awake` in
+//! `VoiceBackend::XaiS2s` mode:
+//! - Never connects while `Sleep` or `Hibernate`.
+//! - Streams AEC-cleaned 16 kHz PCM16 mic batches over `input_audio_buffer.append`.
+//! - Statefully resamples inbound 24 kHz PCM16 output audio to 16 kHz via
+//!   [`softwake_audio::StreamingResampler`] and pushes straight into
+//!   [`PlaybackAudioSink`] (automatically feeding WebRTC AEC3's far-end reference).
+//! - Supports both local AEC3 barge-in (`response.cancel` + resampler reset) and
+//!   server `SpeechStarted` barge-in (`flush_barge_in` + `response.cancel`).
+//! - Tears down synchronously on `Sleep` / `Hibernate` (`response.cancel`, WS close,
+//!   and thread join before returning control to the Supervisor).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::thread::{self, JoinHandle};
+
+use softwake_audio::{SAMPLE_RATE_HZ, StreamingResampler};
+use softwake_voice::{
+    AudioSink, S2sConnector, S2sSocket, UreqXaiTransport, VoiceAgentEvent, VoiceError,
+    XAI_API_BASE, XAI_S2S_OUTPUT_RATE_HZ, XaiS2sClient, XaiS2sSession, env_xai_api_key,
+    is_benign_cancel_error, now_unix_ms, pcm16_le_to_f32, resolve_valid_bearer, xai_auth_path,
+    xai_auth_status,
+};
+
+use crate::audio_sink::PlaybackAudioSink;
+use crate::supervisor::SupervisorMsg;
+
+const S2S_CONTROL_CAP: usize = 32;
+const MAX_MIC_CHUNKS_PER_TICK: usize = 16;
+
+/// Abstraction supplying xAI credentials and WebSocket connections.
+///
+/// Production uses [`LiveS2sProvider`] (`xai-auth.json` + auto-refresh /
+/// `XAI_API_KEY` and [`XaiS2sClient`]). Tests inject an offline mock.
+pub trait S2sProvider: Send + Sync + 'static {
+    /// Local-only credential presence check (MUST perform zero network I/O).
+    fn is_signed_in(&self) -> bool;
+
+    /// Resolve a valid bearer token (may refresh an expiring OAuth token).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VoiceError::Auth`] if not signed in or token refresh fails.
+    fn resolve_bearer(&self) -> Result<String, VoiceError>;
+
+    /// Open a realtime S2S WebSocket authenticated with `bearer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VoiceError::S2s`] on connection or TLS failure.
+    fn connect(&self, bearer: &str, model: &str) -> Result<Box<dyn S2sSocket>, VoiceError>;
+}
+
+/// Production [`S2sProvider`] backed by `xai-auth.json`, `XAI_API_KEY`, and `tungstenite`.
+#[derive(Debug, Clone)]
+pub struct LiveS2sProvider {
+    /// Path to `xai-auth.json`.
+    pub auth_path: PathBuf,
+    /// xAI REST/WS API base URL (default `https://api.x.ai/v1`).
+    pub api_base: String,
+}
+
+impl Default for LiveS2sProvider {
+    fn default() -> Self {
+        Self {
+            auth_path: xai_auth_path(),
+            api_base: XAI_API_BASE.to_owned(),
+        }
+    }
+}
+
+impl S2sProvider for LiveS2sProvider {
+    fn is_signed_in(&self) -> bool {
+        let env_key = env_xai_api_key();
+        xai_auth_status(&self.auth_path, env_key.as_deref(), now_unix_ms()).is_signed_in()
+    }
+
+    fn resolve_bearer(&self) -> Result<String, VoiceError> {
+        let env_key = env_xai_api_key();
+        let transport = UreqXaiTransport::new();
+        resolve_valid_bearer(
+            &transport,
+            &self.auth_path,
+            env_key.as_deref(),
+            now_unix_ms(),
+        )
+    }
+
+    fn connect(&self, bearer: &str, model: &str) -> Result<Box<dyn S2sSocket>, VoiceError> {
+        XaiS2sClient::new().connect(&self.api_base, bearer, model)
+    }
+}
+
+/// Session parameters passed when spawning an awake S2S bridge.
+#[derive(Debug, Clone)]
+pub struct S2sSessionConfig {
+    /// Monotonic session sequence ID used by Supervisor to drop late events.
+    pub session_id: u64,
+    /// Realtime model ID (default `"grok-voice-latest"`).
+    pub model: String,
+    /// Voice ID (`"eve"`, `"ara"`, `"leo"`, `"rex"`, `"sal"`).
+    pub voice: String,
+    /// Four-file rendered soul instructions.
+    pub instructions: String,
+    /// Output speech speed (`0.7..=1.5`).
+    pub speed: f64,
+}
+
+/// Events emitted by the S2S bridge thread back to the Supervisor actor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum S2sBridgeEvent {
+    /// Completed user speech transcript from server.
+    Transcript(String),
+    /// Incremental assistant transcript fragment.
+    AssistantDelta(String),
+    /// User finished speaking (`speech_stopped`); waiting for model output.
+    ThinkingStarted,
+    /// First resampled 16 kHz output audio chunk was pushed into playback.
+    SpeakingStarted,
+    /// Model response completed cleanly.
+    TurnCompleted {
+        /// Assembled assistant transcript.
+        full_reply: String,
+    },
+    /// Server VAD detected user speech while assistant audio was playing.
+    ServerBargeIn {
+        /// New playback generation counter after atomic flush.
+        generation: u64,
+    },
+    /// Non-benign S2S session or transport error.
+    Error(String),
+}
+
+enum S2sControl {
+    LocalBargeIn { generation: u64 },
+    SendTextTurn { text: String },
+    Shutdown,
+}
+
+/// Active handle for an open awake S2S session thread, owned by the Worker actor.
+pub struct S2sBridgeHandle {
+    ctrl_tx: SyncSender<S2sControl>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl S2sBridgeHandle {
+    /// Spawn the `softwaked-xai-s2s` session thread.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OS refuses to spawn the S2S session thread.
+    #[must_use]
+    pub fn spawn(
+        provider: Arc<dyn S2sProvider>,
+        cfg: S2sSessionConfig,
+        mic_rx: Receiver<Vec<i16>>,
+        audio_sink: PlaybackAudioSink,
+        supervisor_tx: SyncSender<SupervisorMsg>,
+    ) -> Self {
+        let (ctrl_tx, ctrl_rx) = mpsc::sync_channel(S2S_CONTROL_CAP);
+        let thread = thread::Builder::new()
+            .name("softwaked-xai-s2s".to_owned())
+            .spawn(move || {
+                run_s2s_thread(
+                    &*provider,
+                    &cfg,
+                    &mic_rx,
+                    &ctrl_rx,
+                    audio_sink,
+                    &supervisor_tx,
+                );
+            })
+            .expect("spawn softwaked-xai-s2s thread");
+        Self {
+            ctrl_tx,
+            thread: Some(thread),
+        }
+    }
+
+    /// Notify the S2S thread that local AEC3 barge-in flushed playback to `generation`.
+    pub fn notify_local_barge_in(&self, generation: u64) {
+        let _ = self
+            .ctrl_tx
+            .try_send(S2sControl::LocalBargeIn { generation });
+    }
+
+    /// Send a typed user text turn (`conversation.item.create` + `response.create`).
+    pub fn send_text_turn(&self, text: String) {
+        let _ = self.ctrl_tx.try_send(S2sControl::SendTextTurn { text });
+    }
+
+    /// Synchronously send `response.cancel`, close the WebSocket, and join the thread.
+    pub fn shutdown_sync(mut self) {
+        let _ = self.ctrl_tx.send(S2sControl::Shutdown);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for S2sBridgeHandle {
+    fn drop(&mut self) {
+        let _ = self.ctrl_tx.try_send(S2sControl::Shutdown);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_s2s_thread(
+    provider: &dyn S2sProvider,
+    cfg: &S2sSessionConfig,
+    mic_rx: &Receiver<Vec<i16>>,
+    ctrl_rx: &Receiver<S2sControl>,
+    mut audio_sink: PlaybackAudioSink,
+    supervisor_tx: &SyncSender<SupervisorMsg>,
+) {
+    let session_id = cfg.session_id;
+    let emit = |event: S2sBridgeEvent| {
+        let _ = supervisor_tx.send(SupervisorMsg::S2sEvent { session_id, event });
+    };
+
+    // Abort early if Shutdown was already queued before connect starts.
+    if matches!(
+        ctrl_rx.try_recv(),
+        Ok(S2sControl::Shutdown) | Err(TryRecvError::Disconnected)
+    ) {
+        return;
+    }
+
+    let bearer = match provider.resolve_bearer() {
+        Ok(token) => token,
+        Err(err) => {
+            tracing::warn!(error = %err, "xAI S2S auth resolution failed");
+            emit(S2sBridgeEvent::Error(err.to_string()));
+            return;
+        }
+    };
+
+    let socket = match provider.connect(&bearer, &cfg.model) {
+        Ok(sock) => sock,
+        Err(err) => {
+            tracing::warn!(error = %err, model = %cfg.model, "xAI S2S WebSocket connect failed");
+            emit(S2sBridgeEvent::Error(err.to_string()));
+            return;
+        }
+    };
+
+    let mut session = XaiS2sSession::new(socket);
+    if let Err(err) = session.send_session_update(&cfg.voice, &cfg.instructions, cfg.speed) {
+        tracing::warn!(error = %err, "xAI S2S session.update failed");
+        emit(S2sBridgeEvent::Error(err.to_string()));
+        session.close();
+        return;
+    }
+    tracing::info!(
+        model = %cfg.model,
+        voice = %cfg.voice,
+        "xAI S2S session connected and configured"
+    );
+
+    let mut resampler = match StreamingResampler::new(XAI_S2S_OUTPUT_RATE_HZ, SAMPLE_RATE_HZ) {
+        Ok(r) => r,
+        Err(err) => {
+            emit(S2sBridgeEvent::Error(format!(
+                "failed to initialize 24 kHz -> 16 kHz resampler: {err}"
+            )));
+            session.close();
+            return;
+        }
+    };
+
+    let mut playback_gen = audio_sink.current_generation();
+    let mut speaking = false;
+    let mut suppressing_cancelled = false;
+    let mut reply_buf = String::new();
+    let mut mic_disconnected = false;
+
+    'session: loop {
+        // 1. Drain urgent control messages (Shutdown, LocalBargeIn, SendTextTurn).
+        loop {
+            match ctrl_rx.try_recv() {
+                Ok(S2sControl::Shutdown) | Err(TryRecvError::Disconnected) => {
+                    session.cancel_response();
+                    session.close();
+                    tracing::info!(session_id, "xAI S2S session closed synchronously");
+                    return;
+                }
+                Ok(S2sControl::LocalBargeIn { generation }) => {
+                    tracing::debug!(generation, "xAI S2S handling local AEC3 barge-in");
+                    session.cancel_response();
+                    resampler.reset();
+                    if speaking {
+                        suppressing_cancelled = true;
+                    }
+                    speaking = false;
+                    reply_buf.clear();
+                    playback_gen = generation.max(audio_sink.current_generation());
+                }
+                Ok(S2sControl::SendTextTurn { text }) => {
+                    suppressing_cancelled = false;
+                    resampler.reset();
+                    speaking = false;
+                    reply_buf.clear();
+                    playback_gen = audio_sink.current_generation();
+                    if let Err(err) = session.send_text_turn(&text) {
+                        emit(S2sBridgeEvent::Error(err.to_string()));
+                        break 'session;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+
+        // 2. Forward pending AEC-cleaned 16 kHz mic chunks without starving reads.
+        if !mic_disconnected {
+            for _ in 0..MAX_MIC_CHUNKS_PER_TICK {
+                match mic_rx.try_recv() {
+                    Ok(samples) => {
+                        if let Err(err) = session.append_pcm16(&samples) {
+                            emit(S2sBridgeEvent::Error(err.to_string()));
+                            break 'session;
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        mic_disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 3. Poll inbound WebSocket event (<=15 ms TCP read timeout).
+        match session.try_read_event() {
+            Ok(Some(event)) => match event {
+                VoiceAgentEvent::SessionUpdated => {
+                    tracing::debug!(session_id, "xAI S2S session.updated acknowledged");
+                }
+                VoiceAgentEvent::InputTranscript(text) => {
+                    suppressing_cancelled = false;
+                    emit(S2sBridgeEvent::Transcript(text));
+                }
+                VoiceAgentEvent::SpeechStarted => {
+                    resampler.reset();
+                    if speaking || audio_sink.playback_control().is_playing() {
+                        let new_gen = audio_sink.flush_barge_in();
+                        session.cancel_response();
+                        speaking = false;
+                        suppressing_cancelled = true;
+                        reply_buf.clear();
+                        playback_gen = new_gen;
+                        emit(S2sBridgeEvent::ServerBargeIn {
+                            generation: new_gen,
+                        });
+                    }
+                }
+                VoiceAgentEvent::SpeechStopped => {
+                    suppressing_cancelled = false;
+                    if !speaking {
+                        emit(S2sBridgeEvent::ThinkingStarted);
+                    }
+                }
+                VoiceAgentEvent::OutputAudioDelta(bytes) => {
+                    if suppressing_cancelled {
+                        continue;
+                    }
+                    let pcm_24k = pcm16_le_to_f32(&bytes);
+                    let pcm_16k = resampler.process_vec(&pcm_24k);
+                    if !pcm_16k.is_empty() {
+                        if !speaking {
+                            speaking = true;
+                            playback_gen = audio_sink.current_generation();
+                            emit(S2sBridgeEvent::SpeakingStarted);
+                        }
+                        if let Err(err) = audio_sink.push_pcm_16khz(&pcm_16k, playback_gen) {
+                            tracing::warn!(error = %err, "S2S playback push failed");
+                            break 'session;
+                        }
+                    }
+                }
+                VoiceAgentEvent::OutputAudioDone => {
+                    suppressing_cancelled = false;
+                }
+                VoiceAgentEvent::TranscriptDelta(delta) => {
+                    if suppressing_cancelled {
+                        continue;
+                    }
+                    reply_buf.push_str(&delta);
+                    emit(S2sBridgeEvent::AssistantDelta(delta));
+                }
+                VoiceAgentEvent::TranscriptDone(text) => {
+                    if suppressing_cancelled {
+                        continue;
+                    }
+                    if !text.is_empty() {
+                        reply_buf = text;
+                    }
+                }
+                VoiceAgentEvent::ResponseDone => {
+                    resampler.reset();
+                    if suppressing_cancelled {
+                        suppressing_cancelled = false;
+                        speaking = false;
+                        reply_buf.clear();
+                    } else {
+                        let full_reply = std::mem::take(&mut reply_buf);
+                        let was_speaking = speaking;
+                        speaking = false;
+                        if !full_reply.is_empty() || was_speaking {
+                            emit(S2sBridgeEvent::TurnCompleted { full_reply });
+                        }
+                    }
+                }
+                VoiceAgentEvent::Error(message) => {
+                    if is_benign_cancel_error(&message) {
+                        tracing::debug!(%message, "ignoring benign xAI S2S cancel error");
+                        suppressing_cancelled = false;
+                    } else {
+                        tracing::warn!(%message, "xAI S2S server error");
+                        emit(S2sBridgeEvent::Error(message));
+                    }
+                }
+                VoiceAgentEvent::Ignored => {}
+            },
+            Ok(None) => {}
+            Err(err) => {
+                // If Shutdown raced with socket close, exit cleanly without an error event.
+                if matches!(
+                    ctrl_rx.try_recv(),
+                    Ok(S2sControl::Shutdown) | Err(TryRecvError::Disconnected)
+                ) {
+                    session.close();
+                    return;
+                }
+                tracing::warn!(error = %err, "xAI S2S socket read terminated");
+                emit(S2sBridgeEvent::Error(err.to_string()));
+                break 'session;
+            }
+        }
+    }
+
+    session.close();
+}

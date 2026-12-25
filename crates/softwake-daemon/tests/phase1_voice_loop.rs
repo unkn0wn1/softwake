@@ -32,16 +32,19 @@ use softwake_audio::{
     AudioDuplex, AudioError, AudioPlayback, CapturedFrame, Earcon, FRAME_SAMPLES, MockAudioDuplex,
     PlaybackControl,
 };
-use softwake_daemon::{ActorDaemon, LocalEngineAdapter, SupervisorConfig, serve_with_handle};
+use softwake_daemon::{
+    ActorDaemon, LocalEngineAdapter, S2sProvider, SupervisorConfig, serve_with_handle,
+};
 use softwake_ipc::{
     CallError, Client, Command, DaemonEvent, IpcError, Listener, ServerMessage, TurnPhase,
-    VoiceState, connect_stream,
+    VoiceBackend, VoiceState, connect_stream,
 };
 use softwake_soul::SoulDir;
 use softwake_state::CooldownConfig;
 use softwake_voice::{
-    CancelToken, ChatMessage, LlmBackend, MockStt, MockTts, SttEngine, TtsEngine, VadSilenceConfig,
-    VadSilenceTurnDetector, VoiceError,
+    CancelToken, ChatMessage, LlmBackend, MockStt, MockTts, S2sFrame, S2sSocket, SttEngine,
+    TtsEngine, VadSilenceConfig, VadSilenceTurnDetector, VoiceError, XAI_S2S_DEFAULT_SPEED,
+    XAI_S2S_DEFAULT_VOICE, XAI_S2S_MODEL_DEFAULT,
 };
 use softwake_wake::{
     PhraseDetection, PhraseHit, PhraseKind, SleepGate, SleepGateConfig, VadDecision, VadEngine,
@@ -594,6 +597,10 @@ fn phase1_full_voice_loop_sleep_wake_duplex_barge_in_sleep_hibernate() {
         data_dir: ws.data.clone(),
         llm_endpoint: "http://127.0.0.1:8080".to_owned(),
         cooldowns: CooldownConfig::default(),
+        backend: VoiceBackend::Local,
+        xai_voice: XAI_S2S_DEFAULT_VOICE.to_owned(),
+        xai_speed: XAI_S2S_DEFAULT_SPEED,
+        xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
     };
 
     let daemon = ActorDaemon::spawn(
@@ -930,6 +937,10 @@ fn ipc_text_turn_setup_status_and_fail_closed_soul() {
             post_wake: Duration::ZERO,
             post_sleep: Duration::ZERO,
         },
+        backend: VoiceBackend::Local,
+        xai_voice: XAI_S2S_DEFAULT_VOICE.to_owned(),
+        xai_speed: XAI_S2S_DEFAULT_SPEED,
+        xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
     };
     let daemon = ActorDaemon::spawn(
         sup_cfg,
@@ -994,6 +1005,454 @@ fn ipc_text_turn_setup_status_and_fail_closed_soul() {
         ev,
         DaemonEvent::TurnCompleted { reply } if reply == "Hello Spencer!"
     )));
+
+    drop(sub);
+    drop(ctl);
+    stop_ipc.store(true, Ordering::Relaxed);
+    let _ = connect_stream(&ws.socket);
+    ipc_thread.join().expect("ipc join");
+    daemon.shutdown();
+}
+
+#[derive(Clone, Default)]
+struct MockS2sHub {
+    connect_count: Arc<AtomicUsize>,
+    close_count: Arc<AtomicUsize>,
+    sent_messages: Arc<Mutex<Vec<String>>>,
+    inbound_queue: Arc<Mutex<VecDeque<S2sFrame>>>,
+}
+
+impl MockS2sHub {
+    fn push_server_json(&self, json: &str) {
+        self.inbound_queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(S2sFrame::Text(json.to_owned()));
+    }
+
+    fn push_server_pcm24k_delta(&self, samples_24k: &[i16]) {
+        let payload = format!(
+            r#"{{"type":"response.output_audio.delta","delta":"{}"}}"#,
+            softwake_voice::encode_pcm16_base64(samples_24k)
+        );
+        self.push_server_json(&payload);
+    }
+
+    fn sent_snapshot(&self) -> Vec<String> {
+        self.sent_messages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn wait_sent_matching(&self, desc: &str, mut predicate: impl FnMut(&str) -> bool) -> String {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let sent = self.sent_snapshot();
+            if let Some(found) = sent.into_iter().find(|msg| predicate(msg)) {
+                return found;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        panic!(
+            "timed out waiting for S2S outbound frame ({desc}); sent: {:?}",
+            self.sent_snapshot()
+        );
+    }
+
+    fn wait_closed_at_least(&self, target: usize) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.close_count.load(Ordering::Acquire) < target {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for S2S close_count >= {target} (got {})",
+                self.close_count.load(Ordering::Acquire)
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+struct MockS2sSocket {
+    hub: MockS2sHub,
+}
+
+impl S2sSocket for MockS2sSocket {
+    fn send_text(&mut self, payload: &str) -> Result<(), VoiceError> {
+        self.hub
+            .sent_messages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(payload.to_owned());
+        Ok(())
+    }
+
+    fn try_read_frame(&mut self) -> Result<Option<S2sFrame>, VoiceError> {
+        if let Some(frame) = self
+            .hub
+            .inbound_queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+        {
+            return Ok(Some(frame));
+        }
+        thread::sleep(Duration::from_millis(3));
+        Ok(None)
+    }
+
+    fn close(self: Box<Self>) {
+        self.hub.close_count.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+struct MockS2sProvider {
+    hub: MockS2sHub,
+}
+
+impl S2sProvider for MockS2sProvider {
+    fn is_signed_in(&self) -> bool {
+        true
+    }
+
+    fn resolve_bearer(&self) -> Result<String, VoiceError> {
+        Ok("test-xai-bearer".to_owned())
+    }
+
+    fn connect(&self, bearer: &str, model: &str) -> Result<Box<dyn S2sSocket>, VoiceError> {
+        assert_eq!(bearer, "test-xai-bearer");
+        assert_eq!(model, XAI_S2S_MODEL_DEFAULT);
+        self.hub.connect_count.fetch_add(1, Ordering::AcqRel);
+        Ok(Box::new(MockS2sSocket {
+            hub: self.hub.clone(),
+        }))
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase15_xai_s2s_e2e_sleep_gate_stream_resample_aec_barge_in_and_sync_close() {
+    let ws = TempWorkspace::new("xai-s2s-e2e");
+    let (duplex, playback_ctrl, audio_spy) = BridgedMockDuplex::new();
+
+    let vad = ScriptedVad::default();
+    let wake = ScriptedWake::default();
+    let sleep_gate = SleepGate::with_config(
+        vad.clone(),
+        wake.clone(),
+        SleepGateConfig {
+            pre_roll_frames: 2,
+            hangover_frames: 10,
+        },
+    );
+
+    // Local engine must NEVER be called while in xAI S2S mode.
+    let local_stt_calls = Arc::new(AtomicUsize::new(0));
+    let local_engine = LocalEngineAdapter::new(
+        CountingStt {
+            inner: MockStt::with_fixed("should never run"),
+            calls: Arc::clone(&local_stt_calls),
+        },
+        softwake_voice::MockLlm::with_fixed_deltas(["unused"]),
+        MockTts::new(1, FRAME_SAMPLES),
+    );
+
+    let hub = MockS2sHub::default();
+    let provider = Arc::new(MockS2sProvider { hub: hub.clone() });
+
+    // Start in Local mode and switch via IPC to xai-s2s while asleep to prove
+    // zero WS connections happen while in Sleep!
+    let sup_cfg = SupervisorConfig {
+        soul_dir: SoulDir::new(ws.soul.clone()),
+        data_dir: ws.data.clone(),
+        llm_endpoint: "http://127.0.0.1:8080".to_owned(),
+        cooldowns: CooldownConfig::default(),
+        backend: VoiceBackend::Local,
+        xai_voice: XAI_S2S_DEFAULT_VOICE.to_owned(),
+        xai_speed: XAI_S2S_DEFAULT_SPEED,
+        xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
+    };
+
+    let daemon = ActorDaemon::spawn_with_s2s(
+        sup_cfg,
+        duplex,
+        playback_ctrl,
+        sleep_gate,
+        VadSilenceTurnDetector::default(),
+        local_engine,
+        provider,
+    );
+    let handle = daemon.handle();
+
+    let listener = Listener::bind(&ws.socket).expect("bind test socket");
+    let stop_ipc = Arc::new(AtomicBool::new(false));
+    let stop_ipc_bg = Arc::clone(&stop_ipc);
+    let handle_bg = handle.clone();
+    let ipc_thread = thread::spawn(move || {
+        let _ = serve_with_handle(&listener, &handle_bg, &stop_ipc_bg);
+    });
+
+    let mut ctl = Client::connect(&ws.socket).expect("connect ctl");
+    let mut sub = Client::connect(&ws.socket).expect("connect sub");
+    let initial = sub.subscribe_events().expect("subscribe");
+
+    // -------------------------------------------------------------------------
+    // 1. Boots strictly in Sleep with 0 WS connections.
+    // -------------------------------------------------------------------------
+    assert_eq!(initial.state, VoiceState::Sleep);
+    assert_eq!(initial.backend, VoiceBackend::Local);
+    assert!(initial.xai_signed_in);
+    assert_eq!(hub.connect_count.load(Ordering::Acquire), 0);
+
+    // Switch to xai-s2s while in Sleep -> STILL 0 WS connects!
+    let switched = ctl
+        .set_backend(VoiceBackend::XaiS2s, Some("ara".to_owned()))
+        .expect("set_backend");
+    assert_eq!(switched.state, VoiceState::Sleep);
+    assert_eq!(switched.backend, VoiceBackend::XaiS2s);
+    assert_eq!(switched.xai_voice, "ara");
+    assert_eq!(hub.connect_count.load(Ordering::Acquire), 0);
+
+    // Feed non-wake speech in Sleep -> STILL 0 WS connects!
+    vad.push_n(true, 15);
+    vad.push_n(false, 10);
+    for _ in 0..25 {
+        assert!(audio_spy.inject_frame(&[0.08; FRAME_SAMPLES]));
+    }
+    audio_spy.wait_captured_at_least(25);
+    assert_eq!(hub.connect_count.load(Ordering::Acquire), 0);
+
+    // -------------------------------------------------------------------------
+    // 2. Wake phrase ("hey softwake") -> WS connects + session.update + Earcon::Wake.
+    // -------------------------------------------------------------------------
+    vad.push_n(true, 1);
+    wake.trigger_next(PhraseKind::Wake, "hey softwake", 0.48);
+    assert!(audio_spy.inject_frame(&[0.2; FRAME_SAMPLES]));
+
+    let _wake_events = read_events_until(&mut sub, Duration::from_secs(3), |ev| {
+        matches!(
+            ev,
+            DaemonEvent::StateChanged {
+                state: VoiceState::Awake,
+                backend: VoiceBackend::XaiS2s,
+                ..
+            }
+        )
+    });
+    audio_spy.wait_earcon(Earcon::Wake);
+    let _ = audio_spy.drain_playback();
+
+    let session_update = hub.wait_sent_matching("session.update", |msg| {
+        msg.contains(r#""type":"session.update""#)
+    });
+    let su_json: serde_json::Value = serde_json::from_str(&session_update).expect("valid json");
+    assert_eq!(su_json["session"]["voice"], "ara");
+    assert_eq!(su_json["session"]["turn_detection"]["type"], "server_vad");
+    assert_eq!(
+        su_json["session"]["audio"]["input"]["format"]["rate"],
+        16_000
+    );
+    assert_eq!(
+        su_json["session"]["audio"]["output"]["format"]["rate"],
+        24_000
+    );
+    assert!(
+        su_json["session"]["instructions"]
+            .as_str()
+            .is_some_and(|s| s.contains("You are Softwake."))
+    );
+    assert_eq!(hub.connect_count.load(Ordering::Acquire), 1);
+
+    // -------------------------------------------------------------------------
+    // 3. AEC-cleaned 16 kHz frames stream continuously as input_audio_buffer.append.
+    // -------------------------------------------------------------------------
+    let cap_before_stream = audio_spy.captured_frames.load(Ordering::Acquire);
+    vad.push_n(true, 6);
+    for _ in 0..6 {
+        assert!(audio_spy.inject_frame(&[0.15; FRAME_SAMPLES]));
+    }
+    audio_spy.wait_captured_at_least(cap_before_stream + 6);
+    let _append_frame = hub.wait_sent_matching("input_audio_buffer.append", |msg| {
+        msg.contains(r#""type":"input_audio_buffer.append""#)
+    });
+
+    // -------------------------------------------------------------------------
+    // 4. Server sends 24 kHz output_audio.delta + transcript -> resampled 16 kHz
+    //    audio arrives in MockAudioDuplex playback (with AEC3 far-end ref) + IPC events.
+    // -------------------------------------------------------------------------
+    hub.push_server_json(
+        r#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"How is the weather?"}"#,
+    );
+    // 2400 samples @ 24 kHz = 100 ms -> resampled to ~1600 samples @ 16 kHz (10 frames).
+    let tone_24k: Vec<i16> = (0..2_400)
+        .map(|i| {
+            #[allow(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                reason = "synthetic test tone"
+            )]
+            let s = ((2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 24_000.0).sin() * 12_000.0)
+                as i16;
+            s
+        })
+        .collect();
+    hub.push_server_pcm24k_delta(&tone_24k);
+    hub.push_server_json(
+        r#"{"type":"response.output_audio_transcript.delta","delta":"Clear skies "}"#,
+    );
+    hub.push_server_json(r#"{"type":"response.output_audio_transcript.delta","delta":"today."}"#);
+    hub.push_server_json(r#"{"type":"response.done"}"#);
+
+    let turn_events = read_events_until(&mut sub, Duration::from_secs(3), |ev| {
+        matches!(ev, DaemonEvent::TurnCompleted { .. })
+    });
+    assert!(turn_events.iter().any(|ev| matches!(
+        ev,
+        DaemonEvent::Transcript { text } if text == "How is the weather?"
+    )));
+    let assistant_text: String = turn_events
+        .iter()
+        .filter_map(|ev| match ev {
+            DaemonEvent::AssistantDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(assistant_text, "Clear skies today.");
+    assert!(turn_events.iter().any(|ev| matches!(
+        ev,
+        DaemonEvent::TurnCompleted { reply } if reply == "Clear skies today."
+    )));
+
+    audio_spy.wait_tts_samples_at_least(1_400);
+    let playback_16k = audio_spy.drain_playback();
+    // 2400 @ 24 kHz -> ~1600 @ 16 kHz (within polyphase filter latency tolerance).
+    assert!(
+        playback_16k.len() >= 1_500 && playback_16k.len() <= 1_700,
+        "expected ~1600 resampled 16 kHz samples, got {}",
+        playback_16k.len()
+    );
+    // Verify far-end AEC3 reference frames were mirrored into the duplex ref ring!
+    assert!(
+        audio_spy
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .poll_render_reference()
+            .is_some(),
+        "resampled S2S playback must populate WebRTC AEC3 far-end reference ring"
+    );
+
+    // Wait for audio_loop to notice playback drained and return to Listening.
+    let wait_listen = Instant::now() + Duration::from_secs(2);
+    while ctl.call(Command::GetStatus).expect("status").turn_phase != TurnPhase::Listening {
+        assert!(Instant::now() < wait_listen, "did not return to Listening");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Local speech triggers AEC3 barge-in: <20 ms flush + response.cancel + BargeIn IPC!
+    // -------------------------------------------------------------------------
+    // Server starts streaming a long 24 kHz audio response (4800 samples = 200 ms).
+    let long_24k = vec![8_000_i16; 4_800];
+    hub.push_server_pcm24k_delta(&long_24k);
+
+    let _speaking = read_events_until(&mut sub, Duration::from_secs(3), |ev| {
+        matches!(
+            ev,
+            DaemonEvent::TurnPhaseChanged {
+                phase: TurnPhase::Speaking
+            }
+        )
+    });
+    let wait_playing = Instant::now() + Duration::from_secs(2);
+    while !audio_spy.is_playing() {
+        assert!(Instant::now() < wait_playing, "S2S playback did not start");
+        thread::sleep(Duration::from_millis(2));
+    }
+    let flushes_before = audio_spy.flush_count();
+
+    // 11 speech frames (< 120 ms) -> no barge-in yet.
+    let cap_before_11 = audio_spy.captured_frames.load(Ordering::Acquire);
+    vad.push_n(true, 11);
+    for _ in 0..11 {
+        assert!(audio_spy.inject_frame(&[0.25; FRAME_SAMPLES]));
+    }
+    audio_spy.wait_captured_at_least(cap_before_11 + 11);
+    assert!(audio_spy.is_playing(), "must still be playing at 110 ms");
+
+    // 12th speech frame (120 ms) -> instant <20 ms flush + response.cancel + BargeIn!
+    let cap_before_12 = audio_spy.captured_frames.load(Ordering::Acquire);
+    vad.push_n(true, 1);
+    let barge_t0 = Instant::now();
+    assert!(audio_spy.inject_frame(&[0.25; FRAME_SAMPLES]));
+    audio_spy.wait_captured_at_least(cap_before_12 + 1);
+
+    let barge_events = read_events_until(&mut sub, Duration::from_secs(3), |ev| {
+        matches!(ev, DaemonEvent::BargeIn)
+    });
+    assert!(barge_events.contains(&DaemonEvent::BargeIn));
+    assert!(audio_spy.flush_count() > flushes_before);
+    let flush_latency = audio_spy
+        .last_flush_instant()
+        .expect("flush timestamp")
+        .saturating_duration_since(barge_t0);
+    assert!(
+        flush_latency < Duration::from_millis(20),
+        "S2S barge-in flush exceeded 20 ms budget: {flush_latency:?}"
+    );
+    assert!(!audio_spy.is_playing());
+
+    let _cancel = hub.wait_sent_matching("response.cancel", |msg| {
+        msg.contains(r#""type":"response.cancel""#)
+    });
+
+    // Also verify typed SendTextTurn forwards conversation.item.create + response.create.
+    ctl.send_text_turn("Quick check").expect("text turn");
+    let _item = hub.wait_sent_matching("conversation.item.create", |msg| {
+        msg.contains(r#""type":"conversation.item.create""#) && msg.contains("Quick check")
+    });
+    let _create = hub.wait_sent_matching("response.create", |msg| {
+        msg.contains(r#""type":"response.create""#)
+    });
+
+    // -------------------------------------------------------------------------
+    // 6. "softwake sleep" triggers synchronous WS close + Earcon::Sleep + zero-network Sleep!
+    // -------------------------------------------------------------------------
+    handle.advance_clock(Duration::from_secs(1));
+    vad.push_n(true, 1);
+    wake.trigger_next(PhraseKind::Sleep, "softwake sleep", 0.44);
+    assert!(audio_spy.inject_frame(&[0.2; FRAME_SAMPLES]));
+
+    let sleep_events = read_events_until(&mut sub, Duration::from_secs(3), |ev| {
+        matches!(
+            ev,
+            DaemonEvent::StateChanged {
+                state: VoiceState::Sleep,
+                ..
+            }
+        )
+    });
+    assert!(sleep_events.iter().any(|ev| matches!(
+        ev,
+        DaemonEvent::SleepDetected { phrase, .. } if phrase == "softwake sleep"
+    )));
+    // Because Sleep teardown joins the S2S thread synchronously BEFORE emitting StateChanged,
+    // close_count must already be >= 1!
+    hub.wait_closed_at_least(1);
+    audio_spy.wait_earcon(Earcon::Sleep);
+
+    // Feed more speech in Sleep -> 0 additional WS connects and 0 outbound frames!
+    let sent_after_sleep = hub.sent_snapshot().len();
+    let cap_after_sleep = audio_spy.captured_frames.load(Ordering::Acquire);
+    vad.push_n(true, 15);
+    vad.push_n(false, 10);
+    for _ in 0..25 {
+        assert!(audio_spy.inject_frame(&[0.12; FRAME_SAMPLES]));
+    }
+    audio_spy.wait_captured_at_least(cap_after_sleep + 25);
+    assert_eq!(hub.connect_count.load(Ordering::Acquire), 1);
+    assert_eq!(hub.sent_snapshot().len(), sent_after_sleep);
+    assert_eq!(local_stt_calls.load(Ordering::Acquire), 0);
 
     drop(sub);
     drop(ctl);
