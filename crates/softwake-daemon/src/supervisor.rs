@@ -10,16 +10,17 @@
 //! network calls.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use softwake_audio::{AudioDuplex, Earcon, PlaybackControl};
 use softwake_ipc::{
-    Command, DaemonEvent, IpcError, ServerMessage, SetupStatus, SoulReport, Status, TurnPhase,
-    VoiceBackend, VoiceState as IpcVoiceState,
+    BargeInSettings, Command, DaemonEvent, IpcError, ServerMessage, SetupStatus, SoulReport,
+    Status, TurnPhase, VoiceBackend, VoiceState as IpcVoiceState, WakePhrasesSettings,
 };
 use softwake_soul::{SoulDir, SoulPack, SoulStatus};
 use softwake_state::{
@@ -29,14 +30,27 @@ use softwake_voice::{
     TurnDetector, TurnEvent, XAI_S2S_DEFAULT_SPEED, XAI_S2S_DEFAULT_VOICE, XAI_S2S_MODEL_DEFAULT,
     clamp_s2s_speed, validate_xai_voice,
 };
-use softwake_wake::{SleepGate, VadEngine, WakeDetector};
+use softwake_wake::{DefaultPhrases, SleepGate, VadEngine, WakeDetector};
 
 use crate::audio_loop::{BargeInConfig, spawn_audio_loop};
 use crate::audio_sink::{ActiveCancel, AudioControl, AwakeAudioMode, PlaybackAudioSink};
 use crate::build_stamp;
+use crate::config::{
+    PersistedBargeInConfig, PersistedPhrasesConfig, USER_CONFIG_VERSION, UserConfig, save_to,
+    validate_barge_in, validate_phrases,
+};
 use crate::s2s_bridge::{LiveS2sProvider, S2sBridgeEvent, S2sProvider, S2sSessionConfig};
+use crate::serve::{build_barge_in_vad, build_wake_detector_strict};
 use crate::setup::{DEFAULT_LLM_URL, check_setup_status};
 use crate::worker::{DaemonConversationEngine, WorkerCmd, spawn_worker};
+
+/// Factory invoked off the audio thread to rebuild the KWS [`WakeDetector`]
+/// when wake, sleep, or hibernate phrases change at runtime.
+pub type WakeDetectorFactory = Arc<
+    dyn Fn(&Path, &DefaultPhrases) -> Result<Option<Box<dyn WakeDetector + Send>>, String>
+        + Send
+        + Sync,
+>;
 
 const SUPERVISOR_CHANNEL_CAP: usize = 512;
 const AUDIO_CHANNEL_CAP: usize = 256;
@@ -66,6 +80,10 @@ pub struct SupervisorConfig {
     pub xai_model: String,
     /// Playback barge-in gating, echo tail, and optional manual AEC3 delay config.
     pub barge_in: BargeInConfig,
+    /// Validated wake, sleep, and hibernate phrases active in `SleepGate`.
+    pub phrases: DefaultPhrases,
+    /// Optional path to `config.json` for persisting live IPC setting updates.
+    pub config_path: Option<PathBuf>,
 }
 
 impl SupervisorConfig {
@@ -82,6 +100,8 @@ impl SupervisorConfig {
             xai_speed: XAI_S2S_DEFAULT_SPEED,
             xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
             barge_in: BargeInConfig::default(),
+            phrases: DefaultPhrases::default(),
+            config_path: None,
         }
     }
 }
@@ -115,6 +135,20 @@ pub enum SupervisorMsg {
         backend: VoiceBackend,
         /// Optional xAI voice name.
         voice: Option<String>,
+        /// One-shot reply channel.
+        reply: SyncSender<Result<Status, IpcError>>,
+    },
+    /// IPC client live barge-in settings update (`SetBargeIn`).
+    SetBargeIn {
+        /// Requested playback barge-in settings.
+        barge_in: BargeInSettings,
+        /// One-shot reply channel.
+        reply: SyncSender<Result<Status, IpcError>>,
+    },
+    /// IPC client live wake/sleep/hibernate phrase update (`SetPhrases`).
+    SetPhrases {
+        /// Requested phrase lists.
+        phrases: WakePhrasesSettings,
         /// One-shot reply channel.
         reply: SyncSender<Result<Status, IpcError>>,
     },
@@ -291,6 +325,42 @@ impl DaemonHandle {
             .map_err(|_| IpcError::io("daemon supervisor closed reply channel"))?
     }
 
+    /// Update playback barge-in settings live and persist them to `config.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] if validation fails, persistence fails, or the daemon is stopped.
+    pub fn set_barge_in(&self, barge_in: BargeInSettings) -> Result<Status, IpcError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(SupervisorMsg::SetBargeIn {
+                barge_in,
+                reply: reply_tx,
+            })
+            .map_err(|_| IpcError::io("daemon supervisor stopped"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| IpcError::io("daemon supervisor closed reply channel"))?
+    }
+
+    /// Validate, hot-reload KWS, and persist wake/sleep/hibernate phrases.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] if validation or detector build fails, persistence fails, or the daemon is stopped.
+    pub fn set_phrases(&self, phrases: WakePhrasesSettings) -> Result<Status, IpcError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(SupervisorMsg::SetPhrases {
+                phrases,
+                reply: reply_tx,
+            })
+            .map_err(|_| IpcError::io("daemon supervisor stopped"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| IpcError::io("daemon supervisor closed reply channel"))?
+    }
+
     /// Register a push-event subscriber channel for `client_id`.
     ///
     /// # Errors
@@ -432,6 +502,45 @@ impl ActorDaemon {
         T: TurnDetector + Send + 'static,
         E: DaemonConversationEngine,
     {
+        Self::spawn_with_wake_factory(
+            config,
+            duplex,
+            playback_ctrl,
+            sleep_gate,
+            turn_detector,
+            engine,
+            barge_in_vad,
+            s2s_provider,
+            Arc::new(build_wake_detector_strict),
+        )
+    }
+
+    /// Spawn all three decoupled actor threads with explicit [`S2sProvider`] and
+    /// injectable [`WakeDetectorFactory`] (used for deterministic live KWS reload tests).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OS refuses to spawn a daemon thread.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_wake_factory<D, V, K, T, E>(
+        config: SupervisorConfig,
+        duplex: D,
+        playback_ctrl: PlaybackControl,
+        sleep_gate: SleepGate<V, K>,
+        turn_detector: T,
+        engine: E,
+        barge_in_vad: Option<Box<dyn VadEngine + Send>>,
+        s2s_provider: Arc<dyn S2sProvider>,
+        wake_detector_factory: WakeDetectorFactory,
+    ) -> Self
+    where
+        D: AudioDuplex + Send + 'static,
+        V: VadEngine + Send + 'static,
+        K: WakeDetector + Send + 'static,
+        T: TurnDetector + Send + 'static,
+        E: DaemonConversationEngine,
+    {
         let (supervisor_tx, supervisor_rx) = mpsc::sync_channel(SUPERVISOR_CHANNEL_CAP);
         let (audio_tx, audio_rx) = mpsc::sync_channel(AUDIO_CHANNEL_CAP);
         let (worker_tx, worker_rx) = mpsc::sync_channel(WORKER_CHANNEL_CAP);
@@ -465,6 +574,7 @@ impl ActorDaemon {
             playback_ctrl,
             active_cancel,
             s2s_provider,
+            wake_detector_factory,
         );
 
         Self {
@@ -506,6 +616,7 @@ impl Drop for ActorDaemon {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_supervisor(
     config: SupervisorConfig,
     rx: Receiver<SupervisorMsg>,
@@ -514,6 +625,7 @@ fn spawn_supervisor(
     playback_ctrl: PlaybackControl,
     active_cancel: ActiveCancel,
     s2s_provider: Arc<dyn S2sProvider>,
+    wake_detector_factory: WakeDetectorFactory,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("softwaked-supervisor".to_owned())
@@ -525,6 +637,7 @@ fn spawn_supervisor(
                 playback_ctrl,
                 active_cancel,
                 s2s_provider,
+                wake_detector_factory,
             );
             actor.run(&rx);
         })
@@ -537,13 +650,17 @@ struct SupervisorActor {
     last_tick: Instant,
     soul_dir: SoulDir,
     data_dir: PathBuf,
+    config_path: Option<PathBuf>,
     llm_endpoint: String,
     backend: VoiceBackend,
     xai_voice: String,
     xai_speed: f64,
     xai_model: String,
-    allow_server_barge_in: bool,
+    barge_in: BargeInConfig,
+    phrases: DefaultPhrases,
+    allow_server_barge_in: Arc<AtomicBool>,
     s2s_provider: Arc<dyn S2sProvider>,
+    wake_detector_factory: WakeDetectorFactory,
     soul_status: SoulStatus,
     loaded_pack: Option<SoulPack>,
     active_instructions: Option<String>,
@@ -570,6 +687,7 @@ impl SupervisorActor {
         playback_ctrl: PlaybackControl,
         active_cancel: ActiveCancel,
         s2s_provider: Arc<dyn S2sProvider>,
+        wake_detector_factory: WakeDetectorFactory,
     ) -> Self {
         let machine = Machine::new(config.cooldowns);
         debug_assert_eq!(machine.state(), VoiceState::Sleep);
@@ -583,19 +701,24 @@ impl SupervisorActor {
         let capture_running = start_capture_sync(&audio_tx);
         let xai_voice = validate_xai_voice(&config.xai_voice)
             .unwrap_or_else(|_| XAI_S2S_DEFAULT_VOICE.to_owned());
+        let allow_server_barge_in = Arc::new(AtomicBool::new(config.barge_in.enabled));
 
         Self {
             machine,
             last_tick: Instant::now(),
             soul_dir: config.soul_dir,
             data_dir: config.data_dir,
+            config_path: config.config_path,
             llm_endpoint: config.llm_endpoint,
             backend: config.backend,
             xai_voice,
             xai_speed: clamp_s2s_speed(config.xai_speed),
             xai_model: config.xai_model,
-            allow_server_barge_in: config.barge_in.enabled,
+            barge_in: config.barge_in,
+            phrases: config.phrases,
+            allow_server_barge_in,
             s2s_provider,
+            wake_detector_factory,
             soul_status,
             loaded_pack,
             active_instructions: None,
@@ -659,6 +782,16 @@ impl SupervisorActor {
             } => {
                 self.advance_wall_clock();
                 let result = self.handle_set_backend(backend, voice.as_deref());
+                let _ = reply.send(result);
+            }
+            SupervisorMsg::SetBargeIn { barge_in, reply } => {
+                self.advance_wall_clock();
+                let result = self.handle_set_barge_in(&barge_in);
+                let _ = reply.send(result);
+            }
+            SupervisorMsg::SetPhrases { phrases, reply } => {
+                self.advance_wall_clock();
+                let result = self.handle_set_phrases(&phrases);
                 let _ = reply.send(result);
             }
             SupervisorMsg::Subscribe {
@@ -915,6 +1048,111 @@ impl SupervisorActor {
         Ok(self.status(None))
     }
 
+    fn handle_set_barge_in(&mut self, incoming: &BargeInSettings) -> Result<Status, IpcError> {
+        let persisted = PersistedBargeInConfig::from_ipc(incoming);
+        validate_barge_in(&persisted).map_err(IpcError::protocol)?;
+
+        let next_runtime = persisted.to_runtime_with_base(&self.barge_in);
+        let barge_in_vad = if !next_runtime.enabled {
+            Some(None)
+        } else if !self.barge_in.enabled
+            || (next_runtime.vad_threshold - self.barge_in.vad_threshold).abs() > f32::EPSILON
+        {
+            let (vad, _) = build_barge_in_vad(&self.data_dir, &next_runtime);
+            Some(vad)
+        } else {
+            None
+        };
+
+        self.persist_user_config(&next_runtime, &self.phrases)?;
+
+        self.barge_in = next_runtime.clone();
+        self.allow_server_barge_in
+            .store(self.barge_in.enabled, Ordering::Release);
+        let _ = self.audio_tx.send(AudioControl::UpdateBargeIn {
+            config: next_runtime,
+            barge_in_vad,
+        });
+
+        self.last_detail = Some(format!(
+            "barge-in updated (enabled={} hold={}ms rms={:.3} threshold={:.2})",
+            self.barge_in.enabled,
+            self.barge_in.hold_ms,
+            self.barge_in.min_rms,
+            self.barge_in.vad_threshold
+        ));
+        tracing::info!(
+            enabled = self.barge_in.enabled,
+            hold_ms = self.barge_in.hold_ms,
+            min_rms = self.barge_in.min_rms,
+            vad_threshold = self.barge_in.vad_threshold,
+            aec_delay_ms = ?self.barge_in.aec_delay_ms,
+            "barge-in settings updated live"
+        );
+        self.broadcast_settings_changed();
+        Ok(self.status(None))
+    }
+
+    fn handle_set_phrases(&mut self, incoming: &WakePhrasesSettings) -> Result<Status, IpcError> {
+        let persisted = PersistedPhrasesConfig::from_ipc(incoming);
+        let validated = validate_phrases(&persisted).map_err(IpcError::protocol)?;
+
+        // Build replacement WakeDetector OFF the real-time audio thread BEFORE persisting.
+        let maybe_detector =
+            (self.wake_detector_factory)(&self.data_dir, &validated).map_err(IpcError::protocol)?;
+
+        // Persist ONLY AFTER validation and detector build succeed.
+        self.persist_user_config(&self.barge_in, &validated)?;
+
+        if let Some(detector) = maybe_detector {
+            let _ = self
+                .audio_tx
+                .send(AudioControl::ReplaceWakeDetector { detector });
+        }
+
+        self.phrases = validated;
+        self.last_detail = Some("wake phrases updated".to_owned());
+        tracing::info!(
+            wake_count = self.phrases.wake.len(),
+            sleep_count = self.phrases.sleep.len(),
+            hibernate_count = self.phrases.hibernate.len(),
+            "wake/sleep/hibernate phrases updated live"
+        );
+        self.broadcast_settings_changed();
+        Ok(self.status(None))
+    }
+
+    fn persist_user_config(
+        &self,
+        barge_in: &BargeInConfig,
+        phrases: &DefaultPhrases,
+    ) -> Result<(), IpcError> {
+        let Some(path) = &self.config_path else {
+            return Ok(());
+        };
+        let cfg = UserConfig {
+            version: USER_CONFIG_VERSION,
+            barge_in: PersistedBargeInConfig::from_runtime(barge_in),
+            phrases: PersistedPhrasesConfig::from_validated(phrases),
+        };
+        save_to(path, &cfg).map_err(IpcError::io)
+    }
+
+    fn current_barge_in_settings(&self) -> BargeInSettings {
+        PersistedBargeInConfig::from_runtime(&self.barge_in).to_ipc()
+    }
+
+    fn current_phrases_settings(&self) -> WakePhrasesSettings {
+        PersistedPhrasesConfig::from_validated(&self.phrases).to_ipc()
+    }
+
+    fn broadcast_settings_changed(&mut self) {
+        self.broadcast(&DaemonEvent::SettingsChanged {
+            barge_in: self.current_barge_in_settings(),
+            phrases: self.current_phrases_settings(),
+        });
+    }
+
     fn dispatch_audio_turn(&mut self, pcm: Vec<f32>) {
         let system_prompt = self.active_instructions.clone().unwrap_or_default();
         let cancel = self.active_cancel.replace_fresh();
@@ -1113,7 +1351,7 @@ impl SupervisorActor {
                     voice: self.xai_voice.clone(),
                     instructions: instructions.to_owned(),
                     speed: self.xai_speed,
-                    allow_server_barge_in: self.allow_server_barge_in,
+                    allow_server_barge_in: Arc::clone(&self.allow_server_barge_in),
                 };
                 let _ = self.worker_tx.send(WorkerCmd::StartS2sSession {
                     config,
@@ -1328,6 +1566,9 @@ impl SupervisorActor {
             backend: self.backend,
             xai_signed_in: self.s2s_provider.is_signed_in(),
             xai_voice: self.xai_voice.clone(),
+            soul_dir: Some(self.soul_dir.path().display().to_string()),
+            barge_in: Some(self.current_barge_in_settings()),
+            phrases: Some(self.current_phrases_settings()),
         }
     }
 }

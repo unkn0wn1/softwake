@@ -215,6 +215,9 @@ mod tests {
                     backend: crate::VoiceBackend::Local,
                     xai_signed_in: false,
                     xai_voice: "eve".to_owned(),
+                    soul_dir: None,
+                    barge_in: None,
+                    phrases: None,
                 }),
             }),
             line(&ServerMessage::Event {

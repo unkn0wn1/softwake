@@ -24,10 +24,12 @@ use softwake_voice::{
     normalize_chat_completions_url,
 };
 use softwake_wake::{
-    EnergyFallbackVad, NullDetector, SleepGate, VadEngine, WakeDetector, softwake_data_dir,
+    DefaultPhrases, EnergyFallbackVad, NullDetector, SleepGate, VadEngine, WakeDetector,
+    softwake_data_dir,
 };
 
 use crate::audio_loop::BargeInConfig;
+use crate::config::default_config_path;
 use crate::doctor::{find_on_path, llama_server_binary_name};
 use crate::s2s_bridge::LiveS2sProvider;
 use crate::setup::{DEFAULT_LLM_URL, detect_installed_gguf};
@@ -79,6 +81,10 @@ pub struct ServeOptions {
     pub xai_voice: String,
     /// Playback barge-in gating, echo tail, and optional manual AEC3 delay config.
     pub barge_in: BargeInConfig,
+    /// Validated wake, sleep, and hibernate phrases loaded into the Sleep Gate KWS.
+    pub phrases: DefaultPhrases,
+    /// Optional path to `config.json` for persisting live IPC setting updates.
+    pub config_path: Option<PathBuf>,
 }
 
 impl ServeOptions {
@@ -108,6 +114,8 @@ impl ServeOptions {
             backend: VoiceBackend::Local,
             xai_voice: XAI_S2S_DEFAULT_VOICE.to_owned(),
             barge_in: BargeInConfig::default(),
+            phrases: DefaultPhrases::default(),
+            config_path: default_config_path(),
         }
     }
 }
@@ -251,6 +259,20 @@ fn handle_client(client_id: u64, stream: IpcStream, handle: &DaemonHandle) {
                 };
                 ServerMessage::Response { id, body }
             }
+            ClientMessage::SetBargeIn { id, barge_in } => {
+                let body = match handle.set_barge_in(barge_in) {
+                    Ok(status) => ResponseBody::ok(status),
+                    Err(error) => ResponseBody::Err { error },
+                };
+                ServerMessage::Response { id, body }
+            }
+            ClientMessage::SetPhrases { id, phrases } => {
+                let body = match handle.set_phrases(phrases) {
+                    Ok(status) => ResponseBody::ok(status),
+                    Err(error) => ResponseBody::Err { error },
+                };
+                ServerMessage::Response { id, body }
+            }
         };
 
         if writer_tx.send(response).is_err() {
@@ -358,22 +380,6 @@ impl VadEngine for BoxVad {
     }
 }
 
-struct BoxWake(Box<dyn WakeDetector + Send>);
-
-impl WakeDetector for BoxWake {
-    fn push_samples(&mut self, samples: &[i16]) -> softwake_wake::PhraseHit {
-        self.0.push_samples(samples)
-    }
-
-    fn push_samples_detected(&mut self, samples: &[i16]) -> Option<softwake_wake::PhraseDetection> {
-        self.0.push_samples_detected(samples)
-    }
-
-    fn reset_stream(&mut self) {
-        self.0.reset_stream();
-    }
-}
-
 struct BoxTurnDetector(Box<dyn TurnDetector + Send>);
 
 impl TurnDetector for BoxTurnDetector {
@@ -391,7 +397,7 @@ fn build_production_daemon(options: &ServeOptions) -> ActorDaemon {
     let (vad, vad_label) = build_vad(&options.data_dir);
     let (barge_in_vad, barge_in_vad_label) =
         build_barge_in_vad(&options.data_dir, &options.barge_in);
-    let (wake, kws_label) = build_wake_detector(&options.data_dir);
+    let (wake, kws_label) = build_wake_detector(&options.data_dir, &options.phrases);
     let sleep_gate = SleepGate::new(vad, wake);
     let (turn_detector, turn_label) = build_turn_detector(&options.data_dir);
     let (engine, llm_endpoint, stt_label, llm_label, tts_label) =
@@ -409,6 +415,9 @@ fn build_production_daemon(options: &ServeOptions) -> ActorDaemon {
         barge_in_rms = options.barge_in.min_rms,
         barge_in_threshold = options.barge_in.vad_threshold,
         aec_delay_ms = ?options.barge_in.aec_delay_ms,
+        wake_phrases = options.phrases.wake.len(),
+        sleep_phrases = options.phrases.sleep.len(),
+        hibernate_phrases = options.phrases.hibernate.len(),
         kws = %kws_label,
         turn = %turn_label,
         stt = %stt_label,
@@ -429,6 +438,8 @@ fn build_production_daemon(options: &ServeOptions) -> ActorDaemon {
         xai_speed: XAI_S2S_DEFAULT_SPEED,
         xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
         barge_in: options.barge_in.clone(),
+        phrases: options.phrases.clone(),
+        config_path: options.config_path.clone(),
     };
 
     ActorDaemon::spawn_with_options(
@@ -495,7 +506,7 @@ fn build_vad(data_dir: &Path) -> (BoxVad, &'static str) {
     )
 }
 
-fn build_barge_in_vad(
+pub(crate) fn build_barge_in_vad(
     data_dir: &Path,
     barge_in: &BargeInConfig,
 ) -> (Option<Box<dyn VadEngine + Send>>, &'static str) {
@@ -541,26 +552,82 @@ fn build_barge_in_vad(
     (None, "primary-fallback")
 }
 
-fn build_wake_detector(data_dir: &Path) -> (BoxWake, &'static str) {
-    #[cfg(feature = "sherpa-local")]
-    {
-        let kws_dir = softwake_wake::KWS_ZIPFORMER_MODEL.install_dir(data_dir);
-        if softwake_wake::KWS_ZIPFORMER_MODEL.is_installed(data_dir) {
-            let phrases = softwake_wake::DefaultPhrases::default();
-            let thresholds = softwake_wake::KwsThresholds::default();
-            match softwake_wake::SherpaKwsDetector::try_new(&kws_dir, phrases, thresholds) {
-                Ok(kws) => {
-                    tracing::info!(dir = %kws_dir.display(), "loaded sherpa-onnx KWS");
-                    return (BoxWake(Box::new(kws)), "sherpa-zipformer");
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "sherpa-onnx KWS init failed; using NullDetector");
-                }
-            }
+fn build_wake_detector(
+    data_dir: &Path,
+    phrases: &DefaultPhrases,
+) -> (Box<dyn WakeDetector + Send>, &'static str) {
+    match build_wake_detector_strict(data_dir, phrases) {
+        Ok(Some(detector)) => (detector, "sherpa-zipformer"),
+        Ok(None) => (Box::new(NullDetector), "disabled"),
+        Err(err) => {
+            tracing::warn!(error = %err, "sherpa-onnx KWS init failed; using NullDetector");
+            (Box::new(NullDetector), "disabled")
         }
     }
-    let _ = data_dir;
-    (BoxWake(Box::new(NullDetector)), "disabled")
+}
+
+/// Strictly validate BPE encoding and build a live KWS [`WakeDetector`] off the
+/// audio thread.
+///
+/// - Returns `Ok(Some(detector))` when `sherpa-local` is enabled and KWS weights
+///   are installed.
+/// - Returns `Ok(None)` (with a `tracing::warn!`) when KWS weights are not yet
+///   installed (after verifying `tokens.txt` BPE encoding if present).
+/// - Returns `Err(reason)` if any phrase fails BPE encoding or engine init fails.
+pub(crate) fn build_wake_detector_strict(
+    data_dir: &Path,
+    phrases: &DefaultPhrases,
+) -> Result<Option<Box<dyn WakeDetector + Send>>, String> {
+    let kws_dir = softwake_wake::KWS_ZIPFORMER_MODEL.install_dir(data_dir);
+    #[cfg(feature = "sherpa-local")]
+    {
+        if softwake_wake::KWS_ZIPFORMER_MODEL.is_installed(data_dir) {
+            let thresholds = softwake_wake::KwsThresholds::default();
+            let kws =
+                softwake_wake::SherpaKwsDetector::try_new(&kws_dir, phrases.clone(), thresholds)
+                    .map_err(|err| err.to_string())?;
+            tracing::info!(dir = %kws_dir.display(), "loaded sherpa-onnx KWS");
+            return Ok(Some(Box::new(kws)));
+        }
+        // Even if ONNX files aren't all installed, check tokens.txt BPE if present.
+        validate_kws_tokens_if_present(&kws_dir, phrases)?;
+        tracing::warn!(
+            dir = %kws_dir.display(),
+            "KWS weights not installed; skipping live KWS detector reload"
+        );
+        Ok(None)
+    }
+    #[cfg(not(feature = "sherpa-local"))]
+    {
+        validate_kws_tokens_if_present(&kws_dir, phrases)?;
+        tracing::warn!(
+            dir = %kws_dir.display(),
+            "KWS sherpa-local feature not enabled; skipping live KWS detector reload"
+        );
+        Ok(None)
+    }
+}
+
+fn validate_kws_tokens_if_present(kws_dir: &Path, phrases: &DefaultPhrases) -> Result<(), String> {
+    let tokens_path = kws_dir.join("tokens.txt");
+    if !tokens_path.is_file() {
+        return Ok(());
+    }
+    let tokens_text = std::fs::read_to_string(&tokens_path).map_err(|err| {
+        format!(
+            "failed to read KWS token table {}: {err}",
+            tokens_path.display()
+        )
+    })?;
+    let pieces = softwake_wake::parse_token_pieces(&tokens_text);
+    if pieces.is_empty() {
+        return Err(format!(
+            "KWS token table is empty: {}",
+            tokens_path.display()
+        ));
+    }
+    softwake_wake::build_keywords_buf(&pieces, phrases).map_err(|err| err.to_string())?;
+    Ok(())
 }
 
 fn build_turn_detector(data_dir: &Path) -> (BoxTurnDetector, &'static str) {
@@ -845,6 +912,8 @@ mod tests {
                 xai_speed: softwake_voice::XAI_S2S_DEFAULT_SPEED,
                 xai_model: softwake_voice::XAI_S2S_MODEL_DEFAULT.to_owned(),
                 barge_in: BargeInConfig::default(),
+                phrases: softwake_wake::DefaultPhrases::default(),
+                config_path: None,
             },
             duplex,
             playback_ctrl,

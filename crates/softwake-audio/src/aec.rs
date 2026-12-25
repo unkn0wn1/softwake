@@ -117,6 +117,11 @@ impl EchoCanceller {
         self.aec.set_audio_buffer_delay(delay_ms);
     }
 
+    /// Clear any manual external delay override so automatic delay estimation resumes.
+    pub fn clear_delay_ms(&mut self) {
+        self.initial_delay_ms = None;
+    }
+
     /// Feed one 10 ms (`160`-sample) 16 kHz mono far-end speaker reference frame.
     ///
     /// Samples are normalized `f32` in `[-1.0, 1.0]`.
@@ -308,6 +313,18 @@ impl FullDuplexProcessor {
         self.aec.reset();
         if !self.manual_delay_override {
             self.last_auto_delay_ms = None;
+        }
+    }
+
+    /// Update or clear the manual AEC3 render-to-capture delay override in ms.
+    pub fn set_manual_delay_ms(&mut self, delay_ms: Option<i32>) {
+        if let Some(ms) = delay_ms {
+            self.manual_delay_override = true;
+            self.aec.set_delay_ms(ms);
+        } else {
+            self.manual_delay_override = false;
+            self.last_auto_delay_ms = None;
+            self.aec.clear_delay_ms();
         }
     }
 

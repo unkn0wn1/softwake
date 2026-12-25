@@ -269,6 +269,20 @@ pub trait WakeDetector {
     fn reset_stream(&mut self) {}
 }
 
+impl WakeDetector for Box<dyn WakeDetector + Send> {
+    fn push_samples(&mut self, samples: &[i16]) -> PhraseHit {
+        (**self).push_samples(samples)
+    }
+
+    fn push_samples_detected(&mut self, samples: &[i16]) -> Option<PhraseDetection> {
+        (**self).push_samples_detected(samples)
+    }
+
+    fn reset_stream(&mut self) {
+        (**self).reset_stream();
+    }
+}
+
 /// Detector that never matches. Stand-in when no local KWS model is loaded.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct NullDetector;

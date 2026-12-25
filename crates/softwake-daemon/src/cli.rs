@@ -24,8 +24,14 @@ use softwake_voice::{
     delete_xai_tokens, now_unix_ms, poll_device_token, save_xai_tokens, start_device_auth,
     validate_xai_verification_url, validate_xai_voice, xai_auth_path,
 };
+use softwake_wake::DefaultPhrases;
 use tracing_subscriber::EnvFilter;
 
+use crate::audio_loop::BargeInConfig;
+use crate::config::{
+    PersistedBargeInConfig, PersistedPhrasesConfig, UserConfig, default_config_path,
+    load_from as load_config_from, validate_barge_in, validate_phrases,
+};
 use crate::doctor::{DoctorOptions, format_doctor_report, run_doctor};
 use crate::serve::{self, ServeOptions};
 use crate::setup::{DEFAULT_LLM_URL, SetupOptions, SttChoice, format_setup_report, run_setup};
@@ -55,6 +61,10 @@ struct ParsedCli {
 }
 
 #[derive(Debug, PartialEq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "CLI Mode is constructed once per process invocation"
+)]
 enum Mode {
     Status,
     Help,
@@ -74,11 +84,14 @@ enum Mode {
         mock_voice: bool,
         backend: Option<VoiceBackend>,
         xai_voice: Option<String>,
-        no_barge_in: bool,
+        barge_in_enabled: Option<bool>,
         barge_in_ms: Option<u32>,
         barge_in_rms: Option<f32>,
         barge_in_threshold: Option<f32>,
         aec_delay_ms: Option<i32>,
+        wake_phrases: Vec<String>,
+        sleep_phrases: Vec<String>,
+        hibernate_phrases: Vec<String>,
     },
     Setup {
         soul_dir: Option<PathBuf>,
@@ -175,11 +188,14 @@ where
             mock_voice,
             backend,
             xai_voice,
-            no_barge_in,
+            barge_in_enabled,
             barge_in_ms,
             barge_in_rms,
             barge_in_threshold,
             aec_delay_ms,
+            wake_phrases,
+            sleep_phrases,
+            hibernate_phrases,
         } => {
             let dir = match resolve_soul_dir(soul_dir.as_deref()) {
                 Ok(dir) => dir,
@@ -219,21 +235,28 @@ where
             if let Some(voice) = xai_voice {
                 opts.xai_voice = voice;
             }
-            if no_barge_in {
-                opts.barge_in.enabled = false;
-            }
-            if let Some(ms) = barge_in_ms {
-                opts.barge_in.hold_ms = ms;
-            }
-            if let Some(rms) = barge_in_rms {
-                opts.barge_in.min_rms = rms;
-            }
-            if let Some(threshold) = barge_in_threshold {
-                opts.barge_in.vad_threshold = threshold;
-            }
-            if let Some(delay) = aec_delay_ms {
-                opts.barge_in.aec_delay_ms = Some(delay);
-            }
+
+            let config_path = default_config_path();
+            opts.config_path.clone_from(&config_path);
+            let (resolved_barge_in, resolved_phrases) = match resolve_serve_settings(
+                config_path.as_deref(),
+                barge_in_enabled,
+                barge_in_ms,
+                barge_in_rms,
+                barge_in_threshold,
+                aec_delay_ms,
+                &wake_phrases,
+                &sleep_phrases,
+                &hibernate_phrases,
+            ) {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    eprintln!("softwaked: {error}");
+                    return ExitCode::from(2);
+                }
+            };
+            opts.barge_in = resolved_barge_in;
+            opts.phrases = resolved_phrases;
 
             match serve::run(&opts) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -671,11 +694,14 @@ where
     let mut mock_voice = false;
     let mut backend = None;
     let mut xai_voice = None;
-    let mut no_barge_in = false;
+    let mut barge_in_enabled = None;
     let mut hold_ms = None;
     let mut min_rms = None;
     let mut barge_in_threshold = None;
     let mut aec_delay_ms = None;
+    let mut wake_phrases = Vec::new();
+    let mut sleep_phrases = Vec::new();
+    let mut hibernate_phrases = Vec::new();
 
     while let Some(arg) = iter.next() {
         if let Some(inc) = parse_verbose_flag(&arg) {
@@ -747,7 +773,8 @@ where
                 let validated = validate_xai_voice(&raw).map_err(|err| err.to_string())?;
                 xai_voice = Some(validated);
             }
-            "--no-barge-in" => no_barge_in = true,
+            "--no-barge-in" => barge_in_enabled = Some(false),
+            "--barge-in" => barge_in_enabled = Some(true),
             "--barge-in-ms" => {
                 let raw = next_value(&mut iter, "--barge-in-ms")?;
                 let parsed = raw.parse::<u32>().map_err(|_| {
@@ -798,6 +825,15 @@ where
                 }
                 aec_delay_ms = Some(parsed);
             }
+            "--wake-phrase" => {
+                wake_phrases.push(next_value(&mut iter, "--wake-phrase")?);
+            }
+            "--sleep-phrase" => {
+                sleep_phrases.push(next_value(&mut iter, "--sleep-phrase")?);
+            }
+            "--hibernate-phrase" => {
+                hibernate_phrases.push(next_value(&mut iter, "--hibernate-phrase")?);
+            }
             other => return Err(format!("unknown serve flag `{other}`")),
         }
     }
@@ -817,12 +853,101 @@ where
         mock_voice,
         backend,
         xai_voice,
-        no_barge_in,
+        barge_in_enabled,
         barge_in_ms: hold_ms,
         barge_in_rms: min_rms,
         barge_in_threshold,
         aec_delay_ms,
+        wake_phrases,
+        sleep_phrases,
+        hibernate_phrases,
     })
+}
+
+/// Resolve effective startup barge-in and phrase settings with precedence:
+/// `UserConfig::default()` -> persisted `config.json` -> explicit CLI overrides.
+///
+/// Invalid persisted values log a warning and fall back to defaults rather than
+/// crashing daemon boot; invalid CLI overrides return a crisp error.
+#[allow(clippy::too_many_arguments)]
+fn resolve_serve_settings(
+    config_path: Option<&Path>,
+    barge_in_enabled: Option<bool>,
+    hold_ms: Option<u32>,
+    min_rms: Option<f32>,
+    vad_threshold: Option<f32>,
+    aec_delay_ms: Option<i32>,
+    wake_phrases: &[String],
+    sleep_phrases: &[String],
+    hibernate_phrases: &[String],
+) -> Result<(BargeInConfig, DefaultPhrases), String> {
+    let loaded = match config_path {
+        Some(path) => match load_config_from(path) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to load persisted config.json; falling back to defaults"
+                );
+                UserConfig::default()
+            }
+        },
+        None => UserConfig::default(),
+    };
+
+    let mut persisted_barge_in = match validate_barge_in(&loaded.barge_in) {
+        Ok(()) => loaded.barge_in,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "invalid barge_in in persisted config.json; falling back to defaults"
+            );
+            PersistedBargeInConfig::default()
+        }
+    };
+
+    let mut persisted_phrases = match validate_phrases(&loaded.phrases) {
+        Ok(_) => loaded.phrases,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "invalid phrases in persisted config.json; falling back to defaults"
+            );
+            PersistedPhrasesConfig::default()
+        }
+    };
+
+    // Layer 3: Explicit CLI overrides.
+    if let Some(enabled) = barge_in_enabled {
+        persisted_barge_in.enabled = enabled;
+    }
+    if let Some(ms) = hold_ms {
+        persisted_barge_in.hold_ms = ms;
+    }
+    if let Some(rms) = min_rms {
+        persisted_barge_in.min_rms = rms;
+    }
+    if let Some(threshold) = vad_threshold {
+        persisted_barge_in.vad_threshold = threshold;
+    }
+    if let Some(delay) = aec_delay_ms {
+        persisted_barge_in.aec_delay_ms = Some(delay);
+    }
+    validate_barge_in(&persisted_barge_in)?;
+
+    if !wake_phrases.is_empty() {
+        persisted_phrases.wake = wake_phrases.to_vec();
+    }
+    if !sleep_phrases.is_empty() {
+        persisted_phrases.sleep = sleep_phrases.to_vec();
+    }
+    if !hibernate_phrases.is_empty() {
+        persisted_phrases.hibernate = hibernate_phrases.to_vec();
+    }
+    let validated_phrases = validate_phrases(&persisted_phrases)?;
+
+    Ok((persisted_barge_in.to_runtime(), validated_phrases))
 }
 
 fn parse_setup<I>(mut iter: I, verbosity: &mut u8) -> Result<Mode, String>
@@ -1085,8 +1210,10 @@ USAGE:
                   [--llm-url <url>] [--llm-model <name>] [--llama-bin <path>]
                   [--gguf <path>] [--gpu-backend auto|vulkan|metal|cpu]
                   [--ctx-size <n>] [--llama-device <name>] [--keep-llm-warm]
-                  [--no-barge-in] [--barge-in-ms <50..5000>] [--barge-in-rms <0.0..1.0>]
+                  [--barge-in|--no-barge-in] [--barge-in-ms <50..5000>] [--barge-in-rms <0.0..1.0>]
                   [--barge-in-threshold <0.0..1.0>] [--aec-delay-ms <0..600>]
+                  [--wake-phrase <phrase>]... [--sleep-phrase <phrase>]...
+                  [--hibernate-phrase <phrase>]...
                   [--mock-audio] [--mock-voice] [-v|-vv|--verbose]
   softwaked [-v|-vv|--verbose] login xai
   softwaked [-v|-vv|--verbose] logout xai
@@ -1103,12 +1230,17 @@ USAGE:
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use softwake_ipc::VoiceBackend;
     use softwake_voice::GpuBackend;
 
-    use super::{CtlAction, Mode, ParsedCli, default_log_directive, parse_args};
+    use super::{
+        CtlAction, Mode, ParsedCli, default_log_directive, parse_args, resolve_serve_settings,
+    };
+    use crate::config::{PersistedBargeInConfig, PersistedPhrasesConfig, UserConfig, save_to};
     use crate::setup::SttChoice;
 
     fn args(items: &[&str]) -> Vec<String> {
@@ -1163,11 +1295,14 @@ mod tests {
                     mock_voice: false,
                     backend: None,
                     xai_voice: None,
-                    no_barge_in: false,
+                    barge_in_enabled: None,
                     barge_in_ms: None,
                     barge_in_rms: None,
                     barge_in_threshold: None,
                     aec_delay_ms: None,
+                    wake_phrases: vec![],
+                    sleep_phrases: vec![],
+                    hibernate_phrases: vec![],
                 },
             }
         );
@@ -1199,11 +1334,14 @@ mod tests {
                     mock_voice: false,
                     backend: Some(VoiceBackend::XaiS2s),
                     xai_voice: Some("ara".to_owned()),
-                    no_barge_in: false,
+                    barge_in_enabled: None,
                     barge_in_ms: None,
                     barge_in_rms: None,
                     barge_in_threshold: None,
                     aec_delay_ms: None,
+                    wake_phrases: vec![],
+                    sleep_phrases: vec![],
+                    hibernate_phrases: vec![],
                 },
             }
         );
@@ -1395,14 +1533,53 @@ mod tests {
                     mock_voice: false,
                     backend: None,
                     xai_voice: None,
-                    no_barge_in: true,
+                    barge_in_enabled: Some(false),
                     barge_in_ms: Some(450),
                     barge_in_rms: Some(0.05),
                     barge_in_threshold: Some(0.8),
                     aec_delay_ms: Some(60),
+                    wake_phrases: vec![],
+                    sleep_phrases: vec![],
+                    hibernate_phrases: vec![],
                 },
             }
         );
+
+        // `--barge-in` explicitly overrides `--no-barge-in` / persisted disabled setting.
+        let re_enabled = parse_args(args(&["serve", "--no-barge-in", "--barge-in"]))
+            .expect("--barge-in override");
+        assert!(matches!(
+            re_enabled.mode,
+            Mode::Serve {
+                barge_in_enabled: Some(true),
+                ..
+            }
+        ));
+
+        // Repeatable phrase flags accumulate in order.
+        let phrases = parse_args(args(&[
+            "serve",
+            "--wake-phrase",
+            "hey nova",
+            "--wake-phrase",
+            "softwake",
+            "--sleep-phrase",
+            "nova sleep",
+            "--hibernate-phrase",
+            "nova hibernate",
+        ]))
+        .expect("phrase flags");
+        assert!(matches!(
+            phrases.mode,
+            Mode::Serve {
+                ref wake_phrases,
+                ref sleep_phrases,
+                ref hibernate_phrases,
+                ..
+            } if wake_phrases == &["hey nova", "softwake"]
+                && sleep_phrases == &["nova sleep"]
+                && hibernate_phrases == &["nova hibernate"]
+        ));
 
         // Boundary values accepted.
         assert!(parse_args(args(&["serve", "--barge-in-ms", "50"])).is_ok());
@@ -1427,5 +1604,151 @@ mod tests {
         assert!(parse_args(args(&["serve", "--aec-delay-ms", "-1"])).is_err());
         assert!(parse_args(args(&["serve", "--aec-delay-ms", "601"])).is_err());
         assert!(parse_args(args(&["serve", "--aec-delay-ms", "nope"])).is_err());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn serve_settings_precedence_layers_defaults_config_json_and_cli_overrides() {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("softwake-cli-cfg-{}-{id}", std::process::id()));
+        let cfg_path = dir.join("config.json");
+
+        // 1. Missing config.json -> tuned defaults.
+        let (default_bi, default_ph) =
+            resolve_serve_settings(Some(&cfg_path), None, None, None, None, None, &[], &[], &[])
+                .expect("defaults");
+        assert!(default_bi.enabled);
+        assert_eq!(default_bi.hold_ms, 200);
+        assert!((default_bi.min_rms - 0.015).abs() < 1e-6);
+        assert!((default_bi.vad_threshold - 0.65).abs() < 1e-6);
+        assert_eq!(default_bi.aec_delay_ms, None);
+        assert_eq!(
+            default_ph
+                .wake
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>(),
+            vec!["hey softwake"]
+        );
+
+        // 2. Persisted config.json overrides defaults.
+        let persisted = UserConfig {
+            version: 1,
+            barge_in: PersistedBargeInConfig {
+                enabled: false,
+                hold_ms: 350,
+                min_rms: 0.025,
+                vad_threshold: 0.72,
+                aec_delay_ms: Some(45),
+            },
+            phrases: PersistedPhrasesConfig {
+                wake: vec!["hey nova".to_owned()],
+                sleep: vec!["nova sleep".to_owned()],
+                hibernate: vec!["nova hibernate".to_owned()],
+            },
+        };
+        save_to(&cfg_path, &persisted).expect("save config.json");
+
+        let (from_disk_bi, from_disk_ph) =
+            resolve_serve_settings(Some(&cfg_path), None, None, None, None, None, &[], &[], &[])
+                .expect("from disk");
+        assert!(!from_disk_bi.enabled);
+        assert_eq!(from_disk_bi.hold_ms, 350);
+        assert!((from_disk_bi.min_rms - 0.025).abs() < 1e-6);
+        assert!((from_disk_bi.vad_threshold - 0.72).abs() < 1e-6);
+        assert_eq!(from_disk_bi.aec_delay_ms, Some(45));
+        assert_eq!(
+            from_disk_ph
+                .wake
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>(),
+            vec!["hey nova"]
+        );
+        assert_eq!(
+            from_disk_ph
+                .sleep
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>(),
+            vec!["nova sleep"]
+        );
+
+        // 3. Explicit CLI overrides win over config.json while preserving un-overridden fields.
+        let (cli_bi, cli_ph) = resolve_serve_settings(
+            Some(&cfg_path),
+            Some(true),
+            Some(180),
+            None,
+            Some(0.60),
+            None,
+            &["hey jarvis".to_owned(), "softwake".to_owned()],
+            &[],
+            &[],
+        )
+        .expect("cli overrides");
+        assert!(cli_bi.enabled);
+        assert_eq!(cli_bi.hold_ms, 180);
+        assert!((cli_bi.min_rms - 0.025).abs() < 1e-6);
+        assert!((cli_bi.vad_threshold - 0.60).abs() < 1e-6);
+        assert_eq!(cli_bi.aec_delay_ms, Some(45));
+        assert_eq!(
+            cli_ph.wake.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+            vec!["hey jarvis", "softwake"]
+        );
+        assert_eq!(
+            cli_ph.sleep.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+            vec!["nova sleep"]
+        );
+        assert_eq!(
+            cli_ph
+                .hibernate
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>(),
+            vec!["nova hibernate"]
+        );
+
+        // 4. Invalid CLI phrase fails strictly and names the offending phrase.
+        let err = resolve_serve_settings(
+            Some(&cfg_path),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &["hi".to_owned()],
+            &[],
+            &[],
+        )
+        .expect_err("invalid CLI phrase");
+        assert!(err.contains("hi"), "{err}");
+
+        // 5. Invalid persisted phrases in config.json warn and fall back to defaults instead of crashing.
+        let bad_disk = UserConfig {
+            version: 1,
+            barge_in: PersistedBargeInConfig::default(),
+            phrases: PersistedPhrasesConfig {
+                wake: vec!["hi".to_owned()],
+                sleep: vec!["go to sleep".to_owned()],
+                hibernate: vec![],
+            },
+        };
+        save_to(&cfg_path, &bad_disk).expect("save bad config.json");
+        let (_bi, fallback_ph) =
+            resolve_serve_settings(Some(&cfg_path), None, None, None, None, None, &[], &[], &[])
+                .expect("fallback on invalid saved phrases");
+        assert_eq!(
+            fallback_ph
+                .wake
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>(),
+            vec!["hey softwake"]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -3531,6 +3531,7 @@ dependencies = [
  "bzip2 0.5.2",
  "ctrlc",
  "flate2",
+ "serde",
  "serde_json",
  "softwake-audio",
  "softwake-ipc",

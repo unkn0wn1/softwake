@@ -34,8 +34,8 @@ use serde::de::DeserializeOwned;
 
 use crate::framing::{TransportError, read_message, write_message};
 use crate::{
-    ClientMessage, Command, DaemonEvent, IpcError, PROTOCOL_VERSION, ServerMessage, SetupStatus,
-    Status, VoiceBackend,
+    BargeInSettings, ClientMessage, Command, DaemonEvent, IpcError, PROTOCOL_VERSION,
+    ServerMessage, SetupStatus, Status, VoiceBackend, WakePhrasesSettings,
 };
 
 /// File name inside the softwake runtime directory.
@@ -477,7 +477,9 @@ impl ServerConnection {
             ClientMessage::Request { .. }
             | ClientMessage::SetMicMute { .. }
             | ClientMessage::SendTextTurn { .. }
-            | ClientMessage::SetBackend { .. } => {
+            | ClientMessage::SetBackend { .. }
+            | ClientMessage::SetBargeIn { .. }
+            | ClientMessage::SetPhrases { .. } => {
                 let message = "expected a hello message".to_owned();
                 endpoint.write(&ServerMessage::HelloRejected {
                     protocol_version: PROTOCOL_VERSION,
@@ -683,6 +685,26 @@ impl Client {
     ) -> Result<Status, CallError> {
         let id = self.allocate_id();
         self.round_trip(&ClientMessage::SetBackend { id, backend, voice }, id)
+    }
+
+    /// Update playback barge-in settings live and persist them to `config.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallError`] on transport failure or a rejected request.
+    pub fn set_barge_in(&mut self, barge_in: BargeInSettings) -> Result<Status, CallError> {
+        let id = self.allocate_id();
+        self.round_trip(&ClientMessage::SetBargeIn { id, barge_in }, id)
+    }
+
+    /// Validate, hot-reload KWS, and persist wake/sleep/hibernate phrases.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallError`] on transport failure or a rejected request.
+    pub fn set_phrases(&mut self, phrases: WakePhrasesSettings) -> Result<Status, CallError> {
+        let id = self.allocate_id();
+        self.round_trip(&ClientMessage::SetPhrases { id, phrases }, id)
     }
 
     /// Inspect local model and soul-pack setup status.
@@ -937,6 +959,9 @@ mod tests {
                         backend: crate::VoiceBackend::Local,
                         xai_signed_in: false,
                         xai_voice: "eve".to_owned(),
+                        soul_dir: None,
+                        barge_in: None,
+                        phrases: None,
                     }),
                 })
                 .expect("response");

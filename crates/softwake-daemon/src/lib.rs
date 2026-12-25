@@ -16,6 +16,7 @@
 pub mod audio_loop;
 pub mod audio_sink;
 pub mod cli;
+pub mod config;
 pub mod doctor;
 pub mod s2s_bridge;
 pub mod serve;
@@ -28,6 +29,12 @@ pub use audio_sink::{
     ActiveCancel, AudioControl, AwakeAudioMode, DirectPlaybackSink, PlaybackAudioSink,
 };
 pub use cli::execute;
+pub use config::{
+    CONFIG_FILE_NAME, PersistedBargeInConfig, PersistedPhrasesConfig, USER_CONFIG_VERSION,
+    UserConfig, default_config_dir, default_config_path, load as load_config,
+    load_from as load_config_from, save as save_config, save_to as save_config_to,
+    validate_barge_in, validate_phrases,
+};
 pub use doctor::{DoctorOptions, DoctorReport, format_doctor_report, run_doctor};
 pub use s2s_bridge::{
     LiveS2sProvider, S2sBridgeEvent, S2sBridgeHandle, S2sProvider, S2sSessionConfig,
@@ -38,7 +45,9 @@ pub use setup::{
     SetupReport, SttChoice, check_setup_status, ensure_default_soul_pack, format_setup_report,
     ort_archive_for_target, run_setup,
 };
-pub use supervisor::{ActorDaemon, DaemonHandle, SupervisorConfig, SupervisorMsg};
+pub use supervisor::{
+    ActorDaemon, DaemonHandle, SupervisorConfig, SupervisorMsg, WakeDetectorFactory,
+};
 pub use worker::{
     BoxLlm, BoxStt, BoxTts, DaemonConversationEngine, LocalEngineAdapter, MissingStt, SilentTts,
     TextOverrideStt, WorkerCmd,

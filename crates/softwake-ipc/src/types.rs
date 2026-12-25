@@ -366,6 +366,57 @@ pub struct SetupStatus {
     pub llm_endpoint: String,
 }
 
+/// Playback barge-in and AEC delay settings carried over IPC.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BargeInSettings {
+    /// Whether playback barge-in (local + server VAD) is enabled.
+    pub enabled: bool,
+    /// Consecutive speech hold duration in milliseconds (`50..=5000`).
+    pub hold_ms: u32,
+    /// Minimum AEC-cleaned capture RMS (`0.0..=1.0`).
+    pub min_rms: f32,
+    /// Dedicated barge-in VAD threshold (`0.0..=1.0`).
+    pub vad_threshold: f32,
+    /// Optional manual AEC3 render-to-capture delay override in milliseconds (`0..=600`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aec_delay_ms: Option<i32>,
+}
+
+impl Default for BargeInSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hold_ms: 200,
+            min_rms: 0.015,
+            vad_threshold: 0.65,
+            aec_delay_ms: None,
+        }
+    }
+}
+
+/// Configured wake, sleep, and hibernate phrases carried over IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WakePhrasesSettings {
+    /// Wake phrases (at least one required).
+    pub wake: Vec<String>,
+    /// Sleep phrases (at least one required).
+    pub sleep: Vec<String>,
+    /// Hibernate phrases (may be empty).
+    pub hibernate: Vec<String>,
+}
+
+impl Default for WakePhrasesSettings {
+    fn default() -> Self {
+        Self {
+            wake: vec!["hey softwake".to_owned()],
+            sleep: vec!["softwake sleep".to_owned(), "go to sleep".to_owned()],
+            hibernate: vec!["softwake hibernate".to_owned()],
+        }
+    }
+}
+
 /// Daemon status snapshot returned by a successful command.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[allow(
@@ -409,6 +460,15 @@ pub struct Status {
     /// Configured xAI S2S voice name (default `"eve"`).
     #[serde(default = "default_xai_voice")]
     pub xai_voice: String,
+    /// Resolved four-file soul directory path on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soul_dir: Option<String>,
+    /// Active playback barge-in and AEC delay settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub barge_in: Option<BargeInSettings>,
+    /// Active wake, sleep, and hibernate phrase lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phrases: Option<WakePhrasesSettings>,
 }
 
 fn default_xai_voice() -> String {
@@ -534,6 +594,13 @@ pub enum DaemonEvent {
     },
     /// User interrupted active TTS playback (AEC-clean barge-in flushed audio).
     BargeIn,
+    /// Persisted daemon settings (`barge_in` or `phrases`) were updated live.
+    SettingsChanged {
+        /// Active playback barge-in settings.
+        barge_in: BargeInSettings,
+        /// Active wake, sleep, and hibernate phrases.
+        phrases: WakePhrasesSettings,
+    },
     /// Asynchronous daemon or pipeline error.
     Error {
         /// Operator-facing error description.
@@ -545,7 +612,7 @@ pub enum DaemonEvent {
 pub type Event = DaemonEvent;
 
 /// First and later messages from a client.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
     /// Must be the first message on a connection.
@@ -583,6 +650,20 @@ pub enum ClientMessage {
         /// Optional xAI S2S voice (`eve`, `ara`, `leo`, `rex`, `sal`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         voice: Option<String>,
+    },
+    /// Update playback barge-in settings live and persist them to `config.json`.
+    SetBargeIn {
+        /// Client-chosen id. The daemon echoes it and does not interpret it.
+        id: u64,
+        /// Requested barge-in settings.
+        barge_in: BargeInSettings,
+    },
+    /// Validate, hot-reload KWS, and persist wake/sleep/hibernate phrases.
+    SetPhrases {
+        /// Client-chosen id. The daemon echoes it and does not interpret it.
+        id: u64,
+        /// Requested wake, sleep, and hibernate phrases.
+        phrases: WakePhrasesSettings,
     },
 }
 
@@ -627,9 +708,9 @@ pub enum ServerMessage {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClientMessage, Command, DaemonEvent, IpcError, ModelCheckStatus, PROTOCOL_VERSION,
-        ResponseBody, ServerMessage, SetupStatus, SoulReport, Status, TurnPhase, VoiceBackend,
-        VoiceState,
+        BargeInSettings, ClientMessage, Command, DaemonEvent, IpcError, ModelCheckStatus,
+        PROTOCOL_VERSION, ResponseBody, ServerMessage, SetupStatus, SoulReport, Status, TurnPhase,
+        VoiceBackend, VoiceState, WakePhrasesSettings,
     };
 
     fn assert_round_trip<T>(value: &T)
@@ -663,6 +744,9 @@ mod tests {
             backend: VoiceBackend::Local,
             xai_signed_in: false,
             xai_voice: "eve".to_owned(),
+            soul_dir: Some("/home/user/.config/softwake/soul".to_owned()),
+            barge_in: Some(BargeInSettings::default()),
+            phrases: Some(WakePhrasesSettings::default()),
         }
     }
 
@@ -697,6 +781,32 @@ mod tests {
         assert_round_trip(&set_backend);
         let encoded = serde_json::to_string(&set_backend).expect("encode");
         assert!(encoded.contains("\"backend\":\"xai-s2s\""));
+
+        let set_barge_in = ClientMessage::SetBargeIn {
+            id: 11,
+            barge_in: BargeInSettings {
+                enabled: false,
+                hold_ms: 250,
+                min_rms: 0.02,
+                vad_threshold: 0.7,
+                aec_delay_ms: Some(45),
+            },
+        };
+        assert_round_trip(&set_barge_in);
+        let encoded_barge = serde_json::to_string(&set_barge_in).expect("encode");
+        assert!(encoded_barge.contains("\"type\":\"set_barge_in\""));
+
+        let set_phrases = ClientMessage::SetPhrases {
+            id: 12,
+            phrases: WakePhrasesSettings {
+                wake: vec!["hey nova".to_owned()],
+                sleep: vec!["nova sleep".to_owned()],
+                hibernate: vec![],
+            },
+        };
+        assert_round_trip(&set_phrases);
+        let encoded_phrases = serde_json::to_string(&set_phrases).expect("encode");
+        assert!(encoded_phrases.contains("\"type\":\"set_phrases\""));
     }
 
     #[test]
@@ -738,6 +848,20 @@ mod tests {
                 reply: "It is noon.".to_owned(),
             },
             DaemonEvent::BargeIn,
+            DaemonEvent::SettingsChanged {
+                barge_in: BargeInSettings {
+                    enabled: true,
+                    hold_ms: 200,
+                    min_rms: 0.015,
+                    vad_threshold: 0.65,
+                    aec_delay_ms: Some(30),
+                },
+                phrases: WakePhrasesSettings {
+                    wake: vec!["hey nova".to_owned()],
+                    sleep: vec!["go to sleep".to_owned()],
+                    hibernate: vec!["softwake hibernate".to_owned()],
+                },
+            },
             DaemonEvent::Error {
                 message: "llm unreachable".to_owned(),
             },
@@ -810,5 +934,23 @@ mod tests {
         assert_eq!(decoded.backend, VoiceBackend::Local);
         assert!(!decoded.xai_signed_in);
         assert_eq!(decoded.xai_voice, "eve");
+        assert!(decoded.soul_dir.is_none());
+        assert!(decoded.barge_in.is_none());
+        assert!(decoded.phrases.is_none());
+
+        // Partial settings structs also decode cleanly with defaults.
+        let partial_barge: BargeInSettings =
+            serde_json::from_str(r#"{"hold_ms":250}"#).expect("partial barge_in");
+        assert!(partial_barge.enabled);
+        assert_eq!(partial_barge.hold_ms, 250);
+        assert!((partial_barge.min_rms - 0.015).abs() < 1e-6);
+        assert!((partial_barge.vad_threshold - 0.65).abs() < 1e-6);
+        assert_eq!(partial_barge.aec_delay_ms, None);
+
+        let partial_phrases: WakePhrasesSettings =
+            serde_json::from_str(r#"{"wake":["hey nova"]}"#).expect("partial phrases");
+        assert_eq!(partial_phrases.wake, vec!["hey nova"]);
+        assert_eq!(partial_phrases.sleep, vec!["softwake sleep", "go to sleep"]);
+        assert_eq!(partial_phrases.hibernate, vec!["softwake hibernate"]);
     }
 }

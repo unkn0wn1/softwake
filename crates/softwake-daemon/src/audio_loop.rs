@@ -48,11 +48,11 @@ const PLAYBACK_TELEMETRY_INTERVAL_FRAMES: u32 = 20;
 pub struct BargeInConfig {
     /// Whether playback barge-in (local + server VAD) is enabled (`--no-barge-in` sets `false`).
     pub enabled: bool,
-    /// Consecutive speech hold duration in ms required to trigger barge-in (default `300` ms).
+    /// Consecutive speech hold duration in ms required to trigger barge-in (default `200` ms).
     pub hold_ms: u32,
-    /// Minimum AEC-cleaned capture RMS required for a frame to count toward barge-in (default `0.03`).
+    /// Minimum AEC-cleaned capture RMS required for a frame to count toward barge-in (default `0.015`).
     pub min_rms: f32,
-    /// Dedicated barge-in VAD speech threshold / fallback probability floor (default `0.75`).
+    /// Dedicated barge-in VAD speech threshold / fallback probability floor (default `0.65`).
     pub vad_threshold: f32,
     /// Initial playback grace period in ms while AEC3 converges (default `500` ms).
     pub onset_grace_ms: u32,
@@ -66,9 +66,9 @@ impl Default for BargeInConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            hold_ms: 300,
-            min_rms: 0.03,
-            vad_threshold: 0.75,
+            hold_ms: 200,
+            min_rms: 0.015,
+            vad_threshold: 0.65,
             onset_grace_ms: 500,
             echo_tail_ms: 250,
             aec_delay_ms: None,
@@ -95,7 +95,7 @@ impl BargeInConfig {
 
     #[must_use]
     fn hold_frames(&self) -> usize {
-        (usize::try_from(self.hold_ms).unwrap_or(300) / 10).max(1)
+        (usize::try_from(self.hold_ms).unwrap_or(200) / 10).max(1)
     }
 
     #[must_use]
@@ -156,6 +156,8 @@ where
                 Some(delay_ms) => EchoCanceller::with_initial_delay_ms(delay_ms),
                 None => EchoCanceller::new(),
             };
+            let sleep_gate =
+                sleep_gate.map_detector(|k| Box::new(k) as Box<dyn WakeDetector + Send>);
             let initial_drops = duplex.ring_drop_counts();
             let mut actor = AudioActor {
                 duplex,
@@ -195,10 +197,10 @@ where
 }
 
 #[allow(clippy::struct_excessive_bools)]
-struct AudioActor<D, V, K, T> {
+struct AudioActor<D, V, T> {
     duplex: D,
     dsp: FullDuplexProcessor,
-    sleep_gate: SleepGate<V, K>,
+    sleep_gate: SleepGate<V, Box<dyn WakeDetector + Send>>,
     turn_detector: T,
     barge_in: BargeInConfig,
     barge_in_vad: Option<Box<dyn VadEngine + Send>>,
@@ -226,11 +228,10 @@ struct AudioActor<D, V, K, T> {
     last_level_emit: Instant,
 }
 
-impl<D, V, K, T> AudioActor<D, V, K, T>
+impl<D, V, T> AudioActor<D, V, T>
 where
     D: AudioDuplex,
     V: VadEngine,
-    K: WakeDetector,
     T: TurnDetector,
 {
     fn run(&mut self) {
@@ -364,6 +365,25 @@ where
                     self.clear_utterance_and_barge_in();
                     self.sleep_gate.reset();
                 }
+            }
+            AudioControl::UpdateBargeIn {
+                config,
+                barge_in_vad,
+            } => {
+                if config.aec_delay_ms != self.barge_in.aec_delay_ms {
+                    self.dsp.set_manual_delay_ms(config.aec_delay_ms);
+                }
+                self.barge_in = config;
+                if let Some(next_vad) = barge_in_vad {
+                    self.barge_in_vad = next_vad;
+                }
+                self.barge_in_streak = 0;
+                if let Some(bvad) = self.barge_in_vad.as_mut() {
+                    bvad.reset();
+                }
+            }
+            AudioControl::ReplaceWakeDetector { detector } => {
+                let _old = self.sleep_gate.replace_detector(detector);
             }
             AudioControl::EnqueuePcm16k {
                 samples,
