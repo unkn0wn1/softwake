@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
-    Device, ErrorKind, FromSample, Host, InputCallbackInfo, OutputCallbackInfo, SampleFormat,
-    SizedSample, Stream, StreamConfig,
+    Device, ErrorKind, FromSample, Host, InputCallbackInfo, OutputCallbackInfo, Sample,
+    SampleFormat, SizedSample, Stream, StreamConfig,
 };
 
 use crate::resampler::{
