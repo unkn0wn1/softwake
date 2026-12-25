@@ -9,13 +9,14 @@ description = "Always-on local Sleep Gate: Silero VAD v5 and tightened sherpa-on
 [features]
 # Links sherpa-onnx for local CPU Silero VAD v5 and Zipformer KWS.
 # Not enabled in default CI (no ONNX download, no microphone).
-sherpa-local = ["dep:sherpa-onnx"]
+sherpa-local = ["dep:sherpa-onnx", "dep:tracing"]
 # Backwards-compatible alias preserved for downstream crates.
 sherpa-kws = ["sherpa-local"]
 
 [dependencies]
 thiserror.workspace = true
 sherpa-onnx = { version = "1.13.8", optional = true }
+tracing = { workspace = true, optional = true }
 
 [lints]
 workspace = true

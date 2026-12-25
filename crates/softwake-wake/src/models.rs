@@ -31,6 +31,9 @@ pub const KWS_JOINER_FILENAME: &str = "joiner-epoch-12-avg-2-chunk-16-left-64.in
 /// Expected BPE token table filename for the Zipformer KWS model.
 pub const KWS_TOKENS_FILENAME: &str = "tokens.txt";
 
+/// Optional `SentencePiece` Unigram model filename shipped in the Zipformer KWS archive.
+pub const KWS_BPE_MODEL_FILENAME: &str = "bpe.model";
+
 /// Versioned metadata describing one local Sleep Gate model asset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelSpec {

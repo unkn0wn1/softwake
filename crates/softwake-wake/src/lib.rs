@@ -29,7 +29,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
 
-pub use bpe::{build_keywords_buf, encode_keyword_tokens, parse_token_pieces};
+pub use bpe::{UnigramModel, build_keywords_buf, encode_keyword_tokens, parse_token_pieces};
 pub use gate::{
     DEFAULT_HANGOVER_FRAMES, DEFAULT_PRE_ROLL_FRAMES, GateOutput, SleepGate, SleepGateConfig,
 };
@@ -198,6 +198,21 @@ pub enum KwsError {
     /// `tokens.txt` contained no usable BPE token entries.
     #[error("KWS token table is empty: {0}")]
     EmptyTokenTable(PathBuf),
+    /// Failed to read `bpe.model` from disk.
+    #[error("failed to read KWS SentencePiece model {path}: {source}")]
+    BpeModelLoadFailed {
+        /// Path to `bpe.model`.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// `bpe.model` was empty, corrupt, or contained no usable token pieces.
+    #[error("invalid KWS SentencePiece bpe.model: {detail}")]
+    InvalidBpeModel {
+        /// Human-readable parse or validation error.
+        detail: String,
+    },
     /// A phrase could not be encoded with the model's BPE vocabulary.
     #[error("failed to BPE-encode KWS phrase '{phrase}'")]
     BpeEncodeFailed {
@@ -239,7 +254,20 @@ impl PartialEq for KwsError {
                     path: p2,
                     source: s2,
                 },
+            )
+            | (
+                Self::BpeModelLoadFailed {
+                    path: p1,
+                    source: s1,
+                },
+                Self::BpeModelLoadFailed {
+                    path: p2,
+                    source: s2,
+                },
             ) => p1 == p2 && s1.kind() == s2.kind(),
+            (Self::InvalidBpeModel { detail: d1 }, Self::InvalidBpeModel { detail: d2 }) => {
+                d1 == d2
+            }
             _ => false,
         }
     }

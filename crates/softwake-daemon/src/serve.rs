@@ -609,7 +609,7 @@ pub(crate) fn build_wake_detector_strict(
 }
 
 fn validate_kws_tokens_if_present(kws_dir: &Path, phrases: &DefaultPhrases) -> Result<(), String> {
-    let tokens_path = kws_dir.join("tokens.txt");
+    let tokens_path = kws_dir.join(softwake_wake::models::KWS_TOKENS_FILENAME);
     if !tokens_path.is_file() {
         return Ok(());
     }
@@ -626,7 +626,31 @@ fn validate_kws_tokens_if_present(kws_dir: &Path, phrases: &DefaultPhrases) -> R
             tokens_path.display()
         ));
     }
-    softwake_wake::build_keywords_buf(&pieces, phrases).map_err(|err| err.to_string())?;
+    let bpe_model_path = kws_dir.join(softwake_wake::models::KWS_BPE_MODEL_FILENAME);
+    if bpe_model_path.is_file() {
+        let bpe_bytes = std::fs::read(&bpe_model_path).map_err(|err| {
+            format!(
+                "failed to read KWS SentencePiece model {}: {err}",
+                bpe_model_path.display()
+            )
+        })?;
+        let unigram = softwake_wake::UnigramModel::from_bytes(&bpe_bytes, &pieces)
+            .map_err(|err| err.to_string())?;
+        tracing::debug!(
+            path = %bpe_model_path.display(),
+            vocab_size = unigram.len(),
+            "validating KWS keywords with SentencePiece Unigram Viterbi bpe.model"
+        );
+        unigram
+            .build_keywords_buf(phrases)
+            .map_err(|err| err.to_string())?;
+    } else {
+        tracing::debug!(
+            dir = %kws_dir.display(),
+            "bpe.model absent; validating KWS keywords with greedy longest-piece BPE encoding"
+        );
+        softwake_wake::build_keywords_buf(&pieces, phrases).map_err(|err| err.to_string())?;
+    }
     Ok(())
 }
 
@@ -849,7 +873,7 @@ mod tests {
     };
     use softwake_wake::{EnergyFallbackVad, NullDetector, SleepGate};
 
-    use super::serve_until_stopped;
+    use super::{serve_until_stopped, validate_kws_tokens_if_present};
     use crate::audio_loop::BargeInConfig;
     use crate::supervisor::{ActorDaemon, SupervisorConfig};
     use crate::worker::LocalEngineAdapter;
@@ -949,5 +973,70 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_kws_tokens_uses_unigram_bpe_model_when_present_and_fails_on_corrupt() {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("softwake-serve-kws-bpe-{}-{n}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(
+            dir.join("tokens.txt"),
+            "<blk> 0\n▁HE 1\nY 2\n▁S 3\nALLY 4\n",
+        )
+        .expect("tokens");
+
+        let phrases = softwake_wake::DefaultPhrases::from_raw(
+            ["hey sally"],
+            Vec::<&str>::new(),
+            Vec::<&str>::new(),
+        )
+        .expect("valid phrase");
+
+        // Absent bpe.model -> falls back cleanly to greedy tokens.txt encoding.
+        validate_kws_tokens_if_present(&dir, &phrases).expect("greedy fallback succeeds");
+
+        // Corrupt bpe.model -> fails loudly instead of silently falling back.
+        fs::write(dir.join("bpe.model"), [0x80_u8; 11]).expect("corrupt bpe");
+        let err = validate_kws_tokens_if_present(&dir, &phrases)
+            .expect_err("corrupt bpe.model must error");
+        assert!(err.contains("bpe.model"));
+
+        // Minimal valid bpe.model containing only ▁HE and Y (cannot encode SALLY) -> fails.
+        let mut minimal_bpe = Vec::new();
+        for piece in ["▁HE", "Y"] {
+            let mut sub = Vec::new();
+            sub.push(0x0a); // field 1, len-delimited
+            sub.push(u8::try_from(piece.len()).expect("short piece"));
+            sub.extend_from_slice(piece.as_bytes());
+            sub.push(0x15); // field 2, fixed32
+            sub.extend_from_slice(&(-5.0_f32).to_le_bytes());
+            minimal_bpe.push(0x0a); // ModelProto field 1, len-delimited
+            minimal_bpe.push(u8::try_from(sub.len()).expect("short sub"));
+            minimal_bpe.extend_from_slice(&sub);
+        }
+        fs::write(dir.join("bpe.model"), &minimal_bpe).expect("write partial bpe");
+        let encode_err = validate_kws_tokens_if_present(&dir, &phrases)
+            .expect_err("missing SALLY pieces in bpe.model must fail");
+        assert!(encode_err.contains("hey sally"));
+
+        // Complete valid bpe.model -> succeeds.
+        for piece in ["▁S", "ALLY"] {
+            let mut sub = Vec::new();
+            sub.push(0x0a);
+            sub.push(u8::try_from(piece.len()).expect("short piece"));
+            sub.extend_from_slice(piece.as_bytes());
+            sub.push(0x15);
+            sub.extend_from_slice(&(-5.0_f32).to_le_bytes());
+            minimal_bpe.push(0x0a);
+            minimal_bpe.push(u8::try_from(sub.len()).expect("short sub"));
+            minimal_bpe.extend_from_slice(&sub);
+        }
+        fs::write(dir.join("bpe.model"), &minimal_bpe).expect("write full bpe");
+        validate_kws_tokens_if_present(&dir, &phrases).expect("valid bpe.model succeeds");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
