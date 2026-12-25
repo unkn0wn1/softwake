@@ -1,4 +1,4 @@
-//! Portable model directory paths for local STT, LLM, and TTS assets.
+//! Portable model directory paths for local turn, STT, LLM, and TTS assets.
 //!
 //! Matches the wake KWS layout: prefer `XDG_DATA_HOME`, else
 //! `$HOME/.local/share` (or `%LOCALAPPDATA%` on Windows). Softwake does not
@@ -19,6 +19,12 @@ fn data_home() -> PathBuf {
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
     PathBuf::from(home).join(".local").join("share")
+}
+
+/// Directory for local end-of-turn detection weights (Smart Turn v3.2).
+#[must_use]
+pub fn turn_model_dir() -> PathBuf {
+    data_home().join("softwake").join("turn")
 }
 
 /// Directory for local STT checkpoints (Moonshine / Parakeet).

@@ -4,9 +4,26 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 rust-version.workspace = true
-description = "Awake conversation boundary (STT, LLM conversation engine, TTS) with CI-safe mocks."
+description = "Modular local awake conversation engine (Smart Turn, Moonshine/Parakeet STT, managed llama.cpp LLM, Kokoro-82M TTS)."
+
+[features]
+default = []
+# Optional TLS support when pointing LocalLlmClient at a custom HTTPS endpoint.
+https = ["ureq/tls"]
+# Links sherpa-onnx for local Moonshine/Parakeet STT and Kokoro-82M TTS.
+# Not enabled in default CI (no ONNX model downloads or native libs required).
+sherpa-local = ["dep:sherpa-onnx"]
+# Links ort (dynamic ONNX Runtime loader, CPU EP) for Smart Turn v3.2 inference.
+smart-turn = ["dep:ort"]
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+ureq = { version = "2.12", default-features = false }
+sherpa-onnx = { version = "1.13.8", optional = true }
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "load-dynamic"], optional = true }
 
 [lints]
 workspace = true
