@@ -48,13 +48,13 @@ enum CtlAction {
     },
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 struct ParsedCli {
     verbosity: u8,
     mode: Mode,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 enum Mode {
     Status,
     Help,
@@ -74,6 +74,11 @@ enum Mode {
         mock_voice: bool,
         backend: Option<VoiceBackend>,
         xai_voice: Option<String>,
+        no_barge_in: bool,
+        barge_in_ms: Option<u32>,
+        barge_in_rms: Option<f32>,
+        barge_in_threshold: Option<f32>,
+        aec_delay_ms: Option<i32>,
     },
     Setup {
         soul_dir: Option<PathBuf>,
@@ -170,6 +175,11 @@ where
             mock_voice,
             backend,
             xai_voice,
+            no_barge_in,
+            barge_in_ms,
+            barge_in_rms,
+            barge_in_threshold,
+            aec_delay_ms,
         } => {
             let dir = match resolve_soul_dir(soul_dir.as_deref()) {
                 Ok(dir) => dir,
@@ -208,6 +218,21 @@ where
             }
             if let Some(voice) = xai_voice {
                 opts.xai_voice = voice;
+            }
+            if no_barge_in {
+                opts.barge_in.enabled = false;
+            }
+            if let Some(ms) = barge_in_ms {
+                opts.barge_in.hold_ms = ms;
+            }
+            if let Some(rms) = barge_in_rms {
+                opts.barge_in.min_rms = rms;
+            }
+            if let Some(threshold) = barge_in_threshold {
+                opts.barge_in.vad_threshold = threshold;
+            }
+            if let Some(delay) = aec_delay_ms {
+                opts.barge_in.aec_delay_ms = Some(delay);
             }
 
             match serve::run(&opts) {
@@ -646,6 +671,11 @@ where
     let mut mock_voice = false;
     let mut backend = None;
     let mut xai_voice = None;
+    let mut no_barge_in = false;
+    let mut hold_ms = None;
+    let mut min_rms = None;
+    let mut barge_in_threshold = None;
+    let mut aec_delay_ms = None;
 
     while let Some(arg) = iter.next() {
         if let Some(inc) = parse_verbose_flag(&arg) {
@@ -717,6 +747,57 @@ where
                 let validated = validate_xai_voice(&raw).map_err(|err| err.to_string())?;
                 xai_voice = Some(validated);
             }
+            "--no-barge-in" => no_barge_in = true,
+            "--barge-in-ms" => {
+                let raw = next_value(&mut iter, "--barge-in-ms")?;
+                let parsed = raw.parse::<u32>().map_err(|_| {
+                    format!("invalid --barge-in-ms value `{raw}` (expected integer in 50..=5000)")
+                })?;
+                if !(50..=5000).contains(&parsed) {
+                    return Err(format!(
+                        "--barge-in-ms value `{parsed}` out of range (expected 50..=5000)"
+                    ));
+                }
+                hold_ms = Some(parsed);
+            }
+            "--barge-in-rms" => {
+                let raw = next_value(&mut iter, "--barge-in-rms")?;
+                let parsed = raw.parse::<f32>().map_err(|_| {
+                    format!("invalid --barge-in-rms value `{raw}` (expected float in 0.0..=1.0)")
+                })?;
+                if !parsed.is_finite() || !(0.0..=1.0).contains(&parsed) {
+                    return Err(format!(
+                        "--barge-in-rms value `{raw}` out of range (expected 0.0..=1.0)"
+                    ));
+                }
+                min_rms = Some(parsed);
+            }
+            "--barge-in-threshold" => {
+                let raw = next_value(&mut iter, "--barge-in-threshold")?;
+                let parsed = raw.parse::<f32>().map_err(|_| {
+                    format!(
+                        "invalid --barge-in-threshold value `{raw}` (expected float in 0.0..=1.0)"
+                    )
+                })?;
+                if !parsed.is_finite() || !(0.0..=1.0).contains(&parsed) {
+                    return Err(format!(
+                        "--barge-in-threshold value `{raw}` out of range (expected 0.0..=1.0)"
+                    ));
+                }
+                barge_in_threshold = Some(parsed);
+            }
+            "--aec-delay-ms" => {
+                let raw = next_value(&mut iter, "--aec-delay-ms")?;
+                let parsed = raw.parse::<i32>().map_err(|_| {
+                    format!("invalid --aec-delay-ms value `{raw}` (expected integer in 0..=600)")
+                })?;
+                if !(0..=600).contains(&parsed) {
+                    return Err(format!(
+                        "--aec-delay-ms value `{parsed}` out of range (expected 0..=600)"
+                    ));
+                }
+                aec_delay_ms = Some(parsed);
+            }
             other => return Err(format!("unknown serve flag `{other}`")),
         }
     }
@@ -736,6 +817,11 @@ where
         mock_voice,
         backend,
         xai_voice,
+        no_barge_in,
+        barge_in_ms: hold_ms,
+        barge_in_rms: min_rms,
+        barge_in_threshold,
+        aec_delay_ms,
     })
 }
 
@@ -999,6 +1085,8 @@ USAGE:
                   [--llm-url <url>] [--llm-model <name>] [--llama-bin <path>]
                   [--gguf <path>] [--gpu-backend auto|vulkan|metal|cpu]
                   [--ctx-size <n>] [--llama-device <name>] [--keep-llm-warm]
+                  [--no-barge-in] [--barge-in-ms <50..5000>] [--barge-in-rms <0.0..1.0>]
+                  [--barge-in-threshold <0.0..1.0>] [--aec-delay-ms <0..600>]
                   [--mock-audio] [--mock-voice] [-v|-vv|--verbose]
   softwaked [-v|-vv|--verbose] login xai
   softwaked [-v|-vv|--verbose] logout xai
@@ -1075,6 +1163,11 @@ mod tests {
                     mock_voice: false,
                     backend: None,
                     xai_voice: None,
+                    no_barge_in: false,
+                    barge_in_ms: None,
+                    barge_in_rms: None,
+                    barge_in_threshold: None,
+                    aec_delay_ms: None,
                 },
             }
         );
@@ -1106,6 +1199,11 @@ mod tests {
                     mock_voice: false,
                     backend: Some(VoiceBackend::XaiS2s),
                     xai_voice: Some("ara".to_owned()),
+                    no_barge_in: false,
+                    barge_in_ms: None,
+                    barge_in_rms: None,
+                    barge_in_threshold: None,
+                    aec_delay_ms: None,
                 },
             }
         );
@@ -1259,5 +1357,75 @@ mod tests {
         assert_eq!(default_log_directive(false, 0), "warn");
         assert_eq!(default_log_directive(false, 1), "info");
         assert_eq!(default_log_directive(false, 2), "debug");
+    }
+
+    #[test]
+    fn parses_and_validates_barge_in_and_aec_delay_flags() {
+        let parsed = parse_args(args(&[
+            "serve",
+            "--no-barge-in",
+            "--barge-in-ms",
+            "450",
+            "--barge-in-rms",
+            "0.05",
+            "--barge-in-threshold",
+            "0.8",
+            "--aec-delay-ms",
+            "60",
+        ]))
+        .expect("valid barge-in flags");
+
+        assert_eq!(
+            parsed,
+            ParsedCli {
+                verbosity: 0,
+                mode: Mode::Serve {
+                    socket: None,
+                    soul_dir: None,
+                    data_dir: None,
+                    llm_url: None,
+                    llm_model: None,
+                    llama_bin: None,
+                    gguf_path: None,
+                    gpu_backend: None,
+                    ctx_size: None,
+                    llama_device: None,
+                    keep_llm_warm: false,
+                    mock_audio: false,
+                    mock_voice: false,
+                    backend: None,
+                    xai_voice: None,
+                    no_barge_in: true,
+                    barge_in_ms: Some(450),
+                    barge_in_rms: Some(0.05),
+                    barge_in_threshold: Some(0.8),
+                    aec_delay_ms: Some(60),
+                },
+            }
+        );
+
+        // Boundary values accepted.
+        assert!(parse_args(args(&["serve", "--barge-in-ms", "50"])).is_ok());
+        assert!(parse_args(args(&["serve", "--barge-in-ms", "5000"])).is_ok());
+        assert!(parse_args(args(&["serve", "--barge-in-rms", "0.0"])).is_ok());
+        assert!(parse_args(args(&["serve", "--barge-in-rms", "1.0"])).is_ok());
+        assert!(parse_args(args(&["serve", "--barge-in-threshold", "0.0"])).is_ok());
+        assert!(parse_args(args(&["serve", "--barge-in-threshold", "1.0"])).is_ok());
+        assert!(parse_args(args(&["serve", "--aec-delay-ms", "0"])).is_ok());
+        assert!(parse_args(args(&["serve", "--aec-delay-ms", "600"])).is_ok());
+
+        // Out-of-range and malformed values rejected.
+        assert!(parse_args(args(&["serve", "--barge-in-ms", "49"])).is_err());
+        assert!(parse_args(args(&["serve", "--barge-in-ms", "5001"])).is_err());
+        assert!(parse_args(args(&["serve", "--barge-in-ms", "abc"])).is_err());
+        assert!(parse_args(args(&["serve", "--barge-in-rms", "-0.01"])).is_err());
+        assert!(parse_args(args(&["serve", "--barge-in-rms", "1.01"])).is_err());
+        assert!(parse_args(args(&["serve", "--barge-in-rms", "NaN"])).is_err());
+        assert!(parse_args(args(&["serve", "--barge-in-threshold", "-0.1"])).is_err());
+        assert!(parse_args(args(&["serve", "--barge-in-threshold", "1.5"])).is_err());
+        assert!(parse_args(args(&["serve", "--barge-in-threshold", "inf"])).is_err());
+        assert!(parse_args(args(&["serve", "--aec-delay-ms", "-1"])).is_err());
+        assert!(parse_args(args(&["serve", "--aec-delay-ms", "601"])).is_err());
+        assert!(parse_args(args(&["serve", "--aec-delay-ms", "nope"])).is_err());
     }
 }

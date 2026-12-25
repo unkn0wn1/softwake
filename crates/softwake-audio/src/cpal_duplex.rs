@@ -266,6 +266,22 @@ impl AudioDuplex for CpalDuplex {
     fn dropped_render_frames(&self) -> u64 {
         self.state.dropped_render_frames()
     }
+
+    fn estimated_delay_ms(&self) -> Option<i32> {
+        self.state.estimated_delay_ms()
+    }
+
+    fn ring_drop_counts(&self) -> (u64, u64, u64) {
+        self.state.ring_drop_counts()
+    }
+
+    fn buffered_render_frames(&self) -> usize {
+        self.render_ref_cons.len()
+    }
+
+    fn buffered_capture_frames(&self) -> usize {
+        self.capture_cons.len()
+    }
 }
 
 impl AudioCapture for CpalDuplex {
@@ -427,6 +443,8 @@ struct OutputCallbackState {
     render_ref: RenderRefProducer,
     resampler: StreamingResampler,
     last_generation: u64,
+    render_ref_accum: [f32; FRAME_SAMPLES],
+    render_ref_accum_len: usize,
     mono_out_buf: Vec<f32>,
     mono_out_read: usize,
     mono_out_len: usize,
@@ -451,6 +469,8 @@ impl OutputCallbackState {
             render_ref,
             resampler,
             last_generation,
+            render_ref_accum: [0.0_f32; FRAME_SAMPLES],
+            render_ref_accum_len: 0,
             mono_out_buf: vec![0.0_f32; out_cap],
             mono_out_read: 0,
             mono_out_len: 0,
@@ -464,6 +484,7 @@ impl OutputCallbackState {
         T: SizedSample + FromSample<f32>,
     {
         if !self.running.load(Ordering::Acquire) {
+            self.render_ref_accum_len = 0;
             data.fill(T::EQUILIBRIUM);
             return;
         }
@@ -474,6 +495,7 @@ impl OutputCallbackState {
             self.last_generation = current_gen;
             self.mono_out_read = 0;
             self.mono_out_len = 0;
+            self.render_ref_accum_len = 0;
             self.resampler.reset();
         }
 
@@ -514,19 +536,41 @@ impl OutputCallbackState {
         }
     }
 
+    /// Pack played 16 kHz mono samples into exact 160-sample far-end reference
+    /// frames without inserting trailing zero gaps on partial playback blocks.
+    fn push_render_ref_samples(&mut self, samples: &[f32]) {
+        let mut cursor = 0usize;
+        while cursor < samples.len() {
+            let need = FRAME_SAMPLES - self.render_ref_accum_len;
+            let take = need.min(samples.len() - cursor);
+            self.render_ref_accum[self.render_ref_accum_len..self.render_ref_accum_len + take]
+                .copy_from_slice(&samples[cursor..cursor + take]);
+            self.render_ref_accum_len += take;
+            cursor += take;
+
+            if self.render_ref_accum_len == FRAME_SAMPLES {
+                let _ = self.render_ref.push_frame(self.render_ref_accum);
+                self.render_ref_accum_len = 0;
+            }
+        }
+    }
+
     fn refill_one_10ms_block(&mut self) {
         self.mono_out_read = 0;
         if let Some(frame) = self.consumer.pop_valid_frame() {
-            let _ = self.render_ref.push_frame(frame.samples);
-            self.mono_out_len = self
-                .resampler
-                .process(frame.valid_samples(), &mut self.mono_out_buf);
+            let valid = frame.valid_samples();
+            self.push_render_ref_samples(valid);
+            self.mono_out_len = self.resampler.process(valid, &mut self.mono_out_buf);
         } else {
             let silence = [0.0_f32; FRAME_SAMPLES];
-            let _ = self.render_ref.push_frame(silence);
+            self.push_render_ref_samples(&silence);
             self.mono_out_len = self.resampler.process(&silence, &mut self.mono_out_buf);
         }
     }
+}
+
+fn duration_to_clamped_delay_ms(duration: std::time::Duration) -> i32 {
+    i32::try_from(duration.as_millis().min(500)).unwrap_or(500)
 }
 
 fn build_input_stream(
@@ -561,7 +605,12 @@ where
     device
         .build_input_stream(
             config,
-            move |data: &[T], _: &InputCallbackInfo| state.on_data(data),
+            move |data: &[T], info: &InputCallbackInfo| {
+                let ts = info.timestamp();
+                let delay_ms = duration_to_clamped_delay_ms(ts.callback.duration_since(ts.capture));
+                state.producer.record_input_delay_ms(delay_ms);
+                state.on_data(data);
+            },
             |err| tracing::warn!(error = %err, "cpal input stream error"),
             None,
         )
@@ -600,9 +649,121 @@ where
     device
         .build_output_stream(
             config,
-            move |data: &mut [T], _: &OutputCallbackInfo| state.on_data(data),
+            move |data: &mut [T], info: &OutputCallbackInfo| {
+                let ts = info.timestamp();
+                let delay_ms =
+                    duration_to_clamped_delay_ms(ts.playback.duration_since(ts.callback));
+                state.consumer.record_output_delay_ms(delay_ms);
+                state.on_data(data);
+            },
             |err| tracing::warn!(error = %err, "cpal output stream error"),
             None,
         )
         .map_err(|err| AudioError::StreamBuild(format!("output stream: {err}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use cpal::{BufferSize, StreamConfig};
+
+    use super::OutputCallbackState;
+    use crate::ring::{DuplexState, playback_ring, render_ref_ring};
+    use crate::{FRAME_SAMPLES, SAMPLE_RATE_HZ};
+
+    #[test]
+    fn output_callback_packs_partial_chunks_into_gapless_render_ref_and_resets_on_flush() {
+        const CHUNK_COUNT: usize = 20;
+        const CHUNK_LEN: usize = 1_365; // Non-multiple of 160 (simulates resampled S2S deltas)
+
+        let state = DuplexState::new();
+        let (mut pb_prod, pb_cons) = playback_ring(512, Arc::clone(&state));
+        let (rr_prod, mut rr_cons) = render_ref_ring(512, Arc::clone(&state));
+        let running = Arc::new(AtomicBool::new(true));
+
+        let cfg = StreamConfig {
+            channels: 1,
+            sample_rate: SAMPLE_RATE_HZ,
+            buffer_size: BufferSize::Default,
+        };
+        let mut out_state = OutputCallbackState::new(&cfg, pb_cons, rr_prod, running)
+            .expect("init OutputCallbackState");
+
+        let gen0 = state.generation();
+        let mut expected = Vec::with_capacity(CHUNK_COUNT * CHUNK_LEN);
+        for c in 0..CHUNK_COUNT {
+            let mut chunk = Vec::with_capacity(CHUNK_LEN);
+            for i in 0..CHUNK_LEN {
+                let idx = c * CHUNK_LEN + i;
+                // Distinct non-zero waveform values in [-0.8, 0.8] so any inserted 0.0 is obvious.
+                #[allow(clippy::cast_precision_loss, reason = "deterministic test ramp")]
+                let val = 0.1 + ((idx % 700) as f32) * 0.001;
+                chunk.push(val);
+            }
+            expected.extend_from_slice(&chunk);
+            assert_eq!(pb_prod.enqueue_16k(&chunk, gen0), CHUNK_LEN);
+        }
+
+        // Pull exact number of played samples through on_data (in arbitrary callback buffer sizes).
+        let mut played = Vec::with_capacity(expected.len());
+        let mut cb_buf = [0.0_f32; 256];
+        while played.len() < expected.len() {
+            let remaining = expected.len() - played.len();
+            let slice_len = remaining.min(cb_buf.len());
+            out_state.on_data(&mut cb_buf[..slice_len]);
+            played.extend_from_slice(&cb_buf[..slice_len]);
+        }
+
+        let mut render_ref_samples = Vec::new();
+        while let Some(frame) = rr_cons.pop_frame() {
+            render_ref_samples.extend_from_slice(&frame);
+        }
+
+        let expected_full_samples = (expected.len() / FRAME_SAMPLES) * FRAME_SAMPLES;
+        assert_eq!(
+            render_ref_samples.len(),
+            expected_full_samples,
+            "render_ref must pack exact 160-sample blocks with 1:1 played sample count"
+        );
+        assert_eq!(
+            out_state.render_ref_accum_len,
+            expected.len() % FRAME_SAMPLES,
+            "remainder stays buffered in render_ref_accum"
+        );
+
+        for (i, (&got, &want)) in render_ref_samples
+            .iter()
+            .zip(expected[..expected_full_samples].iter())
+            .enumerate()
+        {
+            assert!(
+                (got - want).abs() < 1e-6,
+                "sample mismatch at {i}: got {got}, want {want}"
+            );
+        }
+        assert!(
+            render_ref_samples.iter().all(|&s| s >= 0.09),
+            "no zero gaps may be inserted into render_ref"
+        );
+
+        // Generation flush must reset render_ref_accum_len immediately.
+        assert!(out_state.render_ref_accum_len > 0);
+        let _ = state.flush();
+        let mut flush_buf = [0.0_f32; 64];
+        out_state.on_data(&mut flush_buf);
+        // After flush + 1 silence block (160 samples), accum_len returns to 0 cleanly.
+        assert_eq!(out_state.render_ref_accum_len, 0);
+
+        // Verify direct partial-accum reset right on generation change (with empty buffer).
+        out_state.push_render_ref_samples(&[0.5_f32; 45]);
+        assert_eq!(out_state.render_ref_accum_len, 45);
+        let _ = state.flush();
+        out_state.on_data::<f32>(&mut []);
+        assert_eq!(
+            out_state.render_ref_accum_len, 0,
+            "generation change must reset render_ref_accum_len"
+        );
+    }
 }

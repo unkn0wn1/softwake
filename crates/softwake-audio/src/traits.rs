@@ -155,4 +155,25 @@ pub trait AudioDuplex: AudioPlayback {
 
     /// Cumulative far-end reference frames dropped due to reference ring overflow.
     fn dropped_render_frames(&self) -> u64;
+
+    /// Estimated total acoustic/buffer render-to-capture delay in milliseconds,
+    /// when reported by live OS stream timestamps.
+    fn estimated_delay_ms(&self) -> Option<i32> {
+        None
+    }
+
+    /// Cumulative ring-buffer drop counts: `(capture, playback, render_ref)`.
+    fn ring_drop_counts(&self) -> (u64, u64, u64) {
+        (0, 0, 0)
+    }
+
+    /// Approximate number of far-end reference frames currently buffered.
+    fn buffered_render_frames(&self) -> usize {
+        0
+    }
+
+    /// Approximate number of capture frames currently buffered.
+    fn buffered_capture_frames(&self) -> usize {
+        0
+    }
 }

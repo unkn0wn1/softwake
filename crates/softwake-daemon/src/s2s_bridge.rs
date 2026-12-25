@@ -107,6 +107,8 @@ pub struct S2sSessionConfig {
     pub instructions: String,
     /// Output speech speed (`0.7..=1.5`).
     pub speed: f64,
+    /// Whether server-side `SpeechStarted` events may interrupt active playback (`--no-barge-in` sets `false`).
+    pub allow_server_barge_in: bool,
 }
 
 /// Events emitted by the S2S bridge thread back to the Supervisor actor.
@@ -372,8 +374,15 @@ fn run_s2s_thread(
                     emit(S2sBridgeEvent::Transcript(text));
                 }
                 VoiceAgentEvent::SpeechStarted => {
-                    resampler.reset();
                     if speaking || audio_sink.playback_control().is_playing() {
+                        if !cfg.allow_server_barge_in {
+                            tracing::debug!(
+                                session_id,
+                                "ignoring xAI S2S SpeechStarted during active playback (barge-in disabled)"
+                            );
+                            continue;
+                        }
+                        resampler.reset();
                         let new_gen = audio_sink.flush_barge_in();
                         session.cancel_response();
                         speaking = false;
@@ -383,6 +392,8 @@ fn run_s2s_thread(
                         emit(S2sBridgeEvent::ServerBargeIn {
                             generation: new_gen,
                         });
+                    } else {
+                        resampler.reset();
                     }
                 }
                 VoiceAgentEvent::SpeechStopped => {
