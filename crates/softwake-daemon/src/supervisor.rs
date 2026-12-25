@@ -31,7 +31,7 @@ use softwake_voice::{
 };
 use softwake_wake::{SleepGate, VadEngine, WakeDetector};
 
-use crate::audio_loop::spawn_audio_loop;
+use crate::audio_loop::{BargeInConfig, spawn_audio_loop};
 use crate::audio_sink::{ActiveCancel, AudioControl, AwakeAudioMode, PlaybackAudioSink};
 use crate::build_stamp;
 use crate::s2s_bridge::{LiveS2sProvider, S2sBridgeEvent, S2sProvider, S2sSessionConfig};
@@ -64,6 +64,8 @@ pub struct SupervisorConfig {
     pub xai_speed: f64,
     /// Configured xAI realtime model ID (default `"grok-voice-latest"`).
     pub xai_model: String,
+    /// Playback barge-in gating, echo tail, and optional manual AEC3 delay config.
+    pub barge_in: BargeInConfig,
 }
 
 impl SupervisorConfig {
@@ -79,6 +81,7 @@ impl SupervisorConfig {
             xai_voice: XAI_S2S_DEFAULT_VOICE.to_owned(),
             xai_speed: XAI_S2S_DEFAULT_SPEED,
             xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
+            barge_in: BargeInConfig::default(),
         }
     }
 }
@@ -392,6 +395,43 @@ impl ActorDaemon {
         T: TurnDetector + Send + 'static,
         E: DaemonConversationEngine,
     {
+        Self::spawn_with_options(
+            config,
+            duplex,
+            playback_ctrl,
+            sleep_gate,
+            turn_detector,
+            engine,
+            None,
+            s2s_provider,
+        )
+    }
+
+    /// Spawn all three decoupled actor threads with an optional dedicated
+    /// playback barge-in [`VadEngine`] and explicit [`S2sProvider`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OS refuses to spawn a daemon thread.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_options<D, V, K, T, E>(
+        config: SupervisorConfig,
+        duplex: D,
+        playback_ctrl: PlaybackControl,
+        sleep_gate: SleepGate<V, K>,
+        turn_detector: T,
+        engine: E,
+        barge_in_vad: Option<Box<dyn VadEngine + Send>>,
+        s2s_provider: Arc<dyn S2sProvider>,
+    ) -> Self
+    where
+        D: AudioDuplex + Send + 'static,
+        V: VadEngine + Send + 'static,
+        K: WakeDetector + Send + 'static,
+        T: TurnDetector + Send + 'static,
+        E: DaemonConversationEngine,
+    {
         let (supervisor_tx, supervisor_rx) = mpsc::sync_channel(SUPERVISOR_CHANNEL_CAP);
         let (audio_tx, audio_rx) = mpsc::sync_channel(AUDIO_CHANNEL_CAP);
         let (worker_tx, worker_rx) = mpsc::sync_channel(WORKER_CHANNEL_CAP);
@@ -401,6 +441,8 @@ impl ActorDaemon {
             duplex,
             sleep_gate,
             turn_detector,
+            config.barge_in.clone(),
+            barge_in_vad,
             audio_rx,
             supervisor_tx.clone(),
             active_cancel.clone(),
@@ -489,6 +531,7 @@ fn spawn_supervisor(
         .expect("spawn softwaked-supervisor thread")
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct SupervisorActor {
     machine: Machine,
     last_tick: Instant,
@@ -499,6 +542,7 @@ struct SupervisorActor {
     xai_voice: String,
     xai_speed: f64,
     xai_model: String,
+    allow_server_barge_in: bool,
     s2s_provider: Arc<dyn S2sProvider>,
     soul_status: SoulStatus,
     loaded_pack: Option<SoulPack>,
@@ -550,6 +594,7 @@ impl SupervisorActor {
             xai_voice,
             xai_speed: clamp_s2s_speed(config.xai_speed),
             xai_model: config.xai_model,
+            allow_server_barge_in: config.barge_in.enabled,
             s2s_provider,
             soul_status,
             loaded_pack,
@@ -1068,6 +1113,7 @@ impl SupervisorActor {
                     voice: self.xai_voice.clone(),
                     instructions: instructions.to_owned(),
                     speed: self.xai_speed,
+                    allow_server_barge_in: self.allow_server_barge_in,
                 };
                 let _ = self.worker_tx.send(WorkerCmd::StartS2sSession {
                     config,

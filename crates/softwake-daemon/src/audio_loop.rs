@@ -17,12 +17,13 @@
 //!      speaking); buffers user speech and queries [`TurnDetector`] to dispatch
 //!      finalized utterances to the Supervisor.
 
+use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use softwake_audio::{
-    AudioDuplex, EchoCanceller, FRAME_SAMPLES, FullDuplexProcessor, SAMPLE_RATE_HZ, rms_level_f32,
+    AudioDuplex, EchoCanceller, FRAME_SAMPLES, FullDuplexProcessor, ProcessedFrame, SAMPLE_RATE_HZ,
 };
 use softwake_ipc::TurnPhase;
 use softwake_state::VoiceState;
@@ -32,8 +33,81 @@ use softwake_wake::{PhraseKind, SleepGate, VadEngine, WakeDetector};
 use crate::audio_sink::{ActiveCancel, AudioControl, AwakeAudioMode};
 use crate::supervisor::SupervisorMsg;
 
-/// Consecutive AEC-cleaned speech frames required to trigger barge-in (12 * 10 ms = 120 ms).
+/// Legacy synthetic unit-test barge-in hold frame count (12 * 10 ms = 120 ms).
 pub const BARGE_IN_CONSECUTIVE_FRAMES: usize = 12;
+
+/// Ring capacity of AEC-cleaned frames retained during playback so genuine
+/// barge-in forwards the opening syllables (`40 * 10 ms = 400 ms`).
+const BARGE_IN_PREROLL_FRAMES: usize = 40;
+
+/// Emit playback AEC3/VAD diagnostic telemetry every 200 ms (`20 * 10 ms`).
+const PLAYBACK_TELEMETRY_INTERVAL_FRAMES: u32 = 20;
+
+/// Configuration controlling AEC3-assisted playback barge-in gating and echo protection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BargeInConfig {
+    /// Whether playback barge-in (local + server VAD) is enabled (`--no-barge-in` sets `false`).
+    pub enabled: bool,
+    /// Consecutive speech hold duration in ms required to trigger barge-in (default `300` ms).
+    pub hold_ms: u32,
+    /// Minimum AEC-cleaned capture RMS required for a frame to count toward barge-in (default `0.03`).
+    pub min_rms: f32,
+    /// Dedicated barge-in VAD speech threshold / fallback probability floor (default `0.75`).
+    pub vad_threshold: f32,
+    /// Initial playback grace period in ms while AEC3 converges (default `500` ms).
+    pub onset_grace_ms: u32,
+    /// Post-playback room-reverb echo tail guard in ms after normal drain (default `250` ms).
+    pub echo_tail_ms: u32,
+    /// Optional manual AEC3 render-to-capture delay override in ms (`None` uses live `cpal` estimate).
+    pub aec_delay_ms: Option<i32>,
+}
+
+impl Default for BargeInConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hold_ms: 300,
+            min_rms: 0.03,
+            vad_threshold: 0.75,
+            onset_grace_ms: 500,
+            echo_tail_ms: 250,
+            aec_delay_ms: None,
+        }
+    }
+}
+
+impl BargeInConfig {
+    /// Fast synthetic-test preset (`onset_grace_ms = 0`, `echo_tail_ms = 0`,
+    /// `hold_ms = 120`, `min_rms = 0.0`, `vad_threshold = 0.5`) for legacy
+    /// scripted-VAD barge-in tests.
+    #[must_use]
+    pub const fn for_unit_tests() -> Self {
+        Self {
+            enabled: true,
+            hold_ms: 120,
+            min_rms: 0.0,
+            vad_threshold: 0.5,
+            onset_grace_ms: 0,
+            echo_tail_ms: 0,
+            aec_delay_ms: None,
+        }
+    }
+
+    #[must_use]
+    fn hold_frames(&self) -> usize {
+        (usize::try_from(self.hold_ms).unwrap_or(300) / 10).max(1)
+    }
+
+    #[must_use]
+    const fn onset_grace_frames(&self) -> u32 {
+        self.onset_grace_ms / 10
+    }
+
+    #[must_use]
+    const fn echo_tail_frames(&self) -> u32 {
+        self.echo_tail_ms / 10
+    }
+}
 
 /// Throttle interval for pushing `AudioLevel` events (~18 Hz; never floods IPC).
 const AUDIO_LEVEL_THROTTLE: Duration = Duration::from_millis(55);
@@ -58,10 +132,13 @@ const STREAM_BATCH_SAMPLES: usize = FRAME_SAMPLES * 2;
 /// # Panics
 ///
 /// Panics if the OS refuses to spawn the audio thread.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_audio_loop<D, V, K, T>(
     duplex: D,
     sleep_gate: SleepGate<V, K>,
     turn_detector: T,
+    barge_in: BargeInConfig,
+    barge_in_vad: Option<Box<dyn VadEngine + Send>>,
     audio_rx: Receiver<AudioControl>,
     supervisor_tx: SyncSender<SupervisorMsg>,
     active_cancel: ActiveCancel,
@@ -75,11 +152,18 @@ where
     thread::Builder::new()
         .name("softwaked-audio-dsp".to_owned())
         .spawn(move || {
+            let aec = match barge_in.aec_delay_ms {
+                Some(delay_ms) => EchoCanceller::with_initial_delay_ms(delay_ms),
+                None => EchoCanceller::new(),
+            };
+            let initial_drops = duplex.ring_drop_counts();
             let mut actor = AudioActor {
                 duplex,
-                dsp: FullDuplexProcessor::new(EchoCanceller::new()),
+                dsp: FullDuplexProcessor::new(aec),
                 sleep_gate,
                 turn_detector,
+                barge_in,
+                barge_in_vad,
                 audio_rx,
                 supervisor_tx,
                 active_cancel,
@@ -90,11 +174,17 @@ where
                 stream_batch: Vec::with_capacity(STREAM_BATCH_SAMPLES),
                 mic_muted: false,
                 tts_playback_gen: None,
+                was_tts_playing: false,
+                was_in_playback_guard: false,
+                speaking_frames: 0,
+                echo_tail_remaining: 0,
+                playback_telemetry_ticks: 0,
                 barge_in_streak: 0,
-                barge_in_preroll: Vec::with_capacity(FRAME_SAMPLES * BARGE_IN_CONSECUTIVE_FRAMES),
+                barge_in_preroll: VecDeque::with_capacity(BARGE_IN_PREROLL_FRAMES),
                 utterance_buf: Vec::with_capacity(SAMPLE_RATE_HZ as usize * 4),
                 utterance_active: false,
                 trailing_silence_ms: 0,
+                last_ring_drops: initial_drops,
                 last_level_emit: Instant::now()
                     .checked_sub(AUDIO_LEVEL_THROTTLE)
                     .unwrap_or_else(Instant::now),
@@ -104,11 +194,14 @@ where
         .expect("spawn softwaked-audio-dsp thread")
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct AudioActor<D, V, K, T> {
     duplex: D,
     dsp: FullDuplexProcessor,
     sleep_gate: SleepGate<V, K>,
     turn_detector: T,
+    barge_in: BargeInConfig,
+    barge_in_vad: Option<Box<dyn VadEngine + Send>>,
     audio_rx: Receiver<AudioControl>,
     supervisor_tx: SyncSender<SupervisorMsg>,
     active_cancel: ActiveCancel,
@@ -119,11 +212,17 @@ struct AudioActor<D, V, K, T> {
     stream_batch: Vec<i16>,
     mic_muted: bool,
     tts_playback_gen: Option<u64>,
+    was_tts_playing: bool,
+    was_in_playback_guard: bool,
+    speaking_frames: u32,
+    echo_tail_remaining: u32,
+    playback_telemetry_ticks: u32,
     barge_in_streak: usize,
-    barge_in_preroll: Vec<f32>,
+    barge_in_preroll: VecDeque<[f32; FRAME_SAMPLES]>,
     utterance_buf: Vec<f32>,
     utterance_active: bool,
     trailing_silence_ms: u32,
+    last_ring_drops: (u64, u64, u64),
     last_level_emit: Instant,
 }
 
@@ -152,7 +251,8 @@ where
                     match self.dsp.process_next(&mut self.duplex) {
                         Ok(Some(processed)) => {
                             processed_any = true;
-                            self.handle_clean_frame(&processed.frame.samples);
+                            self.check_ring_drops();
+                            self.handle_clean_frame(&processed);
                             // Check for urgent control messages (flush/sleep) between frames.
                             if !self.drain_controls() {
                                 break 'audio;
@@ -204,6 +304,7 @@ where
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn apply_control(&mut self, cmd: AudioControl) -> bool {
         match cmd {
             AudioControl::StartCapture { ack } => {
@@ -240,7 +341,10 @@ where
             }
             AudioControl::SetTurnPhase(phase) => {
                 self.turn_phase = phase;
-                if phase != TurnPhase::Speaking {
+                if phase != TurnPhase::Speaking
+                    && self.echo_tail_remaining == 0
+                    && !self.duplex.is_playing()
+                {
                     self.barge_in_streak = 0;
                     self.barge_in_preroll.clear();
                 }
@@ -267,10 +371,21 @@ where
             } => {
                 if generation == self.duplex.generation() {
                     match self.duplex.enqueue_16k(&samples, generation) {
-                        Ok(accepted) if accepted > 0 => {
-                            self.tts_playback_gen = Some(generation);
+                        Ok(accepted) => {
+                            if accepted > 0 {
+                                self.tts_playback_gen = Some(generation);
+                            }
+                            if accepted < samples.len() {
+                                tracing::warn!(
+                                    accepted,
+                                    requested = samples.len(),
+                                    dropped_samples = samples.len() - accepted,
+                                    generation,
+                                    "playback ring overflow: truncated TTS/S2S audio chunk"
+                                );
+                            }
+                            self.check_ring_drops();
                         }
-                        Ok(_) => {}
                         Err(err) => {
                             tracing::warn!(error = %err, "failed to enqueue TTS audio");
                         }
@@ -285,8 +400,7 @@ where
             AudioControl::Flush { ack } => {
                 let next_gen = self.duplex.flush();
                 self.tts_playback_gen = None;
-                self.barge_in_streak = 0;
-                self.barge_in_preroll.clear();
+                self.reset_playback_guard();
                 if let Some(reply) = ack {
                     let _ = reply.send(next_gen);
                 }
@@ -302,9 +416,34 @@ where
         true
     }
 
-    fn clear_utterance_and_barge_in(&mut self) {
+    fn check_ring_drops(&mut self) {
+        let drops = self.duplex.ring_drop_counts();
+        if drops != self.last_ring_drops {
+            tracing::warn!(
+                drops_capture = drops.0,
+                drops_playback = drops.1,
+                drops_render_ref = drops.2,
+                "audio ring buffer drop count increased"
+            );
+            self.last_ring_drops = drops;
+        }
+    }
+
+    fn reset_playback_guard(&mut self) {
+        self.was_tts_playing = false;
+        self.was_in_playback_guard = false;
+        self.speaking_frames = 0;
+        self.echo_tail_remaining = 0;
+        self.playback_telemetry_ticks = 0;
         self.barge_in_streak = 0;
         self.barge_in_preroll.clear();
+        if let Some(bvad) = self.barge_in_vad.as_mut() {
+            bvad.reset();
+        }
+    }
+
+    fn clear_utterance_and_barge_in(&mut self) {
+        self.reset_playback_guard();
         self.utterance_buf.clear();
         self.utterance_active = false;
         self.trailing_silence_ms = 0;
@@ -321,15 +460,15 @@ where
         }
     }
 
-    fn handle_clean_frame(&mut self, samples: &[f32; FRAME_SAMPLES]) {
+    fn handle_clean_frame(&mut self, processed: &ProcessedFrame) {
         if self.mic_muted {
             self.maybe_emit_audio_level(0.0, false);
             return;
         }
 
-        let rms = rms_level_f32(samples);
+        let samples = &processed.frame.samples;
         let gate = self.sleep_gate.process_f32_frame(samples);
-        self.maybe_emit_audio_level(rms, gate.speech_active);
+        self.maybe_emit_audio_level(processed.clean_rms, gate.speech_active);
 
         match self.state {
             VoiceState::Hibernate => {}
@@ -354,18 +493,62 @@ where
                 }
             }
             VoiceState::Awake => {
-                self.handle_awake_frame(samples, &gate);
+                self.handle_awake_frame(processed, &gate);
             }
         }
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn handle_awake_frame(
-        &mut self,
-        samples: &[f32; FRAME_SAMPLES],
-        gate: &softwake_wake::GateOutput,
+    fn push_barge_in_preroll(&mut self, frame: &[f32; FRAME_SAMPLES]) {
+        if self.barge_in_preroll.len() >= BARGE_IN_PREROLL_FRAMES {
+            let _ = self.barge_in_preroll.pop_front();
+        }
+        self.barge_in_preroll.push_back(*frame);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn log_playback_telemetry(
+        &self,
+        event: &'static str,
+        processed: &ProcessedFrame,
+        vad_speech: bool,
+        vad_prob: f32,
+        in_grace: bool,
+        barge_in_streak_ms: usize,
+        speaking_ms: u32,
+        echo_tail_ms: u32,
     ) {
-        // 1. Always watch for sleep / hibernate phrases, even during thinking/speaking!
+        let drops = self.duplex.ring_drop_counts();
+        let m = processed.metrics;
+        tracing::debug!(
+            event,
+            raw_rms = format_args!("{:.4}", processed.raw_capture_rms),
+            render_rms = format_args!("{:.4}", processed.render_ref_rms),
+            clean_rms = format_args!("{:.4}", processed.clean_rms),
+            erle_db = format_args!("{:.2}", m.echo_return_loss_enhancement_db),
+            erl_db = format_args!("{:.2}", m.echo_return_loss_db),
+            aec_delay_ms = m.delay_ms,
+            render_jitter_max = m.render_jitter_max,
+            capture_jitter_max = m.capture_jitter_max,
+            render_frames_fed = processed.render_frames_fed,
+            vad_speech,
+            vad_prob = format_args!("{vad_prob:.3}"),
+            barge_in_streak_ms,
+            speaking_ms,
+            in_grace,
+            echo_tail_ms,
+            drops_capture = drops.0,
+            drops_playback = drops.1,
+            drops_render_ref = drops.2,
+            "playback AEC3/barge-in telemetry"
+        );
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_awake_frame(&mut self, processed: &ProcessedFrame, gate: &softwake_wake::GateOutput) {
+        let samples = &processed.frame.samples;
+
+        // 1. Always watch for sleep / hibernate phrases unconditionally,
+        // even during thinking/speaking or with `--no-barge-in`!
         if let Some(det) = &gate.detection {
             match det.kind {
                 PhraseKind::Sleep => {
@@ -394,53 +577,180 @@ where
             }
         }
 
-        // 2. AEC-clean Barge-in check while speaking (or while TTS audio is still playing).
-        // Runs in BOTH Utterance and ContinuousStream modes for <20 ms local speaker flush.
+        // 2. Hardened playback barge-in & echo-safe S2S uplink guard.
         let tts_playing =
             self.duplex.is_playing() && self.tts_playback_gen == Some(self.duplex.generation());
+        if tts_playing {
+            self.was_tts_playing = true;
+            self.echo_tail_remaining = 0;
+        } else if self.was_tts_playing {
+            // Normal playback drain (not barge-in): enter room-reverb echo tail guard.
+            self.was_tts_playing = false;
+            self.echo_tail_remaining = self.barge_in.echo_tail_frames();
+        }
+
         let barge_in_eligible = self.turn_phase == TurnPhase::Speaking || tts_playing;
+        let in_playback_guard = barge_in_eligible || self.echo_tail_remaining > 0;
 
-        if barge_in_eligible {
-            if gate.vad.is_speech && gate.speech_active {
-                self.barge_in_streak += 1;
-                if self.awake_mode == AwakeAudioMode::Utterance {
-                    self.barge_in_preroll.extend_from_slice(samples);
+        if in_playback_guard && !self.was_in_playback_guard {
+            self.was_in_playback_guard = true;
+            self.speaking_frames = 0;
+            self.barge_in_streak = 0;
+            self.barge_in_preroll.clear();
+            self.playback_telemetry_ticks = 0;
+            if let Some(bvad) = self.barge_in_vad.as_mut() {
+                bvad.reset();
+            }
+        } else if !in_playback_guard && self.was_in_playback_guard {
+            self.was_in_playback_guard = false;
+            self.speaking_frames = 0;
+            self.barge_in_streak = 0;
+            self.barge_in_preroll.clear();
+            self.playback_telemetry_ticks = 0;
+            if let Some(bvad) = self.barge_in_vad.as_mut() {
+                bvad.reset();
+            }
+        }
+
+        if in_playback_guard {
+            self.push_barge_in_preroll(samples);
+
+            let in_grace = if barge_in_eligible {
+                let grace = self.speaking_frames < self.barge_in.onset_grace_frames();
+                self.speaking_frames = self.speaking_frames.saturating_add(1);
+                grace
+            } else {
+                self.echo_tail_remaining = self.echo_tail_remaining.saturating_sub(1);
+                false
+            };
+
+            let (vad_speech, vad_prob) = if barge_in_eligible && self.barge_in.enabled {
+                if let Some(bvad) = self.barge_in_vad.as_mut() {
+                    let decision = bvad.process_frame(samples);
+                    (decision.is_speech, decision.probability)
+                } else {
+                    let is_speech =
+                        gate.vad.is_speech && gate.vad.probability >= self.barge_in.vad_threshold;
+                    (is_speech, gate.vad.probability)
                 }
-                if self.barge_in_streak >= BARGE_IN_CONSECUTIVE_FRAMES {
-                    // Instantaneous (<20 ms) barge-in flush + cancel!
-                    let flush_start = Instant::now();
-                    let new_gen = self.duplex.flush();
-                    self.tts_playback_gen = None;
-                    self.active_cancel.cancel_current();
-                    let flush_us = flush_start.elapsed().as_micros();
-                    tracing::info!(
-                        generation = new_gen,
-                        flush_us,
-                        "barge-in detected; playback flushed"
+            } else {
+                (gate.vad.is_speech, gate.vad.probability)
+            };
+
+            if !self.barge_in.enabled {
+                self.barge_in_streak = 0;
+                if self.playback_telemetry_ticks % PLAYBACK_TELEMETRY_INTERVAL_FRAMES == 0 {
+                    self.log_playback_telemetry(
+                        "guard_disabled",
+                        processed,
+                        vad_speech,
+                        vad_prob,
+                        in_grace,
+                        0,
+                        self.speaking_frames.saturating_mul(10),
+                        self.echo_tail_remaining.saturating_mul(10),
                     );
-                    self.turn_phase = TurnPhase::Listening;
+                }
+                self.playback_telemetry_ticks = self.playback_telemetry_ticks.wrapping_add(1);
+                if self.awake_mode == AwakeAudioMode::ContinuousStream {
+                    self.forward_continuous_stream_frame(&[0.0_f32; FRAME_SAMPLES]);
+                }
+                return;
+            }
 
-                    if self.awake_mode == AwakeAudioMode::Utterance {
-                        // Preserve the 120 ms speech onset that triggered barge-in.
-                        self.utterance_buf.clear();
-                        self.utterance_buf.extend_from_slice(&self.barge_in_preroll);
-                        self.utterance_active = true;
-                        self.trailing_silence_ms = 0;
-                    }
+            if barge_in_eligible {
+                if in_grace {
                     self.barge_in_streak = 0;
-                    self.barge_in_preroll.clear();
-
-                    let _ = self.supervisor_tx.try_send(SupervisorMsg::BargeIn {
-                        generation: new_gen,
-                    });
+                } else if vad_speech && processed.clean_rms >= self.barge_in.min_rms {
+                    self.barge_in_streak += 1;
+                } else {
+                    self.barge_in_streak = 0;
                 }
             } else {
                 self.barge_in_streak = 0;
-                self.barge_in_preroll.clear();
             }
-            if self.awake_mode == AwakeAudioMode::Utterance {
+
+            let streak_ms = self.barge_in_streak.saturating_mul(10);
+            let speaking_ms = self.speaking_frames.saturating_mul(10);
+            let echo_tail_ms = self.echo_tail_remaining.saturating_mul(10);
+
+            if barge_in_eligible && self.barge_in_streak >= self.barge_in.hold_frames() {
+                // Instantaneous (<20 ms) barge-in flush + cancel!
+                let flush_start = Instant::now();
+                let new_gen = self.duplex.flush();
+                self.tts_playback_gen = None;
+                self.active_cancel.cancel_current();
+                let flush_us = flush_start.elapsed().as_micros();
+
+                self.log_playback_telemetry(
+                    "barge_in_triggered",
+                    processed,
+                    vad_speech,
+                    vad_prob,
+                    in_grace,
+                    streak_ms,
+                    speaking_ms,
+                    echo_tail_ms,
+                );
+                tracing::info!(
+                    generation = new_gen,
+                    flush_us,
+                    streak_ms,
+                    clean_rms = format_args!("{:.4}", processed.clean_rms),
+                    erle_db =
+                        format_args!("{:.2}", processed.metrics.echo_return_loss_enhancement_db),
+                    "barge-in detected; playback flushed"
+                );
+
+                self.turn_phase = TurnPhase::Listening;
+                let mut preroll = std::mem::take(&mut self.barge_in_preroll);
+                self.reset_playback_guard();
+
+                let _ = self.supervisor_tx.try_send(SupervisorMsg::BargeIn {
+                    generation: new_gen,
+                });
+
+                match self.awake_mode {
+                    AwakeAudioMode::ContinuousStream => {
+                        // Drop any partial silence batch and flush pre-rolled user speech
+                        // immediately so xAI receives the interrupting utterance from onset.
+                        self.stream_batch.clear();
+                        while let Some(frame) = preroll.pop_front() {
+                            self.forward_continuous_stream_frame(&frame);
+                        }
+                    }
+                    AwakeAudioMode::Utterance => {
+                        self.utterance_buf.clear();
+                        while let Some(frame) = preroll.pop_front() {
+                            self.utterance_buf.extend_from_slice(&frame);
+                        }
+                        self.utterance_active = true;
+                        self.trailing_silence_ms = 0;
+                    }
+                }
                 return;
             }
+
+            if self.playback_telemetry_ticks % PLAYBACK_TELEMETRY_INTERVAL_FRAMES == 0 {
+                self.log_playback_telemetry(
+                    "guard_tick",
+                    processed,
+                    vad_speech,
+                    vad_prob,
+                    in_grace,
+                    streak_ms,
+                    speaking_ms,
+                    echo_tail_ms,
+                );
+            }
+            self.playback_telemetry_ticks = self.playback_telemetry_ticks.wrapping_add(1);
+
+            // While guarded and barge-in has not fired, send zeroed silence to S2S
+            // uplink instead of residual speaker echo, and never feed utterance_buf.
+            if self.awake_mode == AwakeAudioMode::ContinuousStream {
+                self.forward_continuous_stream_frame(&[0.0_f32; FRAME_SAMPLES]);
+            }
+            return;
         }
 
         // 3. Continuous S2S streaming mode: batch 20 ms AEC-cleaned frames and try_send

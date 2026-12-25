@@ -8,9 +8,19 @@ use aec3::api::config::EchoCanceller3Config;
 use aec3::api::control::EchoControl;
 use aec3::audio_processing::aec3::echo_canceller3::EchoCanceller3;
 use aec3::audio_processing::audio_buffer::AudioBuffer;
+use aec3::audio_processing::high_pass_filter::HighPassFilter;
 use aec3::audio_processing::stream_config::StreamConfig;
 
-use crate::{AudioDuplex, CapturedFrame, FRAME_SAMPLES, SAMPLE_RATE_HZ};
+use crate::{AudioDuplex, CapturedFrame, FRAME_SAMPLES, SAMPLE_RATE_HZ, rms_level_f32};
+
+/// Maximum render backlog frames kept before dropping stale overflow frames.
+const MAX_RENDER_BACKLOG_FRAMES: usize = 6;
+
+/// Maximum far-end reference frames fed into `analyze_render` per capture tick.
+const MAX_RENDER_FRAMES_PER_CAPTURE_TICK: usize = 2;
+
+/// Minimum change in live OS stream delay (ms) before updating AEC3's delay hint.
+const AUTO_DELAY_UPDATE_HYSTERESIS_MS: i32 = 10;
 
 /// Diagnostic metrics reported by [`EchoCanceller`] after processing a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -23,11 +33,21 @@ pub struct AecMetrics {
     pub delay_ms: i32,
     /// Whether AEC3 is actively processing and modifying the capture signal.
     pub active_processing: bool,
+    /// Minimum consecutive render calls between capture calls.
+    pub render_jitter_min: i32,
+    /// Maximum consecutive render calls between capture calls.
+    pub render_jitter_max: i32,
+    /// Minimum consecutive capture calls between render calls.
+    pub capture_jitter_min: i32,
+    /// Maximum consecutive capture calls between render calls.
+    pub capture_jitter_max: i32,
 }
 
 /// Pure-Rust WebRTC AEC3 wrapper operating on canonical 16 kHz mono 10 ms frames.
 pub struct EchoCanceller {
     aec: EchoCanceller3,
+    hpf: HighPassFilter,
+    hpf_scratch: Vec<Vec<f32>>,
     stream_config: StreamConfig,
     render_buf: AudioBuffer,
     capture_buf: AudioBuffer,
@@ -70,14 +90,25 @@ impl EchoCanceller {
         let render_buf = AudioBuffer::from_sample_rates(rate, 1, rate, 1, rate);
         let capture_buf = AudioBuffer::from_sample_rates(rate, 1, rate, 1, rate);
         let aec = build_aec3(initial_delay_ms);
+        #[allow(clippy::cast_possible_wrap, reason = "16_000 Hz fits cleanly in i32")]
+        let hpf = HighPassFilter::new(SAMPLE_RATE_HZ as i32, 1);
+        let hpf_scratch = vec![vec![0.0_f32; FRAME_SAMPLES]];
 
         Self {
             aec,
+            hpf,
+            hpf_scratch,
             stream_config,
             render_buf,
             capture_buf,
             initial_delay_ms,
         }
+    }
+
+    /// Configured external delay hint in milliseconds, if set.
+    #[must_use]
+    pub const fn initial_delay_ms(&self) -> Option<i32> {
+        self.initial_delay_ms
     }
 
     /// Update the external render-to-capture audio buffer delay estimate in ms.
@@ -102,7 +133,11 @@ impl EchoCanceller {
         near_end: &[f32; FRAME_SAMPLES],
         out: &mut [f32; FRAME_SAMPLES],
     ) -> AecMetrics {
-        let input = [near_end.as_slice()];
+        // Apply WebRTC 16 kHz DC/sub-sonic high-pass filter using pre-allocated scratch.
+        self.hpf_scratch[0].copy_from_slice(near_end);
+        self.hpf.process(&mut self.hpf_scratch);
+
+        let input = [self.hpf_scratch[0].as_slice()];
         self.capture_buf.copy_from(&input, &self.stream_config);
         self.aec.analyze_capture(&mut self.capture_buf);
         self.aec.process_capture(&mut self.capture_buf, false);
@@ -117,6 +152,10 @@ impl EchoCanceller {
             echo_return_loss_enhancement_db: raw.echo_return_loss_enhancement,
             delay_ms: raw.delay_ms,
             active_processing: self.aec.active_processing(),
+            render_jitter_min: raw.render_jitter_min,
+            render_jitter_max: raw.render_jitter_max,
+            capture_jitter_min: raw.capture_jitter_min,
+            capture_jitter_max: raw.capture_jitter_max,
         }
     }
 
@@ -128,20 +167,20 @@ impl EchoCanceller {
             "resetting AEC3 state"
         );
         self.aec = build_aec3(self.initial_delay_ms);
+        self.hpf.reset();
+        self.hpf_scratch[0].fill(0.0);
         self.render_buf.channel_mut(0).fill(0.0);
         self.capture_buf.channel_mut(0).fill(0.0);
     }
 }
 
 fn build_aec3(initial_delay_ms: Option<i32>) -> EchoCanceller3 {
+    let mut cfg = EchoCanceller3Config::default();
+    cfg.echo_removal_control.has_clock_drift = true;
+    cfg.filter.high_pass_filter_echo_reference = true;
+
     #[allow(clippy::cast_possible_wrap, reason = "16_000 Hz fits cleanly in i32")]
-    let mut aec = EchoCanceller3::with_multichannel_config(
-        EchoCanceller3Config::default(),
-        None,
-        SAMPLE_RATE_HZ as i32,
-        1,
-        1,
-    );
+    let mut aec = EchoCanceller3::with_multichannel_config(cfg, None, SAMPLE_RATE_HZ as i32, 1, 1);
     if let Some(delay_ms) = initial_delay_ms {
         aec.set_audio_buffer_delay(delay_ms);
     }
@@ -155,26 +194,40 @@ pub struct ProcessedFrame {
     pub frame: CapturedFrame,
     /// Snapshot of AEC3 metrics after processing this frame.
     pub metrics: AecMetrics,
-    /// Number of far-end reference frames drained before this capture frame.
+    /// Number of far-end reference frames fed before this capture frame.
     pub render_frames_fed: usize,
+    /// RMS amplitude of the raw microphone capture frame before AEC3.
+    pub raw_capture_rms: f32,
+    /// RMS amplitude of the far-end render reference frame fed alongside this tick (`0.0` if none).
+    pub render_ref_rms: f32,
+    /// RMS amplitude of the echo-cancelled output frame.
+    pub clean_rms: f32,
 }
 
-/// Full-duplex DSP front-end combining capture polling, far-end AEC reference
-/// draining, and [`EchoCanceller`] processing in a single call.
+/// Full-duplex DSP front-end combining capture polling, capture-paced far-end
+/// AEC reference feeding, and [`EchoCanceller`] processing in a single call.
 #[derive(Debug, Default)]
 pub struct FullDuplexProcessor {
     aec: EchoCanceller,
+    manual_delay_override: bool,
+    last_auto_delay_ms: Option<i32>,
 }
 
 impl FullDuplexProcessor {
     /// Construct a processor wrapping an [`EchoCanceller`].
     #[must_use]
     pub const fn new(aec: EchoCanceller) -> Self {
-        Self { aec }
+        let manual_delay_override = aec.initial_delay_ms.is_some();
+        Self {
+            aec,
+            manual_delay_override,
+            last_auto_delay_ms: None,
+        }
     }
 
-    /// Drain all pending far-end reference frames from `duplex` into AEC3,
-    /// then pull and echo-cancel the next capture frame if available.
+    /// Poll the next capture frame FIRST, then feed far-end reference audio
+    /// paced 1:1 with capture (never draining `render_ref` when no capture frame
+    /// is ready), and return the echo-cancelled [`ProcessedFrame`].
     ///
     /// # Errors
     ///
@@ -183,31 +236,79 @@ impl FullDuplexProcessor {
         &mut self,
         duplex: &mut D,
     ) -> Result<Option<ProcessedFrame>, D::Error> {
-        let mut render_frames_fed = 0usize;
-        while let Some(far_end) = duplex.poll_render_reference() {
-            self.aec.feed_render_frame(&far_end);
-            render_frames_fed += 1;
-        }
-
+        // Pull capture FIRST so we never starve or burst-drain render_ref when idle.
         let Some(captured) = duplex.poll_capture_frame()? else {
             return Ok(None);
         };
 
+        // Seed or update AEC3 delay hint from live OS stream timestamps unless overridden.
+        if !self.manual_delay_override {
+            if let Some(delay_ms) = duplex.estimated_delay_ms() {
+                if delay_ms > 0 {
+                    let should_update = self.last_auto_delay_ms.is_none_or(|prev| {
+                        (delay_ms - prev).abs() >= AUTO_DELAY_UPDATE_HYSTERESIS_MS
+                    });
+                    if should_update {
+                        self.aec.set_delay_ms(delay_ms);
+                        self.last_auto_delay_ms = Some(delay_ms);
+                    }
+                }
+            }
+        }
+
+        // Keep render feeding strictly paced 1:1 with capture. Compare render queue depth
+        // against remaining capture queue depth so bursts where BOTH queues buffered frames
+        // together stay 1:1 without dropping needed reference frames; only drop stale excess
+        // if render ran ahead of capture by more than MAX_RENDER_BACKLOG_FRAMES.
+        let buffered_render = duplex.buffered_render_frames();
+        let expected_render = duplex.buffered_capture_frames().saturating_add(1);
+        let max_allowed_render = expected_render.saturating_add(MAX_RENDER_BACKLOG_FRAMES);
+        let target_feed = if buffered_render > max_allowed_render {
+            let excess = buffered_render - max_allowed_render;
+            for _ in 0..excess {
+                if duplex.poll_render_reference().is_none() {
+                    break;
+                }
+            }
+            MAX_RENDER_FRAMES_PER_CAPTURE_TICK
+        } else {
+            1
+        };
+
+        let mut render_frames_fed = 0usize;
+        let mut render_ref_rms = 0.0_f32;
+        for _ in 0..target_feed {
+            let Some(far_end) = duplex.poll_render_reference() else {
+                break;
+            };
+            render_ref_rms = render_ref_rms.max(rms_level_f32(&far_end));
+            self.aec.feed_render_frame(&far_end);
+            render_frames_fed += 1;
+        }
+
+        let raw_capture_rms = rms_level_f32(&captured.samples);
         let mut clean = [0.0_f32; FRAME_SAMPLES];
         let metrics = self
             .aec
             .process_capture_frame(&captured.samples, &mut clean);
+        let clean_rms = rms_level_f32(&clean);
 
         Ok(Some(ProcessedFrame {
             frame: CapturedFrame::new(captured.sequence, captured.timestamp_us, clean),
             metrics,
             render_frames_fed,
+            raw_capture_rms,
+            render_ref_rms,
+            clean_rms,
         }))
     }
 
     /// Reset internal AEC3 adaptive filter state.
     pub fn reset(&mut self) {
         self.aec.reset();
+        if !self.manual_delay_override {
+            self.last_auto_delay_ms = None;
+        }
     }
 
     /// Borrow the inner [`EchoCanceller`].
@@ -226,8 +327,8 @@ impl FullDuplexProcessor {
 mod tests {
     use std::collections::VecDeque;
 
-    use super::EchoCanceller;
-    use crate::{FRAME_SAMPLES, rms_level_f32};
+    use super::{EchoCanceller, FullDuplexProcessor};
+    use crate::{AudioDuplex, AudioPlayback, FRAME_SAMPLES, MockAudioDuplex, rms_level_f32};
 
     /// Deterministic xorshift64 PRNG -> colored speech-like noise (one-pole LPF).
     fn generate_colored_speech_like_signal(num_samples: usize) -> Vec<f32> {
@@ -368,6 +469,161 @@ mod tests {
         assert!(
             barge_rms > quiet_rms * 3.0 && barge_rms > 0.08,
             "barge-in near-end voice was over-suppressed: quiet_rms={quiet_rms:.4}, barge_rms={barge_rms:.4}"
+        );
+    }
+
+    #[test]
+    fn processor_does_not_drain_render_ref_when_no_capture_frame_ready() {
+        let mut duplex = MockAudioDuplex::new();
+        AudioDuplex::start(&mut duplex).expect("start");
+        let gen0 = duplex.generation();
+        duplex
+            .enqueue_16k(&[0.25_f32; FRAME_SAMPLES * 4], gen0)
+            .expect("enqueue");
+        for _ in 0..4 {
+            let _ = duplex.step_render_frame();
+        }
+        assert_eq!(duplex.buffered_render_frames(), 4);
+
+        let mut processor = FullDuplexProcessor::new(EchoCanceller::new());
+        // No capture frame injected -> process_next MUST return None without touching render_ref.
+        assert!(processor.process_next(&mut duplex).expect("poll").is_none());
+        assert_eq!(
+            duplex.buffered_render_frames(),
+            4,
+            "render_ref must remain intact when capture queue is empty"
+        );
+    }
+
+    #[test]
+    fn processor_paces_render_ref_one_to_one_and_bounds_backlog_overflow() {
+        let mut duplex = MockAudioDuplex::new();
+        AudioDuplex::start(&mut duplex).expect("start");
+        let gen0 = duplex.generation();
+
+        // Buffer 5 render frames (<= 6 backlog cap) with distinct amplitudes.
+        for i in 1..=5_u8 {
+            let amp = f32::from(i) * 0.1;
+            duplex
+                .enqueue_16k(&[amp; FRAME_SAMPLES], gen0)
+                .expect("enqueue");
+            let _ = duplex.step_render_frame();
+        }
+        assert_eq!(duplex.buffered_render_frames(), 5);
+
+        let mut processor = FullDuplexProcessor::new(EchoCanceller::new());
+        for expected_idx in 1..=5_u8 {
+            assert!(duplex.inject_capture_frame(&[0.05_f32; FRAME_SAMPLES]));
+            let processed = processor
+                .process_next(&mut duplex)
+                .expect("process")
+                .expect("frame");
+            assert_eq!(
+                processed.render_frames_fed, 1,
+                "must feed exactly 1 render frame per capture tick"
+            );
+            let expected_rms = f32::from(expected_idx) * 0.1;
+            assert!(
+                (processed.render_ref_rms - expected_rms).abs() < 1e-4,
+                "tick {expected_idx}: got render_ref_rms={}, want {expected_rms}",
+                processed.render_ref_rms
+            );
+        }
+        assert_eq!(duplex.buffered_render_frames(), 0);
+
+        // If BOTH capture and render buffer 10 frames together (e.g. brief DSP stall),
+        // render is NOT ahead of capture, so all 10 pairs process strictly 1:1 with zero drops.
+        duplex
+            .enqueue_16k(&[0.25_f32; FRAME_SAMPLES * 10], gen0)
+            .expect("enqueue paired burst");
+        for _ in 0..10 {
+            let _ = duplex.step_render_frame();
+            assert!(duplex.inject_capture_frame(&[0.05_f32; FRAME_SAMPLES]));
+        }
+        for _ in 0..10 {
+            let paired = processor
+                .process_next(&mut duplex)
+                .expect("paired process")
+                .expect("paired frame");
+            assert_eq!(paired.render_frames_fed, 1);
+        }
+        assert_eq!(duplex.buffered_render_frames(), 0);
+
+        // Now simulate a 20-frame render overflow burst (20 render vs 1 capture):
+        // must NOT dump 20 frames into analyze_render!
+        duplex
+            .enqueue_16k(&[0.3_f32; FRAME_SAMPLES * 20], gen0)
+            .expect("enqueue burst");
+        for _ in 0..20 {
+            let _ = duplex.step_render_frame();
+        }
+        assert_eq!(duplex.buffered_render_frames(), 20);
+        assert!(duplex.inject_capture_frame(&[0.05_f32; FRAME_SAMPLES]));
+        let overflow_tick = processor
+            .process_next(&mut duplex)
+            .expect("overflow process")
+            .expect("frame");
+        assert!(
+            overflow_tick.render_frames_fed <= 2,
+            "must never dump burst into analyze_render (fed {})",
+            overflow_tick.render_frames_fed
+        );
+        assert!(
+            duplex.buffered_render_frames() <= 6,
+            "stale render backlog must be bounded"
+        );
+    }
+
+    #[test]
+    fn aec3_with_clock_drift_and_hpf_achieves_positive_erle_and_auto_delay() {
+        const TOTAL_FRAMES: usize = 240;
+        const DELAY_SAMPLES: usize = 480; // 30 ms acoustic delay at 16 kHz
+        const ECHO_GAIN: f32 = 0.5;
+
+        let far_end = generate_colored_speech_like_signal(TOTAL_FRAMES * FRAME_SAMPLES);
+        let mut delay_line: VecDeque<f32> = VecDeque::from(vec![0.0_f32; DELAY_SAMPLES]);
+
+        let mut duplex = MockAudioDuplex::new();
+        AudioDuplex::start(&mut duplex).expect("start");
+        duplex.set_simulated_delays_ms(Some(12), Some(18)); // 30 ms combined delay
+        let gen0 = duplex.generation();
+
+        let mut processor = FullDuplexProcessor::new(EchoCanceller::new());
+        let mut max_erle_db = f64::NEG_INFINITY;
+        let mut last_metrics = None;
+
+        for frame_idx in 0..TOTAL_FRAMES {
+            let offset = frame_idx * FRAME_SAMPLES;
+            let mut render_frame = [0.0_f32; FRAME_SAMPLES];
+            render_frame.copy_from_slice(&far_end[offset..offset + FRAME_SAMPLES]);
+
+            let mut near_end = [0.0_f32; FRAME_SAMPLES];
+            for (dst, &r) in near_end.iter_mut().zip(render_frame.iter()) {
+                delay_line.push_back(r);
+                let delayed = delay_line.pop_front().unwrap_or(0.0);
+                // Add small DC offset to exercise the persistent HighPassFilter.
+                *dst = (delayed * ECHO_GAIN + 0.04).clamp(-1.0, 1.0);
+            }
+
+            duplex.enqueue_16k(&render_frame, gen0).expect("enqueue");
+            let _ = duplex.step_render_frame();
+            assert!(duplex.inject_capture_frame(&near_end));
+
+            let processed = processor
+                .process_next(&mut duplex)
+                .expect("process")
+                .expect("frame");
+            assert_eq!(processed.render_frames_fed, 1);
+            if frame_idx >= 120 {
+                max_erle_db = max_erle_db.max(processed.metrics.echo_return_loss_enhancement_db);
+                last_metrics = Some(processed.metrics);
+            }
+        }
+
+        assert_eq!(processor.aec().initial_delay_ms(), Some(30));
+        assert!(
+            max_erle_db > 3.0,
+            "expected positive ERLE with clock_drift + HPF, got {max_erle_db:.2} dB (last={last_metrics:?})"
         );
     }
 }

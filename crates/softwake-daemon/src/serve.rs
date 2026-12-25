@@ -27,7 +27,9 @@ use softwake_wake::{
     EnergyFallbackVad, NullDetector, SleepGate, VadEngine, WakeDetector, softwake_data_dir,
 };
 
+use crate::audio_loop::BargeInConfig;
 use crate::doctor::{find_on_path, llama_server_binary_name};
+use crate::s2s_bridge::LiveS2sProvider;
 use crate::setup::{DEFAULT_LLM_URL, detect_installed_gguf};
 use crate::supervisor::{ActorDaemon, DaemonHandle, SupervisorConfig};
 use crate::worker::{BoxLlm, BoxStt, BoxTts, LocalEngineAdapter, MissingStt, SilentTts};
@@ -75,6 +77,8 @@ pub struct ServeOptions {
     pub backend: VoiceBackend,
     /// Configured xAI S2S voice name (`eve`, `ara`, `leo`, `rex`, `sal`).
     pub xai_voice: String,
+    /// Playback barge-in gating, echo tail, and optional manual AEC3 delay config.
+    pub barge_in: BargeInConfig,
 }
 
 impl ServeOptions {
@@ -103,6 +107,7 @@ impl ServeOptions {
             mock_voice: false,
             backend: VoiceBackend::Local,
             xai_voice: XAI_S2S_DEFAULT_VOICE.to_owned(),
+            barge_in: BargeInConfig::default(),
         }
     }
 }
@@ -323,6 +328,22 @@ impl AudioDuplex for BoxAudioDuplex {
     fn dropped_render_frames(&self) -> u64 {
         self.0.dropped_render_frames()
     }
+
+    fn estimated_delay_ms(&self) -> Option<i32> {
+        self.0.estimated_delay_ms()
+    }
+
+    fn ring_drop_counts(&self) -> (u64, u64, u64) {
+        self.0.ring_drop_counts()
+    }
+
+    fn buffered_render_frames(&self) -> usize {
+        self.0.buffered_render_frames()
+    }
+
+    fn buffered_capture_frames(&self) -> usize {
+        self.0.buffered_capture_frames()
+    }
 }
 
 struct BoxVad(Box<dyn VadEngine + Send>);
@@ -368,6 +389,8 @@ impl TurnDetector for BoxTurnDetector {
 fn build_production_daemon(options: &ServeOptions) -> ActorDaemon {
     let (duplex, playback_ctrl, audio_label) = open_audio_backend(options.mock_audio);
     let (vad, vad_label) = build_vad(&options.data_dir);
+    let (barge_in_vad, barge_in_vad_label) =
+        build_barge_in_vad(&options.data_dir, &options.barge_in);
     let (wake, kws_label) = build_wake_detector(&options.data_dir);
     let sleep_gate = SleepGate::new(vad, wake);
     let (turn_detector, turn_label) = build_turn_detector(&options.data_dir);
@@ -380,6 +403,12 @@ fn build_production_daemon(options: &ServeOptions) -> ActorDaemon {
         xai_voice = %options.xai_voice,
         audio = %audio_label,
         vad = %vad_label,
+        barge_in_vad = %barge_in_vad_label,
+        barge_in_enabled = options.barge_in.enabled,
+        barge_in_ms = options.barge_in.hold_ms,
+        barge_in_rms = options.barge_in.min_rms,
+        barge_in_threshold = options.barge_in.vad_threshold,
+        aec_delay_ms = ?options.barge_in.aec_delay_ms,
         kws = %kws_label,
         turn = %turn_label,
         stt = %stt_label,
@@ -399,15 +428,18 @@ fn build_production_daemon(options: &ServeOptions) -> ActorDaemon {
         xai_voice: options.xai_voice.clone(),
         xai_speed: XAI_S2S_DEFAULT_SPEED,
         xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
+        barge_in: options.barge_in.clone(),
     };
 
-    ActorDaemon::spawn(
+    ActorDaemon::spawn_with_options(
         sup_cfg,
         duplex,
         playback_ctrl,
         sleep_gate,
         turn_detector,
         engine,
+        barge_in_vad,
+        Arc::new(LiveS2sProvider::default()),
     )
 }
 
@@ -461,6 +493,52 @@ fn build_vad(data_dir: &Path) -> (BoxVad, &'static str) {
         BoxVad(Box::new(EnergyFallbackVad::default())),
         "energy-fallback",
     )
+}
+
+fn build_barge_in_vad(
+    data_dir: &Path,
+    barge_in: &BargeInConfig,
+) -> (Option<Box<dyn VadEngine + Send>>, &'static str) {
+    if !barge_in.enabled {
+        return (None, "disabled");
+    }
+    #[cfg(feature = "sherpa-local")]
+    {
+        let vad_path = softwake_wake::SILERO_VAD_MODEL
+            .install_dir(data_dir)
+            .join("silero_vad.onnx");
+        if vad_path.is_file() {
+            // SileroVadConfig validates threshold strictly inside (0.0, 1.0).
+            let threshold = barge_in.vad_threshold.clamp(0.05, 0.99);
+            let cfg = softwake_wake::SileroVadConfig {
+                model_path: vad_path.clone(),
+                threshold,
+                min_silence_duration: 0.08,
+                min_speech_duration: 0.06,
+                ..softwake_wake::SileroVadConfig::default()
+            };
+            match softwake_wake::SherpaSileroVad::new(cfg) {
+                Ok(vad) => {
+                    tracing::info!(
+                        path = %vad_path.display(),
+                        threshold,
+                        min_silence_s = 0.08,
+                        min_speech_s = 0.06,
+                        "loaded dedicated playback barge-in Silero VAD v5"
+                    );
+                    return (Some(Box::new(vad)), "silero-barge-in");
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "dedicated barge-in Silero VAD init failed; falling back to primary VAD"
+                    );
+                }
+            }
+        }
+    }
+    let _ = data_dir;
+    (None, "primary-fallback")
 }
 
 fn build_wake_detector(data_dir: &Path) -> (BoxWake, &'static str) {
@@ -705,6 +783,7 @@ mod tests {
     use softwake_wake::{EnergyFallbackVad, NullDetector, SleepGate};
 
     use super::serve_until_stopped;
+    use crate::audio_loop::BargeInConfig;
     use crate::supervisor::{ActorDaemon, SupervisorConfig};
     use crate::worker::LocalEngineAdapter;
 
@@ -765,6 +844,7 @@ mod tests {
                 xai_voice: softwake_voice::XAI_S2S_DEFAULT_VOICE.to_owned(),
                 xai_speed: softwake_voice::XAI_S2S_DEFAULT_SPEED,
                 xai_model: softwake_voice::XAI_S2S_MODEL_DEFAULT.to_owned(),
+                barge_in: BargeInConfig::default(),
             },
             duplex,
             playback_ctrl,

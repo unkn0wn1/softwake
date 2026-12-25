@@ -118,6 +118,10 @@ softwaked logout xai
 # Start directly in xAI S2S mode with verbose logs and chosen voice (eve|ara|rex|sal|leo)
 softwaked serve --verbose --backend xai-s2s --xai-voice eve
 
+# Tune AEC3 / playback barge-in gating (or disable barge-in while keeping KWS sleep active)
+softwaked serve --backend xai-s2s --barge-in-ms 300 --barge-in-rms 0.03 --barge-in-threshold 0.75 --aec-delay-ms 40
+softwaked serve --backend xai-s2s --no-barge-in
+
 # Switch backends live via CLI (or from the Controls window)
 softwaked ctl backend xai-s2s --voice ara
 softwaked ctl backend local

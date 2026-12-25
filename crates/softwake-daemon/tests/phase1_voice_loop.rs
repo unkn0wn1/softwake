@@ -33,7 +33,8 @@ use softwake_audio::{
     PlaybackControl,
 };
 use softwake_daemon::{
-    ActorDaemon, LocalEngineAdapter, S2sProvider, SupervisorConfig, serve_with_handle,
+    ActorDaemon, BargeInConfig, LocalEngineAdapter, S2sProvider, SupervisorConfig,
+    serve_with_handle,
 };
 use softwake_ipc::{
     CallError, Client, Command, DaemonEvent, IpcError, Listener, ServerMessage, TurnPhase,
@@ -103,6 +104,13 @@ impl AudioSpy {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .inject_capture_frame(samples)
+    }
+
+    fn step_render_frame(&self) -> [f32; FRAME_SAMPLES] {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .step_render_frame()
     }
 
     fn drain_playback(&self) -> Vec<f32> {
@@ -333,6 +341,34 @@ impl AudioDuplex for BridgedMockDuplex {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .dropped_render_frames()
+    }
+
+    fn estimated_delay_ms(&self) -> Option<i32> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .estimated_delay_ms()
+    }
+
+    fn ring_drop_counts(&self) -> (u64, u64, u64) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ring_drop_counts()
+    }
+
+    fn buffered_render_frames(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .buffered_render_frames()
+    }
+
+    fn buffered_capture_frames(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .buffered_capture_frames()
     }
 }
 
@@ -601,6 +637,7 @@ fn phase1_full_voice_loop_sleep_wake_duplex_barge_in_sleep_hibernate() {
         xai_voice: XAI_S2S_DEFAULT_VOICE.to_owned(),
         xai_speed: XAI_S2S_DEFAULT_SPEED,
         xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
+        barge_in: BargeInConfig::for_unit_tests(),
     };
 
     let daemon = ActorDaemon::spawn(
@@ -941,6 +978,7 @@ fn ipc_text_turn_setup_status_and_fail_closed_soul() {
         xai_voice: XAI_S2S_DEFAULT_VOICE.to_owned(),
         xai_speed: XAI_S2S_DEFAULT_SPEED,
         xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
+        barge_in: BargeInConfig::default(),
     };
     let daemon = ActorDaemon::spawn(
         sup_cfg,
@@ -1171,6 +1209,7 @@ fn phase15_xai_s2s_e2e_sleep_gate_stream_resample_aec_barge_in_and_sync_close() 
         xai_voice: XAI_S2S_DEFAULT_VOICE.to_owned(),
         xai_speed: XAI_S2S_DEFAULT_SPEED,
         xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
+        barge_in: BargeInConfig::for_unit_tests(),
     };
 
     let daemon = ActorDaemon::spawn_with_s2s(
@@ -1501,4 +1540,543 @@ fn phase15_xai_s2s_e2e_sleep_gate_stream_resample_aec_barge_in_and_sync_close() 
     let _ = connect_stream(&ws.socket);
     ipc_thread.join().expect("ipc join");
     daemon.shutdown();
+}
+
+/// Synthesize one 10 ms 16 kHz voiced multi-harmonic speech waveform (220 + 660 + 1320 Hz)
+/// with RMS ~= `amplitude * 0.707`, passing cleanly through AEC3's capture high-pass filter
+/// and double-talk nearend detector.
+fn ac_speech_frame(frame_idx: usize, amplitude: f32) -> [f32; FRAME_SAMPLES] {
+    // Weights normalized so sum(w^2) = 1.0 => RMS ~= amplitude / sqrt(2).
+    const W1: f32 = 0.70;
+    const W2: f32 = 0.55;
+    const W3: f32 = 0.455_521_7;
+    let mut out = [0.0_f32; FRAME_SAMPLES];
+    let base = frame_idx * FRAME_SAMPLES;
+    for (i, slot) in out.iter_mut().enumerate() {
+        #[allow(clippy::cast_precision_loss, reason = "deterministic test waveform")]
+        let t = ((base + i) as f32) / 16_000.0;
+        let s = W1 * (2.0 * std::f32::consts::PI * 220.0 * t).sin()
+            + W2 * (2.0 * std::f32::consts::PI * 660.0 * t).sin()
+            + W3 * (2.0 * std::f32::consts::PI * 1_320.0 * t).sin();
+        *slot = (amplitude * s).clamp(-1.0, 1.0);
+    }
+    out
+}
+
+/// Extract the `audio` base64 payload from every `input_audio_buffer.append` JSON message.
+fn extract_append_audio_payloads(messages: &[String]) -> Vec<String> {
+    messages
+        .iter()
+        .filter_map(|msg| {
+            let v: serde_json::Value = serde_json::from_str(msg).ok()?;
+            if v.get("type")?.as_str()? == "input_audio_buffer.append" {
+                Some(v.get("audio")?.as_str()?.to_owned())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Helper to boot an S2S test daemon with a custom [`BargeInConfig`] and wake it cleanly.
+struct S2sTestHarness {
+    ws: TempWorkspace,
+    daemon: ActorDaemon,
+    handle: softwake_daemon::DaemonHandle,
+    stop_ipc: Arc<AtomicBool>,
+    ipc_thread: Option<thread::JoinHandle<()>>,
+    ctl: Client,
+    sub: Client,
+    audio_spy: AudioSpy,
+    vad: ScriptedVad,
+    wake: ScriptedWake,
+    hub: MockS2sHub,
+}
+
+impl S2sTestHarness {
+    fn boot_awake(tag: &str, barge_in: BargeInConfig) -> Self {
+        let ws = TempWorkspace::new(tag);
+        let (duplex, playback_ctrl, audio_spy) = BridgedMockDuplex::new();
+        let vad = ScriptedVad::default();
+        let wake = ScriptedWake::default();
+        let sleep_gate = SleepGate::with_config(
+            vad.clone(),
+            wake.clone(),
+            SleepGateConfig {
+                pre_roll_frames: 2,
+                hangover_frames: 10,
+            },
+        );
+        let local_engine = LocalEngineAdapter::new(
+            MockStt::with_fixed("unused"),
+            softwake_voice::MockLlm::with_fixed_deltas(["unused"]),
+            MockTts::new(1, FRAME_SAMPLES),
+        );
+        let hub = MockS2sHub::default();
+        let provider = Arc::new(MockS2sProvider { hub: hub.clone() });
+
+        let sup_cfg = SupervisorConfig {
+            soul_dir: SoulDir::new(ws.soul.clone()),
+            data_dir: ws.data.clone(),
+            llm_endpoint: "http://127.0.0.1:8080".to_owned(),
+            cooldowns: CooldownConfig::default(),
+            backend: VoiceBackend::XaiS2s,
+            xai_voice: XAI_S2S_DEFAULT_VOICE.to_owned(),
+            xai_speed: XAI_S2S_DEFAULT_SPEED,
+            xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
+            barge_in,
+        };
+
+        let daemon = ActorDaemon::spawn_with_s2s(
+            sup_cfg,
+            duplex,
+            playback_ctrl,
+            sleep_gate,
+            VadSilenceTurnDetector::default(),
+            local_engine,
+            provider,
+        );
+        let handle = daemon.handle();
+
+        let listener = Listener::bind(&ws.socket).expect("bind test socket");
+        let stop_ipc = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_ipc);
+        let handle_bg = handle.clone();
+        let ipc_thread = thread::spawn(move || {
+            let _ = serve_with_handle(&listener, &handle_bg, &stop_bg);
+        });
+
+        let mut ctl = Client::connect(&ws.socket).expect("connect ctl");
+        let mut sub = Client::connect(&ws.socket).expect("connect sub");
+        sub.subscribe_events().expect("subscribe");
+
+        // Wake via UI so S2S connects cleanly and drain the wake earcon.
+        ctl.call(Command::WakeFromUi).expect("wake");
+        let _ = read_events_until(&mut sub, Duration::from_secs(3), |ev| {
+            matches!(
+                ev,
+                DaemonEvent::StateChanged {
+                    state: VoiceState::Awake,
+                    ..
+                }
+            )
+        });
+        audio_spy.wait_earcon(Earcon::Wake);
+        let _ = audio_spy.drain_playback();
+        // Clear any leftover wake-earcon render_ref frames so subsequent tests
+        // step realistic 1:1 full-duplex render+capture pairs cleanly.
+        while audio_spy
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .poll_render_reference()
+            .is_some()
+        {}
+        let _ = hub.wait_sent_matching("session.update", |msg| {
+            msg.contains(r#""type":"session.update""#)
+        });
+
+        Self {
+            ws,
+            daemon,
+            handle,
+            stop_ipc,
+            ipc_thread: Some(ipc_thread),
+            ctl,
+            sub,
+            audio_spy,
+            vad,
+            wake,
+            hub,
+        }
+    }
+
+    fn start_s2s_speaking(&mut self, duration_24k_samples: usize) {
+        let pcm_24k: Vec<i16> = (0..duration_24k_samples)
+            .map(|i| {
+                #[allow(
+                    clippy::cast_precision_loss,
+                    clippy::cast_possible_truncation,
+                    reason = "synthetic test tone"
+                )]
+                let s = ((2.0 * std::f32::consts::PI * 330.0 * (i as f32) / 24_000.0).sin()
+                    * 10_000.0) as i16;
+                s
+            })
+            .collect();
+        self.hub.push_server_pcm24k_delta(&pcm_24k);
+
+        let _ = read_events_until(&mut self.sub, Duration::from_secs(3), |ev| {
+            matches!(
+                ev,
+                DaemonEvent::TurnPhaseChanged {
+                    phase: TurnPhase::Speaking
+                }
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !self.audio_spy.is_playing() {
+            assert!(Instant::now() < deadline, "S2S playback did not start");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn shutdown(mut self) {
+        drop(self.sub);
+        drop(self.ctl);
+        self.stop_ipc.store(true, Ordering::Relaxed);
+        let _ = connect_stream(&self.ws.socket);
+        if let Some(t) = self.ipc_thread.take() {
+            t.join().expect("ipc join");
+        }
+        self.daemon.shutdown();
+    }
+}
+
+#[test]
+fn false_self_barge_in_blocked_and_zero_echo_leaked_with_production_defaults() {
+    let mut h = S2sTestHarness::boot_awake("false-self-barge-in", BargeInConfig::default());
+    // Push 2 seconds of 24 kHz S2S audio so playback stays active across all test phases.
+    h.start_s2s_speaking(48_000);
+
+    let flushes_before = h.audio_spy.flush_count();
+    let sent_before = h.hub.sent_snapshot().len();
+    let mut frame_idx = 0usize;
+
+    // 1. Echo blip during 500 ms onset grace (50 frames of loud AC + sticky VAD) -> ZERO barge-in!
+    let cap0 = h.audio_spy.captured_frames.load(Ordering::Acquire);
+    h.vad.push_n(true, 50);
+    for _ in 0..50 {
+        assert!(h.audio_spy.inject_frame(&ac_speech_frame(frame_idx, 0.25)));
+        frame_idx += 1;
+    }
+    h.audio_spy.wait_captured_at_least(cap0 + 50);
+    assert_eq!(
+        h.audio_spy.flush_count(),
+        flushes_before,
+        "echo during 500 ms onset grace must NOT trigger barge-in"
+    );
+    assert!(h.audio_spy.is_playing());
+
+    // 2. Low-RMS (< 0.03) residual echo with sticky VAD for 450 ms (> 300 ms hold) -> ZERO barge-in!
+    // amplitude 0.015 => RMS ~= 0.0106 < 0.03.
+    let cap1 = h.audio_spy.captured_frames.load(Ordering::Acquire);
+    h.vad.push_n(true, 45);
+    for _ in 0..45 {
+        assert!(h.audio_spy.inject_frame(&ac_speech_frame(frame_idx, 0.015)));
+        frame_idx += 1;
+    }
+    h.audio_spy.wait_captured_at_least(cap1 + 45);
+    assert_eq!(
+        h.audio_spy.flush_count(),
+        flushes_before,
+        "low-RMS residual echo (< 0.03) with sticky VAD must NOT trigger barge-in"
+    );
+    assert!(h.audio_spy.is_playing());
+
+    // 3. Brief 150 ms loud burst (< 300 ms hold) followed by 100 ms silence -> ZERO barge-in!
+    let cap2 = h.audio_spy.captured_frames.load(Ordering::Acquire);
+    h.vad.push_n(true, 15);
+    h.vad.push_n(false, 10);
+    for i in 0..25 {
+        let frame = if i < 15 {
+            ac_speech_frame(frame_idx, 0.25)
+        } else {
+            [0.0_f32; FRAME_SAMPLES]
+        };
+        assert!(h.audio_spy.inject_frame(&frame));
+        frame_idx += 1;
+    }
+    h.audio_spy.wait_captured_at_least(cap2 + 25);
+
+    // Give S2S thread a moment to flush all outbound append frames from mic_rx.
+    thread::sleep(Duration::from_millis(30));
+
+    assert_eq!(
+        h.audio_spy.flush_count(),
+        flushes_before,
+        "brief 150 ms burst must NOT trigger 300 ms barge-in"
+    );
+    assert!(h.audio_spy.is_playing());
+
+    let sent_during = &h.hub.sent_snapshot()[sent_before..];
+    assert!(
+        !sent_during
+            .iter()
+            .any(|m| m.contains(r#""type":"response.cancel""#)),
+        "no response.cancel may be sent without barge-in"
+    );
+
+    let zero_chunk_b64 = softwake_voice::encode_pcm16_base64(&[0_i16; FRAME_SAMPLES * 2]);
+    let append_payloads = extract_append_audio_payloads(sent_during);
+    assert!(
+        !append_payloads.is_empty(),
+        "S2S uplink should stream silence keepalive frames during playback guard"
+    );
+    assert!(
+        append_payloads.iter().all(|p| p == &zero_chunk_b64),
+        "ZERO residual echo may leak to stream_tx while playback guard is active"
+    );
+
+    h.shutdown();
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn real_human_barge_in_flushes_under_20ms_cancels_and_forwards_preroll() {
+    let mut h = S2sTestHarness::boot_awake("real-human-barge-in", BargeInConfig::default());
+    // Push 2 seconds of moderate-level 24 kHz S2S audio (RMS ~= 0.06), matching typical TTS level.
+    let pcm_24k: Vec<i16> = (0..48_000)
+        .map(|i| {
+            #[allow(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                reason = "synthetic test tone"
+            )]
+            let s = ((2.0 * std::f32::consts::PI * 330.0 * (i as f32) / 24_000.0).sin() * 2_800.0)
+                as i16;
+            s
+        })
+        .collect();
+    h.hub.push_server_pcm24k_delta(&pcm_24k);
+    let _ = read_events_until(&mut h.sub, Duration::from_secs(3), |ev| {
+        matches!(
+            ev,
+            DaemonEvent::TurnPhaseChanged {
+                phase: TurnPhase::Speaking
+            }
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !h.audio_spy.is_playing() {
+        assert!(Instant::now() < deadline, "S2S playback did not start");
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    let flushes_before = h.audio_spy.flush_count();
+    let mut frame_idx = 0usize;
+
+    // Pass through 500 ms onset grace (50 frames with realistic attenuated speaker echo).
+    let cap_grace = h.audio_spy.captured_frames.load(Ordering::Acquire);
+    h.vad.push_n(false, 50);
+    for _ in 0..50 {
+        let rendered = h.audio_spy.step_render_frame();
+        let mut echo = [0.0_f32; FRAME_SAMPLES];
+        for (dst, &r) in echo.iter_mut().zip(rendered.iter()) {
+            *dst = r * 0.25;
+        }
+        assert!(h.audio_spy.inject_frame(&echo));
+        frame_idx += 1;
+    }
+    h.audio_spy.wait_captured_at_least(cap_grace + 50);
+    assert!(h.audio_spy.is_playing());
+
+    let sent_before_barge = h.hub.sent_snapshot().len();
+
+    // Inject 25 frames (250 ms < 300 ms hold) of sustained near-end speech (RMS ~= 0.18 >= 0.08):
+    // must NOT flush yet!
+    let cap_25 = h.audio_spy.captured_frames.load(Ordering::Acquire);
+    h.vad.push_n(true, 25);
+    for _ in 0..25 {
+        let rendered = h.audio_spy.step_render_frame();
+        let speech = ac_speech_frame(frame_idx, 0.25);
+        let mut mixed = [0.0_f32; FRAME_SAMPLES];
+        for ((dst, &r), &u) in mixed.iter_mut().zip(rendered.iter()).zip(speech.iter()) {
+            *dst = (r * 0.25 + u).clamp(-1.0, 1.0);
+        }
+        assert!(h.audio_spy.inject_frame(&mixed));
+        frame_idx += 1;
+    }
+    h.audio_spy.wait_captured_at_least(cap_25 + 25);
+    assert!(
+        h.audio_spy.is_playing(),
+        "playback must still be active at 250 ms (< 300 ms hold)"
+    );
+    assert_eq!(h.audio_spy.flush_count(), flushes_before);
+
+    // Inject remaining frames up to 350 ms one by one and measure <20 ms flush latency on trigger!
+    let mut trigger_t0 = Instant::now();
+    for _ in 0..10 {
+        let cap_before = h.audio_spy.captured_frames.load(Ordering::Acquire);
+        h.vad.push_n(true, 1);
+        let rendered = h.audio_spy.step_render_frame();
+        let speech = ac_speech_frame(frame_idx, 0.25);
+        let mut mixed = [0.0_f32; FRAME_SAMPLES];
+        for ((dst, &r), &u) in mixed.iter_mut().zip(rendered.iter()).zip(speech.iter()) {
+            *dst = (r * 0.25 + u).clamp(-1.0, 1.0);
+        }
+        let t0 = Instant::now();
+        assert!(h.audio_spy.inject_frame(&mixed));
+        frame_idx += 1;
+        h.audio_spy.wait_captured_at_least(cap_before + 1);
+        if h.audio_spy.flush_count() > flushes_before {
+            trigger_t0 = t0;
+            break;
+        }
+    }
+
+    let barge_events = read_events_until(&mut h.sub, Duration::from_secs(3), |ev| {
+        matches!(ev, DaemonEvent::BargeIn)
+    });
+    assert!(barge_events.contains(&DaemonEvent::BargeIn));
+    assert!(h.audio_spy.flush_count() > flushes_before);
+    let flush_latency = h
+        .audio_spy
+        .last_flush_instant()
+        .expect("flush timestamp")
+        .saturating_duration_since(trigger_t0);
+    assert!(
+        flush_latency < Duration::from_millis(20),
+        "real barge-in flush exceeded 20 ms budget: {flush_latency:?}"
+    );
+    assert!(!h.audio_spy.is_playing());
+
+    // Push 4 more post-barge-in speech frames so stream_tx receives the continuation too.
+    let cap_post = h.audio_spy.captured_frames.load(Ordering::Acquire);
+    h.vad.push_n(true, 4);
+    for _ in 0..4 {
+        let _ = h.audio_spy.step_render_frame();
+        assert!(h.audio_spy.inject_frame(&ac_speech_frame(frame_idx, 0.25)));
+        frame_idx += 1;
+    }
+    h.audio_spy.wait_captured_at_least(cap_post + 4);
+
+    let _cancel = h.hub.wait_sent_matching("response.cancel", |msg| {
+        msg.contains(r#""type":"response.cancel""#)
+    });
+
+    // Verify pre-rolled AEC-cleaned user speech was forwarded to stream_tx!
+    let zero_chunk_b64 = softwake_voice::encode_pcm16_base64(&[0_i16; FRAME_SAMPLES * 2]);
+    let _non_zero_audio = h.hub.wait_sent_matching("non-zero preroll audio", |msg| {
+        serde_json::from_str::<serde_json::Value>(msg)
+            .ok()
+            .and_then(|v| {
+                if v.get("type")?.as_str()? == "input_audio_buffer.append" {
+                    Some(v.get("audio")?.as_str()? != zero_chunk_b64)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(false)
+    });
+
+    let sent_after = &h.hub.sent_snapshot()[sent_before_barge..];
+    let non_zero_count = extract_append_audio_payloads(sent_after)
+        .into_iter()
+        .filter(|p| p != &zero_chunk_b64)
+        .count();
+    // 40 pre-roll frames (= 20 chunks of 20 ms) + 5 follow-up frames -> at least 15 non-zero speech chunks.
+    assert!(
+        non_zero_count >= 15,
+        "expected pre-rolled user speech chunks forwarded on barge-in, got {non_zero_count}"
+    );
+
+    h.shutdown();
+}
+
+#[test]
+fn no_barge_in_blocks_local_and_server_interrupts_while_preserving_kws_sleep() {
+    let cfg = BargeInConfig {
+        enabled: false,
+        ..BargeInConfig::default()
+    };
+    let mut h = S2sTestHarness::boot_awake("no-barge-in", cfg);
+    h.start_s2s_speaking(48_000);
+
+    let flushes_before = h.audio_spy.flush_count();
+    let sent_before = h.hub.sent_snapshot().len();
+    let mut frame_idx = 0usize;
+
+    // 1. Sustained loud speech (1.0 s = 100 frames) during S2S playback must NOT flush playback.
+    let cap0 = h.audio_spy.captured_frames.load(Ordering::Acquire);
+    h.vad.push_n(true, 100);
+    for _ in 0..100 {
+        assert!(h.audio_spy.inject_frame(&ac_speech_frame(frame_idx, 0.30)));
+        frame_idx += 1;
+    }
+    h.audio_spy.wait_captured_at_least(cap0 + 100);
+    assert_eq!(
+        h.audio_spy.flush_count(),
+        flushes_before,
+        "--no-barge-in must never trigger local barge-in flush"
+    );
+    assert!(h.audio_spy.is_playing());
+
+    // 2. Server VAD SpeechStarted during playback must NOT trigger ServerBargeIn or response.cancel!
+    h.hub
+        .push_server_json(r#"{"type":"input_audio_buffer.speech_started"}"#);
+    thread::sleep(Duration::from_millis(40));
+    assert_eq!(
+        h.audio_spy.flush_count(),
+        flushes_before,
+        "--no-barge-in must ignore server SpeechStarted during playback"
+    );
+    assert!(h.audio_spy.is_playing());
+
+    // 3. Normal playback drain enters 250 ms (25-frame) echo tail: uplink MUST still send only silence!
+    let _drained = h.audio_spy.drain_playback();
+    let cap_tail = h.audio_spy.captured_frames.load(Ordering::Acquire);
+    // Inject 20 frames (200 ms < 250 ms echo tail) of loud AC audio.
+    h.vad.push_n(true, 20);
+    for _ in 0..20 {
+        assert!(h.audio_spy.inject_frame(&ac_speech_frame(frame_idx, 0.30)));
+        frame_idx += 1;
+    }
+    h.audio_spy.wait_captured_at_least(cap_tail + 20);
+    thread::sleep(Duration::from_millis(30));
+
+    let sent_guarded = &h.hub.sent_snapshot()[sent_before..];
+    assert!(
+        !sent_guarded
+            .iter()
+            .any(|m| m.contains(r#""type":"response.cancel""#)),
+        "--no-barge-in must not emit response.cancel during playback or echo tail"
+    );
+    let zero_chunk_b64 = softwake_voice::encode_pcm16_base64(&[0_i16; FRAME_SAMPLES * 2]);
+    let payloads = extract_append_audio_payloads(sent_guarded);
+    assert_ne!(
+        payloads.len(),
+        0,
+        "S2S uplink should stream silence frames during playback + echo tail"
+    );
+    assert!(
+        payloads.iter().all(|p| p == &zero_chunk_b64),
+        "--no-barge-in must send strictly zeroed silence to S2S uplink during playback + echo tail"
+    );
+
+    // 4. Local KWS "softwake sleep" MUST STILL work unconditionally even during playback!
+    h.hub.push_server_json(r#"{"type":"response.done"}"#);
+    let _ = read_events_until(&mut h.sub, Duration::from_secs(3), |ev| {
+        matches!(ev, DaemonEvent::TurnCompleted { .. })
+    });
+    h.start_s2s_speaking(24_000);
+    h.handle.advance_clock(Duration::from_secs(1));
+    h.vad.push_n(true, 1);
+    h.wake
+        .trigger_next(PhraseKind::Sleep, "softwake sleep", 0.46);
+    assert!(h.audio_spy.inject_frame(&ac_speech_frame(frame_idx, 0.25)));
+
+    let sleep_events = read_events_until(&mut h.sub, Duration::from_secs(3), |ev| {
+        matches!(
+            ev,
+            DaemonEvent::StateChanged {
+                state: VoiceState::Sleep,
+                ..
+            }
+        )
+    });
+    assert!(sleep_events.iter().any(|ev| matches!(
+        ev,
+        DaemonEvent::SleepDetected { phrase, .. } if phrase == "softwake sleep"
+    )));
+    assert!(
+        !sleep_events
+            .iter()
+            .any(|ev| matches!(ev, DaemonEvent::BargeIn)),
+        "no BargeIn event should have occurred under --no-barge-in"
+    );
+    h.hub.wait_closed_at_least(1);
+    h.audio_spy.wait_earcon(Earcon::Sleep);
+
+    h.shutdown();
 }

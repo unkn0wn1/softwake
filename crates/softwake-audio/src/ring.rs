@@ -6,7 +6,7 @@
 //! stale chunks from interrupted turns are dropped before reaching the speaker.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
@@ -16,11 +16,20 @@ use crate::{CapturedFrame, FRAME_DURATION_US, FRAME_SAMPLES};
 /// Default capture ring capacity in 10 ms frames (`256` frames = `2.56 s`).
 pub const DEFAULT_CAPTURE_RING_FRAMES: usize = 256;
 
-/// Default playback ring capacity in 10 ms frames (`512` frames = `5.12 s`).
-pub const DEFAULT_PLAYBACK_RING_FRAMES: usize = 512;
+/// Default playback ring capacity in 10 ms frames (`4096` frames = `40.96 s`, ~2.6 MB).
+pub const DEFAULT_PLAYBACK_RING_FRAMES: usize = 4096;
 
 /// Default far-end AEC reference ring capacity in 10 ms frames (`256` frames = `2.56 s`).
 pub const DEFAULT_RENDER_REF_RING_FRAMES: usize = 256;
+
+/// Sentinel value stored in atomic delay fields when OS stream latency is unknown.
+const UNKNOWN_DELAY_MS: i32 = -1;
+
+/// Maximum single-direction OS audio callback delay tracked in milliseconds.
+const MAX_SINGLE_STREAM_DELAY_MS: i32 = 500;
+
+/// Maximum combined render-to-capture delay reported to AEC3 in milliseconds.
+const MAX_ESTIMATED_DELAY_MS: i32 = 600;
 
 /// Fixed-size 10 ms playback frame stored in the lock-free playback ring buffer.
 #[derive(Debug, Clone, Copy)]
@@ -60,7 +69,7 @@ impl PlaybackFrame {
 }
 
 /// Shared lock-free atomic counters coordinating capture, playback, flush, and AEC tap.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DuplexState {
     generation: AtomicU64,
     capture_seq: AtomicU64,
@@ -68,6 +77,23 @@ pub struct DuplexState {
     dropped_render_frames: AtomicU64,
     dropped_playback_frames: AtomicU64,
     active_playback_frames: AtomicUsize,
+    input_delay_ms: AtomicI32,
+    output_delay_ms: AtomicI32,
+}
+
+impl Default for DuplexState {
+    fn default() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            capture_seq: AtomicU64::new(0),
+            dropped_capture_frames: AtomicU64::new(0),
+            dropped_render_frames: AtomicU64::new(0),
+            dropped_playback_frames: AtomicU64::new(0),
+            active_playback_frames: AtomicUsize::new(0),
+            input_delay_ms: AtomicI32::new(UNKNOWN_DELAY_MS),
+            output_delay_ms: AtomicI32::new(UNKNOWN_DELAY_MS),
+        }
+    }
 }
 
 impl DuplexState {
@@ -120,6 +146,65 @@ impl DuplexState {
     #[must_use]
     pub fn dropped_playback_frames(&self) -> u64 {
         self.dropped_playback_frames.load(Ordering::Relaxed)
+    }
+
+    /// Cumulative ring-buffer drop counts: `(capture, playback, render_ref)`.
+    #[must_use]
+    pub fn ring_drop_counts(&self) -> (u64, u64, u64) {
+        (
+            self.dropped_capture_frames(),
+            self.dropped_playback_frames(),
+            self.dropped_render_frames(),
+        )
+    }
+
+    /// Record the latest input stream capture-to-callback delay in ms (clamped to `0..=500`).
+    pub fn record_input_delay_ms(&self, delay_ms: i32) {
+        self.input_delay_ms.store(
+            delay_ms.clamp(0, MAX_SINGLE_STREAM_DELAY_MS),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Record the latest output stream callback-to-playback delay in ms (clamped to `0..=500`).
+    pub fn record_output_delay_ms(&self, delay_ms: i32) {
+        self.output_delay_ms.store(
+            delay_ms.clamp(0, MAX_SINGLE_STREAM_DELAY_MS),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Latest known input stream latency in milliseconds, if observed.
+    #[must_use]
+    pub fn input_delay_ms(&self) -> Option<i32> {
+        let val = self.input_delay_ms.load(Ordering::Relaxed);
+        (val >= 0).then_some(val)
+    }
+
+    /// Latest known output stream latency in milliseconds, if observed.
+    #[must_use]
+    pub fn output_delay_ms(&self) -> Option<i32> {
+        let val = self.output_delay_ms.load(Ordering::Relaxed);
+        (val >= 0).then_some(val)
+    }
+
+    /// Estimated total render-to-capture buffer delay in milliseconds (`0..=600`).
+    ///
+    /// Returns the sum of input and output delays when both are known, or the
+    /// known half if only one stream has reported timestamps so far.
+    #[must_use]
+    pub fn estimated_delay_ms(&self) -> Option<i32> {
+        match (self.input_delay_ms(), self.output_delay_ms()) {
+            (Some(in_ms), Some(out_ms)) => Some(
+                in_ms
+                    .saturating_add(out_ms)
+                    .clamp(0, MAX_ESTIMATED_DELAY_MS),
+            ),
+            (Some(known), None) | (None, Some(known)) => {
+                Some(known.clamp(0, MAX_ESTIMATED_DELAY_MS))
+            }
+            (None, None) => None,
+        }
     }
 
     pub(crate) fn next_capture_stamp(&self) -> (u64, u64) {
@@ -214,6 +299,11 @@ impl CaptureProducer {
             self.state.record_dropped_capture();
             false
         }
+    }
+
+    /// Record the latest OS input callback latency in milliseconds (`0..=500`).
+    pub fn record_input_delay_ms(&self, delay_ms: i32) {
+        self.state.record_input_delay_ms(delay_ms);
     }
 }
 
@@ -339,6 +429,11 @@ impl PlaybackConsumer {
     pub fn raw_len(&self) -> usize {
         self.cons.occupied_len()
     }
+
+    /// Record the latest OS output callback latency in milliseconds (`0..=500`).
+    pub fn record_output_delay_ms(&self, delay_ms: i32) {
+        self.state.record_output_delay_ms(delay_ms);
+    }
 }
 
 /// Producer endpoint for far-end 16 kHz mono AEC reference frames.
@@ -373,6 +468,18 @@ impl RenderRefConsumer {
     /// Discard all queued far-end reference frames.
     pub fn clear(&mut self) {
         self.cons.clear();
+    }
+
+    /// Number of far-end reference frames currently buffered.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.cons.occupied_len()
+    }
+
+    /// Whether no far-end reference frames are buffered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.cons.is_empty()
     }
 }
 
@@ -416,4 +523,63 @@ pub fn render_ref_ring(
         RenderRefProducer { prod, state },
         RenderRefConsumer { cons },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_PLAYBACK_RING_FRAMES, DuplexState, playback_ring};
+    use crate::{FRAME_SAMPLES, SAMPLE_RATE_HZ};
+
+    #[test]
+    fn default_playback_ring_holds_at_least_30_seconds_without_drops() {
+        const { assert!(DEFAULT_PLAYBACK_RING_FRAMES >= 3_000) };
+
+        let state = DuplexState::new();
+        let (mut prod, mut cons) = playback_ring(DEFAULT_PLAYBACK_RING_FRAMES, state.clone());
+        let gen0 = state.generation();
+
+        // 30 seconds of 16 kHz mono audio = 480,000 samples = 3,000 frames.
+        let thirty_seconds = vec![0.125_f32; (SAMPLE_RATE_HZ as usize) * 30];
+        let accepted = prod.enqueue_16k(&thirty_seconds, gen0);
+
+        assert_eq!(accepted, thirty_seconds.len());
+        assert_eq!(state.dropped_playback_frames(), 0);
+        assert_eq!(state.ring_drop_counts(), (0, 0, 0));
+        assert_eq!(cons.raw_len(), 3_000);
+
+        let mut drained_samples = 0usize;
+        while let Some(frame) = cons.pop_valid_frame() {
+            drained_samples += frame.valid_samples().len();
+        }
+        assert_eq!(drained_samples, 3_000 * FRAME_SAMPLES);
+    }
+
+    #[test]
+    fn duplex_state_tracks_live_stream_delays_and_clamps_bounds() {
+        let state = DuplexState::new();
+        assert_eq!(state.input_delay_ms(), None);
+        assert_eq!(state.output_delay_ms(), None);
+        assert_eq!(state.estimated_delay_ms(), None);
+
+        state.record_input_delay_ms(22);
+        assert_eq!(state.input_delay_ms(), Some(22));
+        assert_eq!(state.estimated_delay_ms(), Some(22));
+
+        state.record_output_delay_ms(38);
+        assert_eq!(state.output_delay_ms(), Some(38));
+        assert_eq!(state.estimated_delay_ms(), Some(60));
+
+        // Each half clamps to 0..=500, and combined clamps to 0..=600.
+        state.record_input_delay_ms(999);
+        state.record_output_delay_ms(999);
+        assert_eq!(state.input_delay_ms(), Some(500));
+        assert_eq!(state.output_delay_ms(), Some(500));
+        assert_eq!(state.estimated_delay_ms(), Some(600));
+
+        state.record_input_delay_ms(-50);
+        state.record_output_delay_ms(-10);
+        assert_eq!(state.input_delay_ms(), Some(0));
+        assert_eq!(state.output_delay_ms(), Some(0));
+        assert_eq!(state.estimated_delay_ms(), Some(0));
+    }
 }

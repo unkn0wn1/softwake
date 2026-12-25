@@ -34,6 +34,8 @@ pub struct MockAudioDuplex {
     playback_cons: PlaybackConsumer,
     render_ref_prod: RenderRefProducer,
     render_ref_cons: RenderRefConsumer,
+    render_ref_accum: [f32; FRAME_SAMPLES],
+    render_ref_accum_len: usize,
 }
 
 impl std::fmt::Debug for MockAudioDuplex {
@@ -88,6 +90,37 @@ impl MockAudioDuplex {
             playback_cons,
             render_ref_prod,
             render_ref_cons,
+            render_ref_accum: [0.0_f32; FRAME_SAMPLES],
+            render_ref_accum_len: 0,
+        }
+    }
+
+    /// Pack played 16 kHz mono samples into exact 160-sample far-end reference
+    /// frames without inserting trailing zeros on partial playback chunks.
+    fn push_render_ref_samples(&mut self, samples: &[f32]) {
+        let mut cursor = 0usize;
+        while cursor < samples.len() {
+            let need = FRAME_SAMPLES - self.render_ref_accum_len;
+            let take = need.min(samples.len() - cursor);
+            self.render_ref_accum[self.render_ref_accum_len..self.render_ref_accum_len + take]
+                .copy_from_slice(&samples[cursor..cursor + take]);
+            self.render_ref_accum_len += take;
+            cursor += take;
+
+            if self.render_ref_accum_len == FRAME_SAMPLES {
+                let _ = self.render_ref_prod.push_frame(self.render_ref_accum);
+                self.render_ref_accum_len = 0;
+            }
+        }
+    }
+
+    /// Inject simulated OS stream delay timestamps (for testing AEC3 auto-delay wiring).
+    pub fn set_simulated_delays_ms(&self, input_ms: Option<i32>, output_ms: Option<i32>) {
+        if let Some(in_ms) = input_ms {
+            self.state.record_input_delay_ms(in_ms);
+        }
+        if let Some(out_ms) = output_ms {
+            self.state.record_output_delay_ms(out_ms);
         }
     }
 
@@ -117,24 +150,29 @@ impl MockAudioDuplex {
     }
 
     /// Simulate one 10 ms OS speaker callback tick: pops the next valid playback
-    /// frame (or silence if idle/flushed), mirrors it into the far-end AEC
-    /// reference ring buffer, and returns the rendered 16 kHz mono frame.
+    /// frame (or silence if idle/flushed), mirrors its valid played samples into
+    /// the far-end AEC reference ring buffer via the sample-exact accumulator,
+    /// and returns the rendered 16 kHz mono frame.
     pub fn step_render_frame(&mut self) -> [f32; FRAME_SAMPLES] {
-        let rendered = self
-            .playback_cons
-            .pop_valid_frame()
-            .map_or([0.0_f32; FRAME_SAMPLES], |frame| frame.samples);
-        let _ = self.render_ref_prod.push_frame(rendered);
-        rendered
+        if let Some(frame) = self.playback_cons.pop_valid_frame() {
+            self.push_render_ref_samples(frame.valid_samples());
+            frame.samples
+        } else {
+            let silence = [0.0_f32; FRAME_SAMPLES];
+            self.push_render_ref_samples(&silence);
+            silence
+        }
     }
 
     /// Drain all currently queued valid playback frames into a flat `Vec<f32>`,
-    /// mirroring each 10 ms block into the far-end AEC reference ring buffer.
+    /// mirroring their valid played samples continuously into the far-end AEC
+    /// reference ring buffer without inserting partial-frame zero gaps.
     pub fn drain_playback_to_vec(&mut self) -> Vec<f32> {
         let mut out = Vec::new();
         while let Some(frame) = self.playback_cons.pop_valid_frame() {
-            let _ = self.render_ref_prod.push_frame(frame.samples);
-            out.extend_from_slice(frame.valid_samples());
+            let valid = frame.valid_samples();
+            self.push_render_ref_samples(valid);
+            out.extend_from_slice(valid);
         }
         out
     }
@@ -187,6 +225,7 @@ impl AudioPlayback for MockAudioDuplex {
     fn flush(&mut self) -> u64 {
         let next = self.state.flush();
         self.playback_cons.clear();
+        self.render_ref_accum_len = 0;
         next
     }
 
@@ -210,6 +249,7 @@ impl AudioDuplex for MockAudioDuplex {
         let _ = self.flush();
         self.capture_cons.clear();
         self.render_ref_cons.clear();
+        self.render_ref_accum_len = 0;
         Ok(())
     }
 
@@ -235,6 +275,22 @@ impl AudioDuplex for MockAudioDuplex {
 
     fn dropped_render_frames(&self) -> u64 {
         self.state.dropped_render_frames()
+    }
+
+    fn estimated_delay_ms(&self) -> Option<i32> {
+        self.state.estimated_delay_ms()
+    }
+
+    fn ring_drop_counts(&self) -> (u64, u64, u64) {
+        self.state.ring_drop_counts()
+    }
+
+    fn buffered_render_frames(&self) -> usize {
+        self.render_ref_cons.len()
+    }
+
+    fn buffered_capture_frames(&self) -> usize {
+        self.capture_cons.len()
     }
 }
 
@@ -518,9 +574,62 @@ mod tests {
             .process_next(&mut duplex)
             .expect("process")
             .expect("frame");
-        assert_eq!(processed.render_frames_fed, 2);
+        // Capture-paced 1:1 feeding consumes 1 render frame per capture tick.
+        assert_eq!(processed.render_frames_fed, 1);
         assert_eq!(processed.frame.sequence, 0);
+        assert!(processed.render_ref_rms > 0.15);
+        assert!(processed.raw_capture_rms > 0.05);
         assert!(processed.frame.samples.iter().all(|s| s.is_finite()));
+
+        // Second capture tick consumes the second buffered render frame.
+        assert!(duplex.inject_capture_frame(&[0.1_f32; FRAME_SAMPLES]));
+        let second = processor
+            .process_next(&mut duplex)
+            .expect("process second")
+            .expect("second frame");
+        assert_eq!(second.render_frames_fed, 1);
+        assert_eq!(second.frame.sequence, 1);
+    }
+
+    #[test]
+    fn mock_duplex_packs_partial_chunks_into_gapless_render_ref_and_resets_on_flush() {
+        const CHUNK_COUNT: usize = 20;
+        const CHUNK_LEN: usize = 1_365;
+
+        let mut duplex = MockAudioDuplex::new();
+        AudioDuplex::start(&mut duplex).expect("start");
+        let gen0 = duplex.generation();
+
+        let mut expected = Vec::with_capacity(CHUNK_COUNT * CHUNK_LEN);
+        for c in 0..CHUNK_COUNT {
+            let mut chunk = Vec::with_capacity(CHUNK_LEN);
+            for i in 0..CHUNK_LEN {
+                let idx = c * CHUNK_LEN + i;
+                #[allow(clippy::cast_precision_loss, reason = "deterministic test ramp")]
+                let val = 0.1 + ((idx % 700) as f32) * 0.001;
+                chunk.push(val);
+            }
+            expected.extend_from_slice(&chunk);
+            assert_eq!(
+                duplex.enqueue_16k(&chunk, gen0).expect("enqueue"),
+                CHUNK_LEN
+            );
+        }
+
+        let played = duplex.drain_playback_to_vec();
+        assert_eq!(played.len(), expected.len());
+
+        let mut render_ref_samples = Vec::new();
+        while let Some(frame) = duplex.poll_render_reference() {
+            render_ref_samples.extend_from_slice(&frame);
+        }
+        let expected_full = (expected.len() / FRAME_SAMPLES) * FRAME_SAMPLES;
+        assert_eq!(render_ref_samples.len(), expected_full);
+        assert_eq!(duplex.render_ref_accum_len, expected.len() % FRAME_SAMPLES);
+        assert!(render_ref_samples.iter().all(|&s| s >= 0.09));
+
+        let _ = duplex.flush();
+        assert_eq!(duplex.render_ref_accum_len, 0);
     }
 
     #[test]

@@ -23,6 +23,7 @@ pub mod setup;
 pub mod supervisor;
 pub mod worker;
 
+pub use audio_loop::BargeInConfig;
 pub use audio_sink::{
     ActiveCancel, AudioControl, AwakeAudioMode, DirectPlaybackSink, PlaybackAudioSink,
 };
