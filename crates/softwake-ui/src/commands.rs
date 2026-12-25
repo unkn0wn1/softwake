@@ -1,10 +1,16 @@
 //! Tauri commands wired to `softwake-ipc`, HUD mode management, and xAI OAuth.
 
+use std::fs;
+use std::path::PathBuf;
 use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::{Mutex, PoisonError};
 
 use serde::Serialize;
-use softwake_ipc::{Client, Command, SetupStatus, Status, VoiceBackend, resolve_socket_path};
+use softwake_ipc::{
+    BargeInSettings, Client, Command, SetupStatus, Status, VoiceBackend, WakePhrasesSettings,
+    resolve_socket_path,
+};
+use softwake_soul::resolve_soul_dir;
 use softwake_voice::{
     DevicePoll, UreqXaiTransport, XaiAuthStatus, current_xai_auth_status, delete_xai_tokens,
     now_unix_ms, poll_device_token, save_xai_tokens, start_device_auth,
@@ -145,6 +151,109 @@ pub fn send_text_turn(text: String) -> Result<Status, String> {
 #[tauri::command]
 pub fn reload_soul() -> Result<Status, String> {
     call(Command::ReloadSoul)
+}
+
+/// Update playback barge-in settings live and persist them to `config.json`.
+///
+/// # Errors
+///
+/// Returns the daemon validation or socket error as text.
+#[tauri::command]
+pub fn set_barge_in(barge_in: BargeInSettings) -> Result<Status, String> {
+    let mut client = connect()?;
+    client
+        .set_barge_in(barge_in)
+        .map_err(|error| error.to_string())
+}
+
+/// Validate, hot-reload KWS, and persist wake, sleep, and hibernate phrases.
+///
+/// # Errors
+///
+/// Returns the exact phrase validation, BPE encoding, or socket error as text.
+#[tauri::command]
+pub fn set_phrases(phrases: WakePhrasesSettings) -> Result<Status, String> {
+    let mut client = connect()?;
+    client
+        .set_phrases(phrases)
+        .map_err(|error| error.to_string())
+}
+
+fn resolve_soul_folder_path() -> Result<PathBuf, String> {
+    if let Some(dir) = connect()
+        .ok()
+        .and_then(|mut client| client.get_setup_status().ok())
+        .map(|setup| setup.soul_dir.trim().to_owned())
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+    {
+        return Ok(dir);
+    }
+    resolve_soul_dir(None)
+        .map(|dir| dir.path().to_path_buf())
+        .map_err(|err| err.to_string())
+}
+
+/// Open Softwake's resolved soul directory in the OS file manager.
+///
+/// Takes no path argument from the webview; the directory is always resolved
+/// in Rust via the daemon or [`softwake_soul::resolve_soul_dir`].
+///
+/// # Errors
+///
+/// Returns an error if the soul directory cannot be resolved, created,
+/// canonicalized, or opened in the OS file manager.
+#[tauri::command]
+pub fn open_soul_folder() -> Result<String, String> {
+    let dir = resolve_soul_folder_path()?;
+    fs::create_dir_all(&dir)
+        .map_err(|err| format!("failed to create soul directory {}: {err}", dir.display()))?;
+    if !dir.is_dir() {
+        return Err(format!("soul path {} is not a directory", dir.display()));
+    }
+    let canonical = fs::canonicalize(&dir).map_err(|err| {
+        format!(
+            "failed to canonicalize soul directory {}: {err}",
+            dir.display()
+        )
+    })?;
+
+    #[cfg(target_os = "macos")]
+    let spawn = ProcessCommand::new("open")
+        .arg(&canonical)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    #[cfg(target_os = "windows")]
+    let spawn = {
+        let raw = canonical.to_string_lossy();
+        let target = if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{stripped}")
+        } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            stripped.to_owned()
+        } else {
+            raw.into_owned()
+        };
+        ProcessCommand::new("explorer")
+            .arg(&target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let spawn = ProcessCommand::new("xdg-open")
+        .arg(&canonical)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+
+    spawn
+        .map(|_| ())
+        .map_err(|err| format!("failed to open soul folder {}: {err}", canonical.display()))?;
+    Ok(canonical.to_string_lossy().into_owned())
 }
 
 /// Show or focus the main control window.
