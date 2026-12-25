@@ -1,6 +1,6 @@
 //! Cross-platform native full-duplex audio backend built on `cpal` and lock-free `ringbuf`.
 //!
-//! Compiled unconditionally on Windows (WASAPI) and macOS (CoreAudio), and on
+//! Compiled unconditionally on Windows (WASAPI) and macOS (`CoreAudio`), and on
 //! Linux/BSD when Cargo feature `cpal-native` is enabled.
 //!
 //! Real-time callback guarantees:
@@ -62,7 +62,7 @@ impl Default for CpalConfig {
     }
 }
 
-/// Native full-duplex audio stream backed by `cpal` (WASAPI / CoreAudio / ALSA)
+/// Native full-duplex audio stream backed by `cpal` (WASAPI / `CoreAudio` / ALSA)
 /// and lock-free `ringbuf` SPSC queues.
 pub struct CpalDuplex {
     input_stream: Stream,

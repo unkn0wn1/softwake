@@ -34,7 +34,7 @@ pub struct AudioDeviceInfo {
 
 /// Enumerate audio input/output devices exposed by the platform's default host.
 ///
-/// On Windows (WASAPI) and macOS (CoreAudio), native `cpal` enumeration is
+/// On Windows (WASAPI) and macOS (`CoreAudio`), native `cpal` enumeration is
 /// always compiled in. On Linux/BSD, enable Cargo feature `cpal-native`
 /// (requires `libasound2-dev` / `pkg-config`).
 ///
