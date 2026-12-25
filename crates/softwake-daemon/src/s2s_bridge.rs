@@ -14,6 +14,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 
@@ -108,7 +109,8 @@ pub struct S2sSessionConfig {
     /// Output speech speed (`0.7..=1.5`).
     pub speed: f64,
     /// Whether server-side `SpeechStarted` events may interrupt active playback (`--no-barge-in` sets `false`).
-    pub allow_server_barge_in: bool,
+    /// Shared atomically with the Supervisor so live IPC barge-in toggles take effect immediately.
+    pub allow_server_barge_in: Arc<AtomicBool>,
 }
 
 /// Events emitted by the S2S bridge thread back to the Supervisor actor.
@@ -375,7 +377,7 @@ fn run_s2s_thread(
                 }
                 VoiceAgentEvent::SpeechStarted => {
                     if speaking || audio_sink.playback_control().is_playing() {
-                        if !cfg.allow_server_barge_in {
+                        if !cfg.allow_server_barge_in.load(Ordering::Acquire) {
                             tracing::debug!(
                                 session_id,
                                 "ignoring xAI S2S SpeechStarted during active playback (barge-in disabled)"

@@ -1,6 +1,7 @@
 //! Lock-free playback bridge (`PlaybackAudioSink`), audio-thread control channel,
 //! and shared active-turn cancellation slot.
 
+use std::fmt;
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -8,6 +9,9 @@ use softwake_audio::{AudioPlayback, Earcon, PlaybackControl};
 use softwake_ipc::TurnPhase;
 use softwake_state::VoiceState;
 use softwake_voice::{AudioSink, CancelToken, VoiceError};
+use softwake_wake::{VadEngine, WakeDetector};
+
+use crate::audio_loop::BargeInConfig;
 
 /// How `audio_loop` routes AEC-cleaned 16 kHz microphone frames while `Awake`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -20,7 +24,6 @@ pub enum AwakeAudioMode {
 }
 
 /// Bounded control messages sent into the real-time audio/DSP thread.
-#[derive(Debug)]
 pub enum AudioControl {
     /// Start full-duplex audio capture/playback streams.
     StartCapture {
@@ -42,6 +45,21 @@ pub enum AudioControl {
     SetStreamSender(Option<SyncSender<Vec<i16>>>),
     /// Update operator microphone mute state.
     SetMicMuted(bool),
+    /// Update playback barge-in config and optionally swap the dedicated barge-in VAD.
+    ///
+    /// `barge_in_vad`: `None` preserves the current dedicated barge-in VAD;
+    /// `Some(vad)` replaces it (`Some(None)` clears it).
+    UpdateBargeIn {
+        /// New runtime barge-in configuration.
+        config: BargeInConfig,
+        /// Optional replacement dedicated barge-in VAD built off the audio thread.
+        barge_in_vad: Option<Option<Box<dyn VadEngine + Send>>>,
+    },
+    /// Swap the `SleepGate`'s active [`WakeDetector`] with a pre-built replacement.
+    ReplaceWakeDetector {
+        /// Ready-to-run replacement detector built off the audio thread.
+        detector: Box<dyn WakeDetector + Send>,
+    },
     /// Enqueue synthesized 16 kHz mono `f32` TTS PCM tagged with `generation`.
     EnqueuePcm16k {
         /// 16 kHz mono `f32` PCM samples.
@@ -63,6 +81,70 @@ pub enum AudioControl {
     CheckPlaybackDrained,
     /// Stop the audio thread cleanly on daemon shutdown.
     Shutdown,
+}
+
+impl fmt::Debug for AudioControl {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StartCapture { ack } => formatter
+                .debug_struct("StartCapture")
+                .field("has_ack", &ack.is_some())
+                .finish(),
+            Self::StopCapture { ack } => formatter
+                .debug_struct("StopCapture")
+                .field("has_ack", &ack.is_some())
+                .finish(),
+            Self::SetVoiceState(state) => {
+                formatter.debug_tuple("SetVoiceState").field(state).finish()
+            }
+            Self::SetTurnPhase(phase) => {
+                formatter.debug_tuple("SetTurnPhase").field(phase).finish()
+            }
+            Self::SetAwakeAudioMode(mode) => formatter
+                .debug_tuple("SetAwakeAudioMode")
+                .field(mode)
+                .finish(),
+            Self::SetStreamSender(tx) => formatter
+                .debug_tuple("SetStreamSender")
+                .field(&tx.is_some())
+                .finish(),
+            Self::SetMicMuted(muted) => formatter.debug_tuple("SetMicMuted").field(muted).finish(),
+            Self::UpdateBargeIn {
+                config,
+                barge_in_vad,
+            } => formatter
+                .debug_struct("UpdateBargeIn")
+                .field("config", config)
+                .field(
+                    "barge_in_vad",
+                    &barge_in_vad
+                        .as_ref()
+                        .map(|inner| if inner.is_some() { "Some(vad)" } else { "None" }),
+                )
+                .finish(),
+            Self::ReplaceWakeDetector { .. } => formatter
+                .debug_struct("ReplaceWakeDetector")
+                .finish_non_exhaustive(),
+            Self::EnqueuePcm16k {
+                samples,
+                generation,
+            } => formatter
+                .debug_struct("EnqueuePcm16k")
+                .field("samples_len", &samples.len())
+                .field("generation", generation)
+                .finish(),
+            Self::PlayEarcon { earcon } => formatter
+                .debug_struct("PlayEarcon")
+                .field("earcon", earcon)
+                .finish(),
+            Self::Flush { ack } => formatter
+                .debug_struct("Flush")
+                .field("has_ack", &ack.is_some())
+                .finish(),
+            Self::CheckPlaybackDrained => formatter.write_str("CheckPlaybackDrained"),
+            Self::Shutdown => formatter.write_str("Shutdown"),
+        }
+    }
 }
 
 /// Shared slot holding the active conversation turn's [`CancelToken`].

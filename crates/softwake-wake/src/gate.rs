@@ -294,6 +294,32 @@ impl<V: VadEngine, K: WakeDetector> SleepGate<V, K> {
     pub const fn detector_mut(&mut self) -> &mut K {
         &mut self.detector
     }
+
+    /// Transform the underlying [`WakeDetector`] while preserving VAD, config,
+    /// and internal pre-roll/hangover buffers.
+    #[must_use]
+    pub fn map_detector<K2: WakeDetector>(self, f: impl FnOnce(K) -> K2) -> SleepGate<V, K2> {
+        SleepGate {
+            vad: self.vad,
+            detector: f(self.detector),
+            config: self.config,
+            pre_roll: self.pre_roll,
+            speech_active: self.speech_active,
+            silence_frames: self.silence_frames,
+            f32_scratch: self.f32_scratch,
+        }
+    }
+
+    /// Swap the underlying [`WakeDetector`] in place, resetting pre-roll,
+    /// active speech/hangover state, and calling [`WakeDetector::reset_stream`]
+    /// on the new detector.
+    pub fn replace_detector(&mut self, mut detector: K) -> K {
+        detector.reset_stream();
+        self.pre_roll.clear();
+        self.speech_active = false;
+        self.silence_frames = 0;
+        std::mem::replace(&mut self.detector, detector)
+    }
 }
 
 #[cfg(test)]
@@ -495,5 +521,33 @@ mod tests {
         assert_eq!(gate.pre_roll_len(), 0);
         assert_eq!(gate.vad().reset_count(), 1);
         assert_eq!(gate.detector().reset_count(), 1);
+    }
+
+    #[test]
+    fn map_detector_and_replace_detector_swap_cleanly_and_reset_gate() {
+        let mut gate = SleepGate::new(
+            MockVad::from_speech_flags([false, true, true]),
+            MockWakeDetector::new(),
+        )
+        .map_detector(|k| Box::new(k) as Box<dyn crate::WakeDetector + Send>);
+
+        let _ = gate.process_frame(&tagged_frame(0));
+        let _ = gate.process_frame(&tagged_frame(1));
+        assert!(gate.is_speech_active());
+
+        let new_det = PhraseDetection {
+            kind: PhraseKind::Wake,
+            phrase: "hey nova".to_owned(),
+            score: 0.48,
+        };
+        let replacement = MockWakeDetector::with_detections([Some(new_det.clone())]);
+        let _old = gate.replace_detector(Box::new(replacement));
+
+        assert!(!gate.is_speech_active());
+        assert_eq!(gate.pre_roll_len(), 0);
+
+        let out = gate.process_frame(&tagged_frame(2));
+        assert!(out.speech_started);
+        assert_eq!(out.detection, Some(new_det));
     }
 }

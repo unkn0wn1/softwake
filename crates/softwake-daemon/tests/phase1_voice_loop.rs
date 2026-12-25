@@ -34,11 +34,11 @@ use softwake_audio::{
 };
 use softwake_daemon::{
     ActorDaemon, BargeInConfig, LocalEngineAdapter, S2sProvider, SupervisorConfig,
-    serve_with_handle,
+    WakeDetectorFactory, load_config_from, serve_with_handle,
 };
 use softwake_ipc::{
-    CallError, Client, Command, DaemonEvent, IpcError, Listener, ServerMessage, TurnPhase,
-    VoiceBackend, VoiceState, connect_stream,
+    BargeInSettings, CallError, Client, Command, DaemonEvent, IpcError, Listener, ServerMessage,
+    TurnPhase, VoiceBackend, VoiceState, WakePhrasesSettings, connect_stream,
 };
 use softwake_soul::SoulDir;
 use softwake_state::CooldownConfig;
@@ -48,8 +48,8 @@ use softwake_voice::{
     XAI_S2S_DEFAULT_VOICE, XAI_S2S_MODEL_DEFAULT,
 };
 use softwake_wake::{
-    PhraseDetection, PhraseHit, PhraseKind, SleepGate, SleepGateConfig, VadDecision, VadEngine,
-    WakeDetector,
+    DefaultPhrases, PhraseDetection, PhraseHit, PhraseKind, SleepGate, SleepGateConfig,
+    VadDecision, VadEngine, WakeDetector,
 };
 
 struct TempWorkspace {
@@ -638,6 +638,8 @@ fn phase1_full_voice_loop_sleep_wake_duplex_barge_in_sleep_hibernate() {
         xai_speed: XAI_S2S_DEFAULT_SPEED,
         xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
         barge_in: BargeInConfig::for_unit_tests(),
+        phrases: DefaultPhrases::default(),
+        config_path: None,
     };
 
     let daemon = ActorDaemon::spawn(
@@ -979,6 +981,8 @@ fn ipc_text_turn_setup_status_and_fail_closed_soul() {
         xai_speed: XAI_S2S_DEFAULT_SPEED,
         xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
         barge_in: BargeInConfig::default(),
+        phrases: DefaultPhrases::default(),
+        config_path: None,
     };
     let daemon = ActorDaemon::spawn(
         sup_cfg,
@@ -1210,6 +1214,8 @@ fn phase15_xai_s2s_e2e_sleep_gate_stream_resample_aec_barge_in_and_sync_close() 
         xai_speed: XAI_S2S_DEFAULT_SPEED,
         xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
         barge_in: BargeInConfig::for_unit_tests(),
+        phrases: DefaultPhrases::default(),
+        config_path: None,
     };
 
     let daemon = ActorDaemon::spawn_with_s2s(
@@ -1595,7 +1601,12 @@ struct S2sTestHarness {
 
 impl S2sTestHarness {
     fn boot_awake(tag: &str, barge_in: BargeInConfig) -> Self {
+        Self::boot_awake_with_config(tag, barge_in, false)
+    }
+
+    fn boot_awake_with_config(tag: &str, barge_in: BargeInConfig, persist_config: bool) -> Self {
         let ws = TempWorkspace::new(tag);
+        let config_path = persist_config.then(|| ws.root.join("config.json"));
         let (duplex, playback_ctrl, audio_spy) = BridgedMockDuplex::new();
         let vad = ScriptedVad::default();
         let wake = ScriptedWake::default();
@@ -1625,6 +1636,8 @@ impl S2sTestHarness {
             xai_speed: XAI_S2S_DEFAULT_SPEED,
             xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
             barge_in,
+            phrases: DefaultPhrases::default(),
+            config_path,
         };
 
         let daemon = ActorDaemon::spawn_with_s2s(
@@ -1758,28 +1771,28 @@ fn false_self_barge_in_blocked_and_zero_echo_leaked_with_production_defaults() {
     );
     assert!(h.audio_spy.is_playing());
 
-    // 2. Low-RMS (< 0.03) residual echo with sticky VAD for 450 ms (> 300 ms hold) -> ZERO barge-in!
-    // amplitude 0.015 => RMS ~= 0.0106 < 0.03.
+    // 2. Low-RMS (< 0.015) residual echo with sticky VAD for 350 ms (> 200 ms hold) -> ZERO barge-in!
+    // amplitude 0.008 => RMS ~= 0.0056 < 0.015.
     let cap1 = h.audio_spy.captured_frames.load(Ordering::Acquire);
-    h.vad.push_n(true, 45);
-    for _ in 0..45 {
-        assert!(h.audio_spy.inject_frame(&ac_speech_frame(frame_idx, 0.015)));
+    h.vad.push_n(true, 35);
+    for _ in 0..35 {
+        assert!(h.audio_spy.inject_frame(&ac_speech_frame(frame_idx, 0.008)));
         frame_idx += 1;
     }
-    h.audio_spy.wait_captured_at_least(cap1 + 45);
+    h.audio_spy.wait_captured_at_least(cap1 + 35);
     assert_eq!(
         h.audio_spy.flush_count(),
         flushes_before,
-        "low-RMS residual echo (< 0.03) with sticky VAD must NOT trigger barge-in"
+        "low-RMS residual echo (< 0.015) with sticky VAD must NOT trigger barge-in"
     );
     assert!(h.audio_spy.is_playing());
 
-    // 3. Brief 150 ms loud burst (< 300 ms hold) followed by 100 ms silence -> ZERO barge-in!
+    // 3. Brief 120 ms loud burst (< 200 ms hold) followed by 100 ms silence -> ZERO barge-in!
     let cap2 = h.audio_spy.captured_frames.load(Ordering::Acquire);
-    h.vad.push_n(true, 15);
+    h.vad.push_n(true, 12);
     h.vad.push_n(false, 10);
-    for i in 0..25 {
-        let frame = if i < 15 {
+    for i in 0..22 {
+        let frame = if i < 12 {
             ac_speech_frame(frame_idx, 0.25)
         } else {
             [0.0_f32; FRAME_SAMPLES]
@@ -1787,7 +1800,7 @@ fn false_self_barge_in_blocked_and_zero_echo_leaked_with_production_defaults() {
         assert!(h.audio_spy.inject_frame(&frame));
         frame_idx += 1;
     }
-    h.audio_spy.wait_captured_at_least(cap2 + 25);
+    h.audio_spy.wait_captured_at_least(cap2 + 22);
 
     // Give S2S thread a moment to flush all outbound append frames from mic_rx.
     thread::sleep(Duration::from_millis(30));
@@ -1795,7 +1808,7 @@ fn false_self_barge_in_blocked_and_zero_echo_leaked_with_production_defaults() {
     assert_eq!(
         h.audio_spy.flush_count(),
         flushes_before,
-        "brief 150 ms burst must NOT trigger 300 ms barge-in"
+        "brief 120 ms burst must NOT trigger 200 ms barge-in"
     );
     assert!(h.audio_spy.is_playing());
 
@@ -1873,11 +1886,11 @@ fn real_human_barge_in_flushes_under_20ms_cancels_and_forwards_preroll() {
 
     let sent_before_barge = h.hub.sent_snapshot().len();
 
-    // Inject 25 frames (250 ms < 300 ms hold) of sustained near-end speech (RMS ~= 0.18 >= 0.08):
+    // Inject 15 frames (150 ms < 200 ms hold) of sustained near-end speech (RMS ~= 0.18 >= 0.015):
     // must NOT flush yet!
-    let cap_25 = h.audio_spy.captured_frames.load(Ordering::Acquire);
-    h.vad.push_n(true, 25);
-    for _ in 0..25 {
+    let cap_15 = h.audio_spy.captured_frames.load(Ordering::Acquire);
+    h.vad.push_n(true, 15);
+    for _ in 0..15 {
         let rendered = h.audio_spy.step_render_frame();
         let speech = ac_speech_frame(frame_idx, 0.25);
         let mut mixed = [0.0_f32; FRAME_SAMPLES];
@@ -1887,14 +1900,14 @@ fn real_human_barge_in_flushes_under_20ms_cancels_and_forwards_preroll() {
         assert!(h.audio_spy.inject_frame(&mixed));
         frame_idx += 1;
     }
-    h.audio_spy.wait_captured_at_least(cap_25 + 25);
+    h.audio_spy.wait_captured_at_least(cap_15 + 15);
     assert!(
         h.audio_spy.is_playing(),
-        "playback must still be active at 250 ms (< 300 ms hold)"
+        "playback must still be active at 150 ms (< 200 ms hold)"
     );
     assert_eq!(h.audio_spy.flush_count(), flushes_before);
 
-    // Inject remaining frames up to 350 ms one by one and measure <20 ms flush latency on trigger!
+    // Inject remaining frames up to 250 ms one by one and measure <20 ms flush latency on trigger!
     let mut trigger_t0 = Instant::now();
     for _ in 0..10 {
         let cap_before = h.audio_spy.captured_frames.load(Ordering::Acquire);
@@ -2079,4 +2092,383 @@ fn no_barge_in_blocks_local_and_server_interrupts_while_preserving_kws_sleep() {
     h.audio_spy.wait_earcon(Earcon::Sleep);
 
     h.shutdown();
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn live_set_barge_in_persists_toggles_server_barge_in_and_rejects_invalid() {
+    let mut h =
+        S2sTestHarness::boot_awake_with_config("live-set-barge-in", BargeInConfig::default(), true);
+    let config_path = h.ws.root.join("config.json");
+
+    // 1. Initial status exposes soul_dir, tuned barge-in defaults, and default phrases.
+    let initial = h.ctl.call(Command::GetStatus).expect("initial status");
+    assert_eq!(
+        initial.soul_dir.as_deref(),
+        Some(h.ws.soul.to_string_lossy().as_ref())
+    );
+    let initial_bi = initial.barge_in.expect("barge_in present");
+    assert!(initial_bi.enabled);
+    assert_eq!(initial_bi.hold_ms, 200);
+    assert!((initial_bi.min_rms - 0.015).abs() < 1e-6);
+    assert!((initial_bi.vad_threshold - 0.65).abs() < 1e-6);
+    assert_eq!(initial_bi.aec_delay_ms, None);
+
+    // 2. Disable barge-in live via IPC -> persists to config.json, updates Status, emits SettingsChanged.
+    let disabled = BargeInSettings {
+        enabled: false,
+        hold_ms: 280,
+        min_rms: 0.02,
+        vad_threshold: 0.70,
+        aec_delay_ms: Some(35),
+    };
+    let updated = h
+        .ctl
+        .set_barge_in(disabled.clone())
+        .expect("set_barge_in disabled");
+    assert_eq!(updated.barge_in.as_ref(), Some(&disabled));
+
+    let _settings_ev = read_events_until(&mut h.sub, Duration::from_secs(3), |ev| {
+        matches!(
+            ev,
+            DaemonEvent::SettingsChanged { barge_in, .. } if barge_in == &disabled
+        )
+    });
+
+    let on_disk = load_config_from(&config_path).expect("load persisted config");
+    assert!(!on_disk.barge_in.enabled);
+    assert_eq!(on_disk.barge_in.hold_ms, 280);
+    assert!((on_disk.barge_in.min_rms - 0.02).abs() < 1e-6);
+    assert!((on_disk.barge_in.vad_threshold - 0.70).abs() < 1e-6);
+    assert_eq!(on_disk.barge_in.aec_delay_ms, Some(35));
+
+    // 3. While S2S playback is active, server SpeechStarted must be ignored because
+    // allow_server_barge_in was toggled to false live on the active session!
+    h.start_s2s_speaking(48_000);
+    let gen_before = h
+        .audio_spy
+        .inner
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .generation();
+    h.hub
+        .push_server_json(r#"{"type":"input_audio_buffer.speech_started"}"#);
+    thread::sleep(Duration::from_millis(40));
+    assert_eq!(
+        h.audio_spy
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .generation(),
+        gen_before,
+        "live-disabled barge-in must ignore server SpeechStarted"
+    );
+    assert!(h.audio_spy.is_playing());
+
+    // 4. Invalid SetBargeIn values are rejected without clobbering state or config.json.
+    for bad in [
+        BargeInSettings {
+            hold_ms: 10,
+            ..disabled.clone()
+        },
+        BargeInSettings {
+            min_rms: 1.5,
+            ..disabled.clone()
+        },
+        BargeInSettings {
+            vad_threshold: -0.2,
+            ..disabled.clone()
+        },
+        BargeInSettings {
+            aec_delay_ms: Some(900),
+            ..disabled.clone()
+        },
+    ] {
+        let err = h.ctl.set_barge_in(bad).expect_err("invalid barge-in");
+        assert!(
+            matches!(err, CallError::Rejected(IpcError::Protocol { .. })),
+            "expected protocol rejection, got {err:?}"
+        );
+    }
+    let after_bad = h.ctl.call(Command::GetStatus).expect("status after bad");
+    assert_eq!(after_bad.barge_in.as_ref(), Some(&disabled));
+    let still_on_disk = load_config_from(&config_path).expect("reload disk");
+    assert!(!still_on_disk.barge_in.enabled);
+    assert_eq!(still_on_disk.barge_in.hold_ms, 280);
+
+    // 5. Re-enable barge-in live during the SAME active S2S session -> server SpeechStarted
+    // now triggers immediate ServerBargeIn flush + response.cancel!
+    let re_enabled = BargeInSettings {
+        enabled: true,
+        hold_ms: 200,
+        min_rms: 0.015,
+        vad_threshold: 0.65,
+        aec_delay_ms: None,
+    };
+    let status_re = h
+        .ctl
+        .set_barge_in(re_enabled.clone())
+        .expect("re-enable barge-in");
+    assert_eq!(status_re.barge_in.as_ref(), Some(&re_enabled));
+
+    h.hub
+        .push_server_json(r#"{"type":"input_audio_buffer.speech_started"}"#);
+    let _barge_ev = read_events_until(&mut h.sub, Duration::from_secs(3), |ev| {
+        matches!(ev, DaemonEvent::BargeIn)
+    });
+    assert!(
+        h.audio_spy
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .generation()
+            > gen_before,
+        "re-enabled barge-in must flush playback via PlaybackControl"
+    );
+    assert!(!h.audio_spy.is_playing());
+    let _cancel = h.hub.wait_sent_matching("response.cancel", |msg| {
+        msg.contains(r#""type":"response.cancel""#)
+    });
+
+    let final_disk = load_config_from(&config_path).expect("final config");
+    assert!(final_disk.barge_in.enabled);
+    assert_eq!(final_disk.barge_in.aec_delay_ms, None);
+
+    h.shutdown();
+}
+
+/// Deterministic mock detector that triggers a configured wake phrase on first speech frame.
+struct FixedPhraseWakeDetector {
+    wake_phrase: String,
+    fired: bool,
+}
+
+impl WakeDetector for FixedPhraseWakeDetector {
+    fn push_samples(&mut self, samples: &[i16]) -> PhraseHit {
+        self.push_samples_detected(samples)
+            .map_or(PhraseHit::None, |d| d.kind.to_hit())
+    }
+
+    fn push_samples_detected(&mut self, _samples: &[i16]) -> Option<PhraseDetection> {
+        if self.fired {
+            return None;
+        }
+        self.fired = true;
+        Some(PhraseDetection {
+            kind: PhraseKind::Wake,
+            phrase: self.wake_phrase.clone(),
+            score: 0.44,
+        })
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn live_set_phrases_rejects_invalid_and_hot_reloads_kws_in_sleep() {
+    let ws = TempWorkspace::new("live-set-phrases");
+    let config_path = ws.root.join("config.json");
+
+    let (duplex, playback_ctrl, audio_spy) = BridgedMockDuplex::new();
+    let vad = ScriptedVad::default();
+    // Initial detector never matches until swapped (simulating old phrase not spoken).
+    let initial_wake = ScriptedWake::default();
+    let sleep_gate = SleepGate::with_config(
+        vad.clone(),
+        initial_wake,
+        SleepGateConfig {
+            pre_roll_frames: 1,
+            hangover_frames: 5,
+        },
+    );
+
+    let stt_calls = Arc::new(AtomicUsize::new(0));
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let tts_calls = Arc::new(AtomicUsize::new(0));
+    let engine = LocalEngineAdapter::new(
+        CountingStt {
+            inner: MockStt::with_fixed("unused"),
+            calls: Arc::clone(&stt_calls),
+        },
+        ControllableLlm {
+            turns: VecDeque::new(),
+            calls: Arc::clone(&llm_calls),
+            cancelled: Arc::new(AtomicUsize::new(0)),
+            shutdowns: Arc::new(AtomicUsize::new(0)),
+        },
+        CountingTts {
+            inner: MockTts::new(1, FRAME_SAMPLES),
+            calls: Arc::clone(&tts_calls),
+        },
+    );
+
+    let hub = MockS2sHub::default();
+    let provider = Arc::new(MockS2sProvider { hub: hub.clone() });
+
+    // Injectable factory: rejects any phrase containing "badbpe" (simulating BpeEncodeFailed),
+    // otherwise builds a live FixedPhraseWakeDetector for the newly configured wake phrase.
+    let factory: WakeDetectorFactory = Arc::new(|_data_dir, phrases| {
+        for p in phrases
+            .wake
+            .iter()
+            .chain(phrases.sleep.iter())
+            .chain(phrases.hibernate.iter())
+        {
+            if p.as_str().contains("badbpe") {
+                return Err(format!("failed to BPE-encode KWS phrase '{}'", p.as_str()));
+            }
+        }
+        let wake_phrase = phrases.wake[0].as_str().to_owned();
+        Ok(Some(Box::new(FixedPhraseWakeDetector {
+            wake_phrase,
+            fired: false,
+        })))
+    });
+
+    let sup_cfg = SupervisorConfig {
+        soul_dir: SoulDir::new(ws.soul.clone()),
+        data_dir: ws.data.clone(),
+        llm_endpoint: "http://127.0.0.1:8080".to_owned(),
+        cooldowns: CooldownConfig::default(),
+        backend: VoiceBackend::Local,
+        xai_voice: XAI_S2S_DEFAULT_VOICE.to_owned(),
+        xai_speed: XAI_S2S_DEFAULT_SPEED,
+        xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
+        barge_in: BargeInConfig::default(),
+        phrases: DefaultPhrases::default(),
+        config_path: Some(config_path.clone()),
+    };
+
+    let daemon = ActorDaemon::spawn_with_wake_factory(
+        sup_cfg,
+        duplex,
+        playback_ctrl,
+        sleep_gate,
+        VadSilenceTurnDetector::default(),
+        engine,
+        None,
+        provider,
+        factory,
+    );
+    let handle = daemon.handle();
+
+    let listener = Listener::bind(&ws.socket).expect("bind test socket");
+    let stop_ipc = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop_ipc);
+    let handle_bg = handle.clone();
+    let ipc_thread = thread::spawn(move || {
+        let _ = serve_with_handle(&listener, &handle_bg, &stop_bg);
+    });
+
+    let mut ctl = Client::connect(&ws.socket).expect("connect ctl");
+    let mut sub = Client::connect(&ws.socket).expect("connect sub");
+    sub.subscribe_events().expect("subscribe");
+
+    // 1. Invalid stop-word phrase rejected; config.json not written, state unchanged.
+    let stop_err = ctl
+        .set_phrases(WakePhrasesSettings {
+            wake: vec!["hi".to_owned()],
+            sleep: vec!["softwake sleep".to_owned()],
+            hibernate: vec![],
+        })
+        .expect_err("stop-word must be rejected");
+    assert!(
+        matches!(stop_err, CallError::Rejected(IpcError::Protocol { ref message }) if message.contains("hi")),
+        "unexpected error: {stop_err:?}"
+    );
+    assert!(!config_path.exists());
+
+    // 2. Cross-list duplicate rejected.
+    let dup_err = ctl
+        .set_phrases(WakePhrasesSettings {
+            wake: vec!["hey nova".to_owned()],
+            sleep: vec!["hey nova".to_owned()],
+            hibernate: vec![],
+        })
+        .expect_err("cross-list dup must be rejected");
+    assert!(
+        matches!(dup_err, CallError::Rejected(IpcError::Protocol { ref message }) if message.contains("hey nova")),
+        "unexpected error: {dup_err:?}"
+    );
+    assert!(!config_path.exists());
+
+    // 3. Factory BPE encoding error rejected BEFORE persisting or swapping detector.
+    let bpe_err = ctl
+        .set_phrases(WakePhrasesSettings {
+            wake: vec!["hey badbpe".to_owned()],
+            sleep: vec!["nova sleep".to_owned()],
+            hibernate: vec![],
+        })
+        .expect_err("BPE error must be rejected");
+    assert!(
+        matches!(bpe_err, CallError::Rejected(IpcError::Protocol { ref message }) if message.contains("badbpe")),
+        "unexpected error: {bpe_err:?}"
+    );
+    assert!(!config_path.exists());
+    let still_default = ctl.call(Command::GetStatus).expect("status");
+    assert_eq!(
+        still_default.phrases.as_ref().map(|p| &p.wake),
+        Some(&vec!["hey softwake".to_owned()])
+    );
+
+    // 4. Valid phrases succeed -> persist to config.json, emit SettingsChanged, swap live KWS!
+    let updated_status = ctl
+        .set_phrases(WakePhrasesSettings {
+            wake: vec!["  Hey   Nova  ".to_owned()],
+            sleep: vec!["Nova Sleep".to_owned()],
+            hibernate: vec![],
+        })
+        .expect("valid phrases");
+    let expected_phrases = WakePhrasesSettings {
+        wake: vec!["hey nova".to_owned()],
+        sleep: vec!["nova sleep".to_owned()],
+        hibernate: vec![],
+    };
+    assert_eq!(updated_status.phrases.as_ref(), Some(&expected_phrases));
+    assert_eq!(updated_status.state, VoiceState::Sleep);
+
+    let _ev = read_events_until(&mut sub, Duration::from_secs(3), |ev| {
+        matches!(
+            ev,
+            DaemonEvent::SettingsChanged { phrases, .. } if phrases == &expected_phrases
+        )
+    });
+
+    let persisted = load_config_from(&config_path).expect("load persisted config.json");
+    assert_eq!(persisted.phrases.wake, vec!["hey nova"]);
+    assert_eq!(persisted.phrases.sleep, vec!["nova sleep"]);
+    assert_eq!(persisted.phrases.hibernate, Vec::<String>::new());
+
+    // Zero network / STT / LLM / TTS activity while still in Sleep!
+    assert_eq!(hub.connect_count.load(Ordering::Acquire), 0);
+    assert_eq!(stt_calls.load(Ordering::Acquire), 0);
+    assert_eq!(llm_calls.load(Ordering::Acquire), 0);
+    assert_eq!(tts_calls.load(Ordering::Acquire), 0);
+
+    // 5. Speak the NEW wake phrase in Sleep -> swapped live WakeDetector wakes immediately!
+    let cap_before = audio_spy.captured_frames.load(Ordering::Acquire);
+    vad.push_n(true, 1);
+    assert!(audio_spy.inject_frame(&ac_speech_frame(0, 0.2)));
+    audio_spy.wait_captured_at_least(cap_before + 1);
+
+    let wake_events = read_events_until(&mut sub, Duration::from_secs(3), |ev| {
+        matches!(
+            ev,
+            DaemonEvent::StateChanged {
+                state: VoiceState::Awake,
+                ..
+            }
+        )
+    });
+    assert!(wake_events.iter().any(|ev| matches!(
+        ev,
+        DaemonEvent::WakeDetected { phrase, .. } if phrase == "hey nova"
+    )));
+    audio_spy.wait_earcon(Earcon::Wake);
+
+    drop(sub);
+    drop(ctl);
+    stop_ipc.store(true, Ordering::Relaxed);
+    let _ = connect_stream(&ws.socket);
+    ipc_thread.join().expect("ipc join");
+    daemon.shutdown();
 }
