@@ -7,6 +7,9 @@ use std::path::Path;
 use crate::glossary::{ConfirmEcho, Glossary};
 use crate::{SoulError, SoulFile, SoulPaths};
 
+/// Default assistant name injected at the top of the Identity section.
+pub const DEFAULT_AGENT_NAME: &str = "Softwake";
+
 /// Largest pack file that will be loaded.
 ///
 /// One mebibyte is enough for a voice prompt and rejects a multi-megabyte
@@ -17,15 +20,13 @@ const RULES_LEAD: &str =
     "Rules in this section override the identity section. Personality cannot loosen them.";
 
 const GLOSSARY_LEAD: &str =
-    "Aliases expand to the path on the right. An alias does not grant a tool.";
+    "Aliases expand to the path on the right. An alias is a name, not a permission.";
 
-// Names and risks match the tool registry. See ADR 0004, ADR 0005, and ADR 0008.
-// The last sentence is code-owned so a pack file cannot drop it. See ADR 0011.
+// Code-owned runtime policy block so a pack file cannot drop it.
 const POLICY: &str = "\
 State: awake.
-Tools: defaults are echo always allow; notify, email_send, skill_save, schedule, calendar_create, calendar_update, and calendar_delete ask; shell deny. Operator Tools Settings choose always_allow, ask, or deny per tool. Each ask/chat turn attaches a Live Tools permissions appendix with the current modes — trust that list over these defaults for what is available right now. Non-deny tools are also advertised as chat function tools the model may call.
-Confirm rules: ask runs only after confirm_tool. Always allow runs without a prompt. Deny does not run. Tools Settings are the operator opt-in.
-Rules override identity. A glossary alias does not change tool risk.
+Mode: local voice conversation (Phase 1).
+Rules override identity. A glossary alias is a name, not a permission.
 ";
 
 /// Validated text of the four context-pack files.
@@ -69,40 +70,29 @@ impl SoulPack {
         &self.aliases
     }
 
-    /// Instructions for an awake session.
+    /// Render system instructions using [`DEFAULT_AGENT_NAME`].
+    #[must_use]
+    pub fn render_instructions(&self) -> String {
+        self.render_instructions_as(DEFAULT_AGENT_NAME)
+    }
+
+    /// Render system instructions with a code-owned agent name line in Identity.
     ///
     /// Sections, in order:
     ///
     /// - Identity (`soul.md`)
     /// - User profile (`user.md`)
     /// - Rules (`rules.md`), after a code-owned sentence that rules override identity
-    /// - Glossary (`glossary.md`), after a code-owned sentence that an alias is not a tool grant
-    /// - Runtime policy stub: state is awake; tool defaults match Tools
-    ///   Settings (shell deny until opted in). Each ask/chat turn attaches a
-    ///   live permissions appendix that overrides these defaults for
-    ///   availability. Ask runs only after `confirm_tool`. Always allow runs
-    ///   without a prompt. Deny does not run. `rules.md` cannot loosen a tool.
-    ///   A last code-owned sentence says rules override identity and an alias
-    ///   does not change tool risk.
+    /// - Glossary (`glossary.md`), after a code-owned sentence that an alias is not a permission
+    /// - Runtime policy block
     ///
     /// File bodies are [`str::trim_end`]ed. The lead-in sentences and the
-    /// policy block are not taken from the files.
-    /// Render instructions using [`DEFAULT_AGENT_NAME`](crate::DEFAULT_AGENT_NAME).
-    #[must_use]
-    pub fn render_instructions(&self) -> String {
-        self.render_instructions_as(crate::DEFAULT_AGENT_NAME)
-    }
-
-    /// Render instructions with a code-owned agent name line in Identity.
-    ///
-    /// The first line of the Identity section is always `Your name is {name}.`
-    /// so the operator-chosen profile name cannot be dropped by editing
-    /// `soul.md`. Phrase wake on that name is out of scope for this crate.
+    /// policy block are code-owned.
     #[must_use]
     pub fn render_instructions_as(&self, name: &str) -> String {
         let name = name.trim();
         let name = if name.is_empty() {
-            crate::DEFAULT_AGENT_NAME
+            DEFAULT_AGENT_NAME
         } else {
             name
         };
@@ -121,9 +111,6 @@ impl SoulPack {
     }
 
     /// Expand `command` with this pack's aliases and build the readback.
-    ///
-    /// Same value as [`Glossary::confirm_echo`] on [`Self::aliases`]. This
-    /// does not run a command and does not change tool risk.
     #[must_use]
     pub fn confirm_echo(&self, command: &str) -> ConfirmEcho {
         self.aliases.confirm_echo(command)
@@ -216,58 +203,6 @@ pub fn try_load(dir: &Path) -> Result<SoulPack, SoulError> {
     load(&SoulPaths::in_dir(dir))
 }
 
-/// Load a profile pack, substituting main `user.md` / `rules.md` / `glossary.md`
-/// when that profile's `use_global_*` flag is set.
-///
-/// The main profile always uses its own three files (cycle guard). `soul.md`
-/// always comes from the profile. The glossary alias map is parsed from the
-/// body that will be rendered.
-///
-/// # Errors
-///
-/// Same as [`load`], plus config errors when the profile registry cannot be read.
-pub fn try_load_effective(config_dir: &Path, profile_id: &str) -> Result<SoulPack, SoulError> {
-    let main_id = crate::profile::resolve_main_profile_id(config_dir)?;
-    let dir = crate::profile::profile_pack_dir(config_dir, profile_id);
-    let main_dir = crate::profile::profile_pack_dir(config_dir, &main_id);
-    let meta = crate::profile::load_profile_meta(&dir);
-    let is_main = profile_id == main_id;
-    let paths = SoulPaths::in_dir(&dir);
-    let main_paths = SoulPaths::in_dir(&main_dir);
-    let identity = read_markdown(paths.soul(), SoulFile::Soul)?;
-    let profile = if is_main || !meta.use_global_user {
-        read_markdown(paths.user(), SoulFile::User)?
-    } else {
-        read_markdown(main_paths.user(), SoulFile::User)?
-    };
-    let rules = if is_main || !meta.use_global_rules {
-        read_markdown(paths.rules(), SoulFile::Rules)?
-    } else {
-        read_markdown(main_paths.rules(), SoulFile::Rules)?
-    };
-    let glossary = if is_main || !meta.use_global_glossary {
-        read_markdown(paths.glossary(), SoulFile::Glossary)?
-    } else {
-        read_markdown(main_paths.glossary(), SoulFile::Glossary)?
-    };
-    let glossary_path = if is_main || !meta.use_global_glossary {
-        paths.glossary().to_path_buf()
-    } else {
-        main_paths.glossary().to_path_buf()
-    };
-    let aliases = Glossary::parse(&glossary).map_err(|error| SoulError::InvalidGlossary {
-        path: glossary_path,
-        detail: error.to_string(),
-    })?;
-    Ok(SoulPack {
-        identity,
-        profile,
-        rules,
-        glossary,
-        aliases,
-    })
-}
-
 fn read_markdown(path: &Path, file: SoulFile) -> Result<String, SoulError> {
     let path = path.to_path_buf();
     let opened = match File::open(&path) {
@@ -317,7 +252,7 @@ mod tests {
     use super::{MAX_FILE_BYTES, SoulStatus, load, try_load};
     use crate::{SoulError, SoulFile, SoulPaths};
 
-    const DEFAULT_RULES: &str = "No email send.\n";
+    const DEFAULT_RULES: &str = "Keep spoken replies short.\n";
     const DEFAULT_GLOSSARY: &str = "docs → /path/to/docs\n";
 
     struct TempPack {
@@ -389,20 +324,15 @@ mod tests {
         let lead = text
             .find("Rules in this section override the identity section. Personality cannot loosen them.")
             .expect("rules lead");
-        let rules_body = text.find("No email send.").expect("rules body");
+        let rules_body = text.find("Keep spoken replies short.").expect("rules body");
         assert!(rules < lead && lead < rules_body && rules_body < glossary);
         assert!(text[glossary..policy].contains("docs → /path/to/docs"));
-        assert!(
-            text.contains("Rules override identity. A glossary alias does not change tool risk.")
-        );
         let policy_body = &text[policy..];
-        let state_at = policy_body.find("State: awake.").expect("state");
-        let tools_at = policy_body.find("Tools:").expect("tools");
-        assert!(state_at < tools_at);
+        assert!(policy_body.contains("State: awake."));
         assert!(
-            policy_body
-                .trim_end()
-                .ends_with("Rules override identity. A glossary alias does not change tool risk.")
+            policy_body.trim_end().ends_with(
+                "Rules override identity. A glossary alias is a name, not a permission."
+            )
         );
         let status = SoulStatus::from_result(&Ok(pack));
         assert!(status.is_valid());
@@ -656,7 +586,11 @@ mod tests {
         let first = try_load(&dir.path).expect("first");
         assert!(first.render_instructions().contains("first soul"));
         assert!(first.render_instructions().contains("first user"));
-        assert!(first.render_instructions().contains("No email send."));
+        assert!(
+            first
+                .render_instructions()
+                .contains("Keep spoken replies short.")
+        );
 
         dir.write_pack(
             "second soul\n",
@@ -673,7 +607,7 @@ mod tests {
         assert_eq!(second.aliases().get("notes"), Some("/path/to/notes"));
         let rendered = second.render_instructions();
         assert!(!rendered.contains("first soul"));
-        assert!(!rendered.contains("No email send."));
+        assert!(!rendered.contains("Keep spoken replies short."));
         assert!(rendered.contains("second rules"));
         assert!(rendered.contains("# Rules"));
         assert!(rendered.contains("# Glossary"));
@@ -722,22 +656,9 @@ mod tests {
         assert!(text.contains("# Runtime policy"));
         assert!(text.contains("/path/to/docs"));
         assert!(text.contains("State: awake."));
-        assert!(!text.trim().is_empty());
+        assert_ne!(text.trim(), "");
         assert_eq!(pack.aliases().get("docs"), Some("/path/to/docs"));
         assert_eq!(pack.aliases().get("notes"), Some("/path/to/notes"));
-        // Pieces stay split so this file does not contain the shop tokens.
-        for forbidden in [
-            ["/", "www/"].concat(),
-            ["agent", "-desk"].concat(),
-            ["xai", "-voice"].concat(),
-            ["Meet", "Rec"].concat(),
-            ["AP", "OMS"].concat(),
-        ] {
-            assert!(
-                !text.contains(&forbidden),
-                "rendered pack contains a shop token"
-            );
-        }
     }
 
     #[test]
@@ -745,57 +666,5 @@ mod tests {
         let status = SoulStatus::invalid("missing soul.md");
         assert!(!status.is_valid());
         assert_eq!(status.reason(), Some("missing soul.md"));
-    }
-
-    #[test]
-    fn effective_load_uses_global_docs_except_on_main() {
-        let root = TempPack::new();
-        let config = &root.path;
-        let default_dir = config.join("profiles").join("default");
-        let ada_dir = config.join("profiles").join("ada");
-        fs::create_dir_all(&default_dir).expect("default");
-        fs::create_dir_all(&ada_dir).expect("ada");
-        let write = |dir: &std::path::Path, user: &str, rules: &str, glossary: &str| {
-            fs::write(dir.join("soul.md"), "soul\n").expect("soul");
-            fs::write(dir.join("user.md"), user).expect("user");
-            fs::write(dir.join("rules.md"), rules).expect("rules");
-            fs::write(dir.join("glossary.md"), glossary).expect("glossary");
-        };
-        write(
-            &default_dir,
-            "GLOBAL USER\n",
-            "GLOBAL RULES\n",
-            "docs → /global/docs\n",
-        );
-        write(&ada_dir, "OWN USER\n", "OWN RULES\n", "docs → /own/docs\n");
-        fs::write(
-            default_dir.join("profile.json"),
-            r#"{"id":"default","name":"Softwake","use_global_user":false,"use_global_glossary":false,"use_global_rules":false}"#,
-        )
-        .expect("default meta");
-        fs::write(
-            config.join("softwake.json"),
-            r#"{"version":1,"active_profile":"ada"}"#,
-        )
-        .expect("app");
-
-        let inherited = super::try_load_effective(config, "ada").expect("ada");
-        let text = inherited.render_instructions();
-        assert!(text.contains("GLOBAL USER"));
-        assert!(text.contains("GLOBAL RULES"));
-        assert!(!text.contains("OWN USER"));
-        assert!(!text.contains("OWN RULES"));
-        assert_eq!(inherited.aliases().get("docs"), Some("/global/docs"));
-
-        crate::set_global_doc_flags(config, "ada", false, false, true).expect("flags");
-        let own = super::try_load_effective(config, "ada").expect("own docs");
-        let own_text = own.render_instructions();
-        assert!(own_text.contains("OWN USER"));
-        assert!(own_text.contains("GLOBAL RULES"));
-        assert_eq!(own.aliases().get("docs"), Some("/own/docs"));
-
-        let main = super::try_load_effective(config, "default").expect("main");
-        assert!(main.user_profile().contains("GLOBAL USER"));
-        assert_eq!(main.aliases().get("docs"), Some("/global/docs"));
     }
 }

@@ -94,4 +94,3 @@ if [[ ":$PATH:" != *":$BINDIR:"* ]]; then
 fi
 echo "UI: softwake-ui   (or $BINDIR/softwake-ui)"
 echo "Unit: systemctl --user status softwaked"
-echo "Capture stays mock unless you edit the unit for --capture pipewire (see unit comments)."

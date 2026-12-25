@@ -1,45 +1,21 @@
-//! Awake speech-to-text and text-to-speech boundary.
+//! Awake voice conversation boundary (STT, LLM, TTS).
 //!
-//! Softwake listens for wake phrases while asleep through
-//! [`softwake_wake`](../softwake_wake). Once awake, a streaming STT path and a
-//! TTS path may act. That choice is [ADR 0007](../../docs/ADR-0007-awake-stt-tts.md):
-//! sherpa-onnx streaming ASR for local STT, with [`MockStt`] / [`MockTts`] as
-//! the default CI-safe path. An optional xAI cloud STT/TTS connector lives in
-//! `softwake-providers` behind `live-http`. Cloud-only is not the only path.
+//! Softwake listens for wake phrases while asleep through `softwake-wake`.
+//! Once awake, [`SpeechToText`], [`ConversationEngine`], and [`TextToSpeech`]
+//! form the Phase-1 local conversation pipeline (ADR-0054).
 //!
-//! Weights are not linked. The `sherpa-asr` and `sherpa-tts` features compile
-//! stubs that document where models will load. Default `cargo test` does not
-//! enable those features and does not download anything.
+//! PR 1 provides the clean trait boundaries, PCM/WAV helpers, model directory
+//! paths, and CI-safe mocks ([`MockStt`], [`MockConversationEngine`],
+//! [`MockTts`]). Local Smart Turn, Moonshine/Parakeet STT, managed `llama.cpp`
+//! Vulkan LLM, and Kokoro-82M streaming TTS plug into these boundaries in PR 4.
 
-mod barge;
-mod energy_utt;
 mod mock;
 mod pcm_wav;
-mod playback;
-#[cfg(feature = "sherpa-asr")]
-mod sherpa_asr;
-#[cfg(feature = "sherpa-tts")]
-mod sherpa_tts;
 mod xdg;
 
-pub use barge::{BARGE_FRAMES, BARGE_RMS, BargeDetector};
-pub use energy_utt::{
-    CAPTURE_FRAME_MS, EnergyUtterance, SILENCE_FRAMES_END, SILENCE_FRAMES_END_MAX,
-    SILENCE_FRAMES_END_MIN, SILENCE_RMS, START_FRAMES, START_RMS, silence_frames_from_ms,
-};
-pub use mock::{MockStt, MockTts};
+pub use mock::{MockConversationEngine, MockStt, MockTts};
 pub use pcm_wav::{TALK_MAX_SAMPLES, TALK_MIN_SAMPLES, TalkBuffer, wav_from_pcm16};
-pub use playback::{
-    INPUT_MUTE_TEST_LOCK, Mp3PipePlayer, PLAYBACK_MUTE_GRACE, PLAYBACK_TIMEOUT, PcmPipePlayer,
-    PlaybackMode, PlayedClip, begin_input_mute, clear_input_mute_for_test, end_input_mute,
-    force_clear_input_mute, input_muted, interrupt_playback, play_audio, play_audio_with_interrupt,
-    play_mp3_pipe_start, play_pcm_pipe_start, wait_for_playback_idle,
-};
-#[cfg(feature = "sherpa-asr")]
-pub use sherpa_asr::SherpaAsr;
-#[cfg(feature = "sherpa-tts")]
-pub use sherpa_tts::SherpaTts;
-pub use xdg::{asr_model_dir, tts_model_dir};
+pub use xdg::{asr_model_dir, llm_model_dir, tts_model_dir};
 
 use std::fmt;
 
@@ -85,14 +61,12 @@ impl fmt::Display for TranscriptEvent {
 
 /// Streaming speech-to-text while the daemon is awake.
 ///
-/// Implementations may produce zero or more [`TranscriptEvent`] values from
-/// PCM, or from an inject path used by mocks and the typed demo. Sleep and
-/// hibernate must not feed an acting STT channel.
+/// Sleep and hibernate must not feed an acting STT channel.
 pub trait SpeechToText {
     /// Backend failure while decoding or configuring the engine.
     type Error: std::error::Error;
 
-    /// Feed one window of interleaved 16-bit mono PCM (wake format: 16 kHz).
+    /// Feed one window of interleaved 16-bit mono PCM (16 kHz).
     ///
     /// Returns the next transcript event when the engine has one, or `Ok(None)`
     /// when the window produced nothing yet.
@@ -105,25 +79,46 @@ pub trait SpeechToText {
 
 /// Text-to-speech while the daemon is awake.
 ///
-/// The default mock records strings instead of opening a speaker. Sleep and
-/// hibernate prefer silence: do not call [`TextToSpeech::speak`] unless a
-/// future status-beep policy explicitly allows it.
+/// The default mock records strings instead of opening an audio device.
+/// Subprocess playback (`ffplay`/`mpv`) is intentionally absent; in-process
+/// PCM streaming lands with `softwake-audio` (PR 2) and Kokoro-82M (PR 4).
 pub trait TextToSpeech {
-    /// Backend failure while synthesizing or playing.
+    /// Backend failure while synthesizing audio.
     type Error: std::error::Error;
 
     /// Speak one utterance, or record it in a mock sink.
     ///
     /// # Errors
     ///
-    /// Returns the backend error when synthesis or playback fails.
+    /// Returns the backend error when synthesis fails.
     fn speak(&mut self, text: &str) -> Result<(), Self::Error>;
+}
+
+/// Local awake conversation engine boundary (PR 4 plugs in `llama.cpp`).
+///
+/// Receives the validated system prompt rendered by `softwake-soul` and one
+/// user utterance, and returns the assistant reply text. Must only be invoked
+/// while the daemon is in `VoiceState::Awake`.
+pub trait ConversationEngine {
+    /// Backend failure while generating a reply.
+    type Error: std::error::Error;
+
+    /// Generate a reply for `user_text` under `system_prompt`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend error when inference fails.
+    fn respond(&mut self, system_prompt: &str, user_text: &str) -> Result<String, Self::Error>;
+
+    /// Clear conversation turn history when returning to sleep.
+    fn reset(&mut self);
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        MockStt, MockTts, SpeechToText, TextToSpeech, TranscriptEvent, asr_model_dir, tts_model_dir,
+        ConversationEngine, MockConversationEngine, MockStt, MockTts, SpeechToText, TextToSpeech,
+        TranscriptEvent, asr_model_dir, llm_model_dir, tts_model_dir,
     };
 
     #[test]
@@ -170,10 +165,22 @@ mod tests {
     }
 
     #[test]
-    fn xdg_model_dirs_end_with_asr_and_tts() {
+    fn mock_conversation_engine_replies_and_resets() {
+        let mut engine = MockConversationEngine::new("acknowledged");
+        let reply = engine.respond("system", "ping").unwrap();
+        assert_eq!(reply, "acknowledged");
+        assert_eq!(engine.turns().len(), 1);
+        engine.reset();
+        assert_eq!(engine.turns(), []);
+    }
+
+    #[test]
+    fn xdg_model_dirs_end_with_asr_llm_and_tts() {
         let asr = asr_model_dir();
+        let llm = llm_model_dir();
         let tts = tts_model_dir();
         assert!(asr.ends_with("softwake/asr") || asr.ends_with("softwake\\asr"));
+        assert!(llm.ends_with("softwake/llm") || llm.ends_with("softwake\\llm"));
         assert!(tts.ends_with("softwake/tts") || tts.ends_with("softwake\\tts"));
     }
 }

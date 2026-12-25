@@ -515,25 +515,7 @@ impl ServerConnection {
                     message,
                 })
             }
-            ClientMessage::Request { .. }
-            | ClientMessage::ToolRequest { .. }
-            | ClientMessage::ConfirmTool { .. }
-            | ClientMessage::CancelTool { .. }
-            | ClientMessage::Ask { .. }
-            | ClientMessage::Wake { .. }
-            | ClientMessage::TalkStart { .. }
-            | ClientMessage::TalkStop { .. }
-            | ClientMessage::SetVoiceTest { .. }
-            | ClientMessage::SetMicMute { .. }
-            | ClientMessage::CancelAsk { .. }
-            | ClientMessage::ReloadKws { .. }
-            | ClientMessage::ReloadUtterance { .. }
-            | ClientMessage::ReloadPlayback { .. }
-            | ClientMessage::ReloadVoiceAgent { .. }
-            | ClientMessage::SeedChat { .. }
-            | ClientMessage::DropChatTurns { .. }
-            | ClientMessage::RoomPost { .. }
-            | ClientMessage::SetOpenRoom { .. } => {
+            ClientMessage::Request { .. } | ClientMessage::SetMicMute { .. } => {
                 let message = "expected a hello message".to_owned();
                 endpoint.write(&ServerMessage::HelloRejected {
                     protocol_version: PROTOCOL_VERSION,
@@ -696,261 +678,23 @@ impl Client {
         self.round_trip(&ClientMessage::Request { id, command }, id)
     }
 
-    /// Send one tool request and return its status.
+    /// Mute or unmute microphone listening.
     ///
     /// # Errors
     ///
-    /// Returns [`CallError`] on transport failure, a mismatched response id,
-    /// or a rejected tool call.
-    pub fn call_tool(&mut self, name: &str, args: &[String]) -> Result<Status, CallError> {
-        let id = self.allocate_id();
-        self.round_trip(
-            &ClientMessage::ToolRequest {
-                id,
-                name: name.to_owned(),
-                args: args.to_vec(),
-            },
-            id,
-        )
-    }
-
-    /// Send one wake and return its status.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CallError`] on transport failure, a mismatched response id,
-    /// or a rejected wake.
-    pub fn call_wake(&mut self) -> Result<Status, CallError> {
-        let id = self.allocate_id();
-        self.round_trip(&ClientMessage::Wake { id }, id)
-    }
-
-    /// Send one ask and return its status.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CallError`] on transport failure, a mismatched response id,
-    /// or a rejected ask.
-    pub fn call_ask(&mut self, text: &str) -> Result<Status, CallError> {
-        let id = self.allocate_id();
-        self.round_trip(
-            &ClientMessage::Ask {
-                id,
-                text: text.to_owned(),
-            },
-            id,
-        )
-    }
-
-    /// Seed the awake session with prior HUD turns (no-op if already seeded).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CallError`] on transport failure or a rejected seed.
-    pub fn call_seed_chat(&mut self, turns: Vec<crate::SeedChatTurn>) -> Result<Status, CallError> {
-        let id = self.allocate_id();
-        self.round_trip(&ClientMessage::SeedChat { id, turns }, id)
-    }
-
-    /// Best-effort drop matching turns from the open model session (HUD delete).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CallError`] on transport failure or a rejected drop.
-    pub fn call_drop_chat_turns(
-        &mut self,
-        turns: Vec<crate::SeedChatTurn>,
-    ) -> Result<Status, CallError> {
-        let id = self.allocate_id();
-        self.round_trip(&ClientMessage::DropChatTurns { id, turns }, id)
-    }
-
-    /// Tell the daemon which HUD room composer is open.
-    ///
-    /// `None` or blank returns finished speech to the active profile.
-    /// Does not start or stop the Voice Agent session.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CallError`] on transport failure.
-    pub fn call_set_open_room(&mut self, room_id: Option<&str>) -> Result<Status, CallError> {
-        let id = self.allocate_id();
-        self.round_trip(
-            &ClientMessage::SetOpenRoom {
-                id,
-                room_id: room_id.map(str::to_owned),
-            },
-            id,
-        )
-    }
-
-    /// Operator posts into a room; members may choose to reply (ADR-0052).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CallError`] on transport failure or a rejected room post.
-    pub fn call_room_post(&mut self, room_id: &str, text: &str) -> Result<Status, CallError> {
-        let id = self.allocate_id();
-        self.round_trip(
-            &ClientMessage::RoomPost {
-                id,
-                room_id: room_id.to_owned(),
-                text: text.to_owned(),
-            },
-            id,
-        )
-    }
-
-    /// Arm press-to-talk on the daemon.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CallError`] on transport failure or a rejected start.
-    pub fn call_talk_start(&mut self) -> Result<Status, CallError> {
-        let id = self.allocate_id();
-        self.round_trip(&ClientMessage::TalkStart { id }, id)
-    }
-
-    /// Release press-to-talk and return the ask status.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CallError`] on transport failure or a rejected stop.
-    pub fn call_talk_stop(&mut self) -> Result<Status, CallError> {
-        let id = self.allocate_id();
-        self.round_trip(&ClientMessage::TalkStop { id }, id)
-    }
-
-    /// Turn voice test mode on or off and return the status.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CallError`] on transport failure or a rejected update.
-    pub fn set_voice_test(&mut self, enabled: bool) -> Result<Status, CallError> {
-        let id = self.allocate_id();
-        self.round_trip(&ClientMessage::SetVoiceTest { id, enabled }, id)
-    }
-
-    /// Mute or unmute mic listening (KWS / PTT / free-speech). Typed ask stays up.
-    ///
-    /// # Errors
-    ///
-    /// Socket or protocol failure.
+    /// Returns [`CallError`] on transport failure or a rejected request.
     pub fn set_mic_mute(&mut self, muted: bool) -> Result<Status, CallError> {
         let id = self.allocate_id();
         self.round_trip(&ClientMessage::SetMicMute { id, muted }, id)
     }
 
-    /// Ask the daemon to abort an in-flight ask/stream (ADR-0048).
+    /// Register interest in daemon push events (placeholder wired in PR 5).
     ///
     /// # Errors
     ///
-    /// Returns [`CallError`] when the daemon is unreachable or rejects.
-    pub fn call_cancel_ask(&mut self) -> Result<Status, CallError> {
-        let id = self.allocate_id();
-        self.round_trip(&ClientMessage::CancelAsk { id }, id)
-    }
-
-    /// Rebuild the KWS detector from current `softwake.json` / env thresholds.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CallError`] on transport failure or a rejected reload.
-    pub fn reload_kws(&mut self) -> Result<Status, CallError> {
-        let id = self.allocate_id();
-        self.round_trip(&ClientMessage::ReloadKws { id }, id)
-    }
-
-    /// Re-read free-speech end silence from `softwake.json` / env.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CallError`] on transport failure or a rejected reload.
-    pub fn reload_utterance(&mut self) -> Result<Status, CallError> {
-        let id = self.allocate_id();
-        self.round_trip(&ClientMessage::ReloadUtterance { id }, id)
-    }
-
-    /// Re-read Voice Agent S2S mode from `softwake.json` / env and apply live.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CallError`] on transport failure or a rejected reload.
-    pub fn reload_voice_agent(&mut self) -> Result<Status, CallError> {
-        let id = self.allocate_id();
-        self.round_trip(&ClientMessage::ReloadVoiceAgent { id }, id)
-    }
-
-    /// Re-read the TTS playback reaper deadline from `softwake.json` / env.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CallError`] on transport failure or a rejected reload.
-    pub fn reload_playback(&mut self) -> Result<Status, CallError> {
-        let id = self.allocate_id();
-        self.round_trip(&ClientMessage::ReloadPlayback { id }, id)
-    }
-
-    /// Confirm the pending tool and return the status after it runs.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CallError`] on transport failure, a mismatched response id,
-    /// or a rejected confirmation.
-    pub fn confirm_tool(&mut self, pending_id: &str) -> Result<Status, CallError> {
-        self.confirm_tool_named(pending_id, None)
-    }
-
-    /// [`Self::confirm_tool`] with an optional name check.
-    ///
-    /// # Errors
-    ///
-    /// See [`Self::confirm_tool`].
-    pub fn confirm_tool_named(
-        &mut self,
-        pending_id: &str,
-        name: Option<&str>,
-    ) -> Result<Status, CallError> {
-        let id = self.allocate_id();
-        self.round_trip(
-            &ClientMessage::ConfirmTool {
-                id,
-                pending_id: pending_id.to_owned(),
-                name: name.map(str::to_owned),
-            },
-            id,
-        )
-    }
-
-    /// Clear the pending confirmation without running the tool.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CallError`] on transport failure, a mismatched response id,
-    /// or an unknown pending id.
-    pub fn cancel_tool(&mut self, pending_id: &str) -> Result<Status, CallError> {
-        self.cancel_tool_named(pending_id, None)
-    }
-
-    /// [`Self::cancel_tool`] with an optional name check.
-    ///
-    /// # Errors
-    ///
-    /// See [`Self::cancel_tool`].
-    pub fn cancel_tool_named(
-        &mut self,
-        pending_id: &str,
-        name: Option<&str>,
-    ) -> Result<Status, CallError> {
-        let id = self.allocate_id();
-        self.round_trip(
-            &ClientMessage::CancelTool {
-                id,
-                pending_id: pending_id.to_owned(),
-                name: name.map(str::to_owned),
-            },
-            id,
-        )
+    /// Returns [`CallError`] on transport failure or a rejected command.
+    pub fn subscribe_events(&mut self) -> Result<Status, CallError> {
+        self.call(Command::SubscribeEvents)
     }
 
     fn allocate_id(&mut self) -> u64 {
@@ -1012,9 +756,7 @@ mod tests {
         Client, Listener, PORT_FILE_NAME, ServerConnection, SocketError, resolve_socket_path,
         resolve_socket_path_from,
     };
-    use crate::{
-        ClientMessage, Command, PROTOCOL_VERSION, ResponseBody, ServerMessage, Status, VoiceState,
-    };
+    use crate::{ClientMessage, Command, ResponseBody, ServerMessage, Status, VoiceState};
 
     struct TempEndpoint {
         dir: PathBuf,
@@ -1119,25 +861,12 @@ mod tests {
                         state: VoiceState::Sleep,
                         capture_running: true,
                         capture_level: None,
+                        mic_muted: false,
                         soul_reload_pending: false,
                         soul: None,
-                        message: None,
-                        detail: None,
-                        pending_tool: None,
-                        last_tool: None,
-                        talking: false,
-                        auto_listening: false,
-                        context_used: None,
-                        context_limit: None,
-                        context_compacted: false,
-                        context_compact_at: None,
-                        voice_test: false,
-                        voice_agent_s2s: false,
-                        mic_muted: false,
                         phase: None,
+                        detail: None,
                         build: None,
-                        operator_said: None,
-                        operator_said_seq: 0,
                     }),
                 })
                 .expect("response");

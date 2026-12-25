@@ -7,9 +7,6 @@
 //! On Linux the transport is a Unix domain socket ([ADR 0003] and
 //! [ADR 0019](../../docs/ADR-0019-multiplatform-releases.md)). On Windows the
 //! same framing rides TCP localhost with a port file at the resolved path.
-//!
-//! `set_config` is intentionally absent until the daemon can validate a
-//! configuration document.
 
 mod framing;
 mod socket;
@@ -22,6 +19,6 @@ pub use socket::{
     resolve_socket_path_from,
 };
 pub use types::{
-    ClientMessage, Command, Event, IpcError, PROTOCOL_VERSION, PendingTool, ResponseBody,
-    SeedChatTurn, ServerMessage, SoulReport, Status, VoiceState,
+    ClientMessage, Command, Event, IpcError, PROTOCOL_VERSION, ResponseBody, ServerMessage,
+    SoulReport, Status, VoiceState,
 };
