@@ -10,7 +10,10 @@
     <main class="shell">
       <header class="header">
         <h1>Softwake</h1>
-        <span id="state-pill" class="pill pill-sleep">sleep</span>
+        <div class="pills">
+          <span id="phase-pill" class="pill pill-idle">idle</span>
+          <span id="state-pill" class="pill pill-sleep">sleep</span>
+        </div>
       </header>
 
       <section class="card">
@@ -25,6 +28,10 @@
         <div class="row">
           <span class="label">Soul pack</span>
           <span id="soul-value">…</span>
+        </div>
+        <div class="row">
+          <span class="label">Local models</span>
+          <span id="setup-value">…</span>
         </div>
         <div class="row">
           <span class="label">Detail</span>

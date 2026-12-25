@@ -4,6 +4,11 @@ description = "Read voice state from the daemon."
 commands.allow = ["status"]
 
 [[permission]]
+identifier = "allow-setup-status"
+description = "Read local model and soul-pack setup status from the daemon."
+commands.allow = ["setup_status"]
+
+[[permission]]
 identifier = "allow-wake"
 description = "Enter awake from sleep when the soul pack is valid."
 commands.allow = ["wake"]
@@ -27,6 +32,11 @@ commands.allow = ["resume"]
 identifier = "allow-set-mic-mute"
 description = "Mute or unmute microphone listening."
 commands.allow = ["set_mic_mute"]
+
+[[permission]]
+identifier = "allow-send-text-turn"
+description = "Send a typed text conversation turn while awake."
+commands.allow = ["send_text_turn"]
 
 [[permission]]
 identifier = "allow-reload-soul"

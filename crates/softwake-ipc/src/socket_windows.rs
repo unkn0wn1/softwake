@@ -17,7 +17,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::framing::{TransportError, read_message, write_message};
-use crate::{ClientMessage, Command, IpcError, PROTOCOL_VERSION, ServerMessage, Status};
+use crate::{
+    ClientMessage, Command, DaemonEvent, IpcError, PROTOCOL_VERSION, ServerMessage, SetupStatus,
+    Status,
+};
 
 /// File name inside the Softwake runtime directory on Windows.
 const PORT_FILE_NAME: &str = "softwaked.port";
@@ -27,7 +30,7 @@ pub const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SOCKET_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 
-const MAX_MESSAGES_PER_CALL: u32 = 64;
+const MAX_MESSAGES_PER_CALL: u32 = 256;
 
 /// Stream type for this platform (TCP).
 pub type IpcStream = TcpStream;
@@ -515,7 +518,9 @@ impl ServerConnection {
                     message,
                 })
             }
-            ClientMessage::Request { .. } | ClientMessage::SetMicMute { .. } => {
+            ClientMessage::Request { .. }
+            | ClientMessage::SetMicMute { .. }
+            | ClientMessage::SendTextTurn { .. } => {
                 let message = "expected a hello message".to_owned();
                 endpoint.write(&ServerMessage::HelloRejected {
                     protocol_version: PROTOCOL_VERSION,
@@ -688,13 +693,55 @@ impl Client {
         self.round_trip(&ClientMessage::SetMicMute { id, muted }, id)
     }
 
-    /// Register interest in daemon push events (placeholder wired in PR 5).
+    /// Submit a typed text turn while awake.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallError`] on transport failure or a rejected request.
+    pub fn send_text_turn(&mut self, text: impl Into<String>) -> Result<Status, CallError> {
+        let id = self.allocate_id();
+        self.round_trip(
+            &ClientMessage::SendTextTurn {
+                id,
+                text: text.into(),
+            },
+            id,
+        )
+    }
+
+    /// Inspect local model and soul-pack setup status.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallError`] on transport failure or missing setup payload.
+    pub fn get_setup_status(&mut self) -> Result<SetupStatus, CallError> {
+        let status = self.call(Command::GetSetupStatus)?;
+        status.setup.ok_or_else(|| {
+            TransportError::protocol("daemon omitted setup payload in GetSetupStatus").into()
+        })
+    }
+
+    /// Register interest in daemon push events.
     ///
     /// # Errors
     ///
     /// Returns [`CallError`] on transport failure or a rejected command.
     pub fn subscribe_events(&mut self) -> Result<Status, CallError> {
         self.call(Command::SubscribeEvents)
+    }
+
+    /// Read the next push [`DaemonEvent`] from a subscribed connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallError`] on disconnect, timeout, or unexpected non-event frame.
+    pub fn read_event(&mut self) -> Result<DaemonEvent, CallError> {
+        match self.read()? {
+            ServerMessage::Event { body } => Ok(body),
+            other => Err(
+                TransportError::protocol(format!("expected daemon event, got {other:?}")).into(),
+            ),
+        }
     }
 
     fn allocate_id(&mut self) -> u64 {
@@ -756,7 +803,9 @@ mod tests {
         Client, Listener, PORT_FILE_NAME, ServerConnection, SocketError, resolve_socket_path,
         resolve_socket_path_from,
     };
-    use crate::{ClientMessage, Command, ResponseBody, ServerMessage, Status, VoiceState};
+    use crate::{
+        ClientMessage, Command, ResponseBody, ServerMessage, Status, TurnPhase, VoiceState,
+    };
 
     struct TempEndpoint {
         dir: PathBuf,
@@ -859,12 +908,13 @@ mod tests {
                     id,
                     body: ResponseBody::ok(Status {
                         state: VoiceState::Sleep,
+                        turn_phase: TurnPhase::Idle,
                         capture_running: true,
                         capture_level: None,
                         mic_muted: false,
                         soul_reload_pending: false,
                         soul: None,
-                        phase: None,
+                        setup: None,
                         detail: None,
                         build: None,
                     }),

@@ -1,7 +1,7 @@
-//! Tauri commands wired to the slimmed Phase-1 `softwake-ipc` schema.
+//! Tauri commands wired to the Phase-1 `softwake-ipc` schema.
 
 use serde::Serialize;
-use softwake_ipc::{Client, Command, Status, resolve_socket_path};
+use softwake_ipc::{Client, Command, SetupStatus, Status, resolve_socket_path};
 
 fn connect() -> Result<Client, String> {
     let path = resolve_socket_path(None).map_err(|error| error.to_string())?;
@@ -21,6 +21,17 @@ fn call(command: Command) -> Result<Status, String> {
 #[tauri::command]
 pub fn status() -> Result<Status, String> {
     call(Command::GetStatus)
+}
+
+/// Inspect local Phase-1 model and soul-pack setup status.
+///
+/// # Errors
+///
+/// Returns the daemon or socket error as text.
+#[tauri::command]
+pub fn setup_status() -> Result<SetupStatus, String> {
+    let mut client = connect()?;
+    client.get_setup_status().map_err(|error| error.to_string())
 }
 
 /// Enter awake from sleep when the soul pack is valid.
@@ -73,6 +84,19 @@ pub fn set_mic_mute(muted: bool) -> Result<Status, String> {
     let mut client = connect()?;
     client
         .set_mic_mute(muted)
+        .map_err(|error| error.to_string())
+}
+
+/// Submit a typed text conversation turn while awake.
+///
+/// # Errors
+///
+/// Returns the daemon or socket error as text.
+#[tauri::command]
+pub fn send_text_turn(text: String) -> Result<Status, String> {
+    let mut client = connect()?;
+    client
+        .send_text_turn(text)
         .map_err(|error| error.to_string())
 }
 

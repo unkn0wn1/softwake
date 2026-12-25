@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   rust:
-    name: fmt, clippy, test
+    name: fmt, clippy, test (Linux)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -25,16 +25,14 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      # softwake-ui links WebKitGTK. softwake-providers links libdbus for the
-      # Secret Service client inside the keyring crate. A stock ubuntu-latest
-      # image does not already provide these. Do not install gnome-keyring,
-      # kwallet, or libsecret.
+      # softwake-ui links WebKitGTK; softwake-audio/cpal-native links ALSA.
       - name: Install UI and audio system libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             libasound2-dev \
             pkg-config \
+            cmake \
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
@@ -47,7 +45,6 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        # assert_is_empty is new on stable 1.99; allow until a workspace cleanup PR.
         run: |
           cargo clippy --workspace --all-targets -- -D warnings -A clippy::assert_is_empty
           cargo clippy -p softwake-audio --features cpal-native --all-targets -- -D warnings -A clippy::assert_is_empty
@@ -58,15 +55,14 @@ jobs:
           timeout 10m cargo test --workspace
           timeout 5m cargo test -p softwake-audio --features cpal-native
 
-      - name: Build
+      - name: Build workspace
         run: cargo build --workspace --all-targets
 
-      # Default workspace builds omit optional live-http. Telegram + providers
-      # HTTPS paths only compile under this feature — prove it on Linux too.
-      - name: Check live-http (Linux)
+      - name: Check local voice & native audio features (Linux)
         run: |
-          cargo check -p softwake-daemon --features live-http
-          cargo check -p softwake-ui --features live-http
+          cargo check -p softwake-wake --features sherpa-local
+          cargo check -p softwake-voice --features sherpa-local,smart-turn
+          cargo check -p softwake-daemon --features local-full
 
   windows-check:
     name: windows target check
@@ -78,12 +74,9 @@ jobs:
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Check workspace (Windows)
-        # Full test/UI parity stays on ubuntu. This job proves the Windows
-        # IPC + FS cfg + WASAPI stub compile. softwake-ui needs WebView2, which
-        # windows-latest provides.
+      - name: Check workspace and local-full daemon (Windows)
+        # Proves Windows MSVC builds cpal WASAPI + AEC3 + sherpa-onnx + ort Smart Turn
+        # and the Tauri 2 WebView2 UI cleanly.
         run: |
           cargo check --workspace
-          cargo check -p softwake-daemon --features live-http,wasapi-capture
-          cargo check -p softwake-ui --features live-http
-
+          cargo check -p softwake-daemon --features local-full

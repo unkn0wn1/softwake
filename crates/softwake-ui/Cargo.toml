@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 rust-version.workspace = true
-description = "Softwake Phase-1 desktop shell (system tray, HUD, and voice controls)."
+description = "Softwake Phase-1 desktop shell (system tray, push-event HUD, and voice controls)."
 
 [lib]
 name = "softwake_ui"
@@ -27,8 +27,6 @@ tauri = { version = "2", features = ["tray-icon", "image-png"] }
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
-# Temporary no-op shim for existing ci.yml until workflow updates land.
-live-http = []
 
 [lints]
 workspace = true

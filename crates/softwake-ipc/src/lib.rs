@@ -1,10 +1,10 @@
 //! Daemon and UI protocol.
 //!
 //! A client sends [`ClientMessage`] values and the daemon replies with
-//! [`ServerMessage`] values. Each value is one line of JSON. See [`framing`]
-//! for the line rules and [`socket`] for the path and the version handshake.
+//! [`ServerMessage`] values. Subscribed clients receive push [`DaemonEvent`]
+//! lines over the same newline-delimited JSON stream.
 //!
-//! On Linux the transport is a Unix domain socket ([ADR 0003] and
+//! On Linux/macOS the transport is a Unix domain socket ([ADR 0003] and
 //! [ADR 0019](../../docs/ADR-0019-multiplatform-releases.md)). On Windows the
 //! same framing rides TCP localhost with a port file at the resolved path.
 
@@ -19,6 +19,6 @@ pub use socket::{
     resolve_socket_path_from,
 };
 pub use types::{
-    ClientMessage, Command, Event, IpcError, PROTOCOL_VERSION, ResponseBody, ServerMessage,
-    SoulReport, Status, VoiceState,
+    ClientMessage, Command, DaemonEvent, Event, IpcError, ModelCheckStatus, PROTOCOL_VERSION,
+    ResponseBody, ServerMessage, SetupStatus, SoulReport, Status, TurnPhase, VoiceState,
 };

@@ -1,0 +1,412 @@
+//! Conversation Worker Actor Thread (`worker`).
+//!
+//! Runs STT -> streaming LLM -> streaming Kokoro TTS strictly off the
+//! real-time audio and supervisor threads, pushing incremental [`TurnEvent`]s
+//! back to the Supervisor and synthesized 16 kHz PCM directly into
+//! [`PlaybackAudioSink`].
+
+use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+
+use softwake_voice::{
+    AudioSink, CancelToken, ConversationEngine, LlmBackend, LocalConversationEngine, SttEngine,
+    TtsEngine, TurnEvent, TurnOutcome, VoiceError,
+};
+
+use crate::audio_sink::PlaybackAudioSink;
+use crate::supervisor::SupervisorMsg;
+
+/// Commands dispatched from Supervisor to the Conversation Worker thread.
+pub enum WorkerCmd {
+    /// Optional warm-up hook invoked on `Sleep -> Awake` (`Effect::OpenSession`).
+    PrepareSession,
+    /// Execute a voice turn from finalized 16 kHz mono PCM.
+    RunAudioTurn {
+        /// Monotonic turn sequence ID used to ignore stale events after barge-in/sleep.
+        turn_id: u64,
+        /// Finalized 16 kHz mono user speech PCM.
+        pcm: Vec<f32>,
+        /// Rendered four-file soul system prompt.
+        system_prompt: String,
+        /// Per-turn cancellation token triggered on barge-in or sleep.
+        cancel: CancelToken,
+    },
+    /// Execute a typed text turn (HUD / `softwaked ctl say`).
+    RunTextTurn {
+        /// Monotonic turn sequence ID.
+        turn_id: u64,
+        /// User text message.
+        text: String,
+        /// Rendered four-file soul system prompt.
+        system_prompt: String,
+        /// Per-turn cancellation token.
+        cancel: CancelToken,
+    },
+    /// Synchronously clear history and tear down active stream / managed `llama-server`.
+    Shutdown {
+        /// Acknowledged only after [`DaemonConversationEngine::shutdown`] completes.
+        ack: SyncSender<()>,
+    },
+    /// Terminate the worker thread on daemon exit.
+    Stop,
+}
+
+/// Engine boundary driven by the Conversation Worker thread.
+///
+/// Wraps [`ConversationEngine`] with typed text-turn support (`SendTextTurn`)
+/// and an optional warm-up hook (`prepare`).
+pub trait DaemonConversationEngine: Send + 'static {
+    /// Prepare backend resources upon entering `Awake` (default no-op).
+    fn prepare(&mut self) {}
+
+    /// Execute one audio turn through STT -> LLM -> TTS -> [`AudioSink`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`VoiceError`] from the underlying engine.
+    fn run_audio_turn(
+        &mut self,
+        pcm_16khz: &[f32],
+        system_prompt: &str,
+        cancel: &CancelToken,
+        audio_out: &mut dyn AudioSink,
+        on_event: &mut dyn FnMut(TurnEvent),
+    ) -> Result<TurnOutcome, VoiceError>;
+
+    /// Execute one typed text turn through LLM -> TTS -> [`AudioSink`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`VoiceError`] from the underlying engine.
+    fn run_text_turn(
+        &mut self,
+        text: &str,
+        system_prompt: &str,
+        cancel: &CancelToken,
+        audio_out: &mut dyn AudioSink,
+        on_event: &mut dyn FnMut(TurnEvent),
+    ) -> Result<TurnOutcome, VoiceError>;
+
+    /// Synchronously clear conversation history and tear down any managed server.
+    fn shutdown(&mut self);
+}
+
+/// Wrapper around any [`SttEngine`] that injects a one-shot typed transcript
+/// when executing [`WorkerCmd::RunTextTurn`].
+#[derive(Debug)]
+pub struct TextOverrideStt<S> {
+    inner: S,
+    override_text: Arc<Mutex<Option<String>>>,
+}
+
+impl<S> TextOverrideStt<S> {
+    /// Wrap `inner` alongside a shared one-shot text override handle.
+    #[must_use]
+    pub fn new(inner: S) -> (Self, Arc<Mutex<Option<String>>>) {
+        let slot = Arc::new(Mutex::new(None));
+        (
+            Self {
+                inner,
+                override_text: Arc::clone(&slot),
+            },
+            slot,
+        )
+    }
+
+    /// Borrow the wrapped STT backend.
+    #[must_use]
+    pub const fn inner(&self) -> &S {
+        &self.inner
+    }
+}
+
+impl<S: SttEngine> SttEngine for TextOverrideStt<S> {
+    fn transcribe(
+        &mut self,
+        pcm_16khz: &[f32],
+        cancel: &CancelToken,
+    ) -> Result<String, VoiceError> {
+        let maybe_text = self
+            .override_text
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(text) = maybe_text {
+            cancel.check()?;
+            return Ok(text);
+        }
+        self.inner.transcribe(pcm_16khz, cancel)
+    }
+}
+
+/// [`DaemonConversationEngine`] built directly on [`LocalConversationEngine`].
+///
+/// Routes both spoken audio turns and typed [`WorkerCmd::RunTextTurn`] turns
+/// through the same rolling history, streaming LLM, sentence chunker, TTS,
+/// and [`AudioSink`] cancellation pipeline.
+#[derive(Debug)]
+pub struct LocalEngineAdapter<S, L, T>
+where
+    S: SttEngine + Send + 'static,
+    L: LlmBackend + Send + 'static,
+    T: TtsEngine + Send + 'static,
+{
+    engine: LocalConversationEngine<TextOverrideStt<S>, L, T>,
+    override_text: Arc<Mutex<Option<String>>>,
+}
+
+impl<S, L, T> LocalEngineAdapter<S, L, T>
+where
+    S: SttEngine + Send + 'static,
+    L: LlmBackend + Send + 'static,
+    T: TtsEngine + Send + 'static,
+{
+    /// Construct an adapter owning `stt`, `llm`, and `tts`.
+    #[must_use]
+    pub fn new(stt: S, llm: L, tts: T) -> Self {
+        let (wrapped_stt, override_text) = TextOverrideStt::new(stt);
+        Self {
+            engine: LocalConversationEngine::new(wrapped_stt, llm, tts),
+            override_text,
+        }
+    }
+
+    /// Borrow the underlying [`LocalConversationEngine`].
+    #[must_use]
+    pub const fn engine(&self) -> &LocalConversationEngine<TextOverrideStt<S>, L, T> {
+        &self.engine
+    }
+}
+
+impl<S, L, T> DaemonConversationEngine for LocalEngineAdapter<S, L, T>
+where
+    S: SttEngine + Send + 'static,
+    L: LlmBackend + Send + 'static,
+    T: TtsEngine + Send + 'static,
+{
+    fn run_audio_turn(
+        &mut self,
+        pcm_16khz: &[f32],
+        system_prompt: &str,
+        cancel: &CancelToken,
+        audio_out: &mut dyn AudioSink,
+        on_event: &mut dyn FnMut(TurnEvent),
+    ) -> Result<TurnOutcome, VoiceError> {
+        // Ensure no stale text override is lingering before an audio turn.
+        self.override_text
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        self.engine
+            .run_turn(pcm_16khz, system_prompt, cancel, audio_out, on_event)
+    }
+
+    fn run_text_turn(
+        &mut self,
+        text: &str,
+        system_prompt: &str,
+        cancel: &CancelToken,
+        audio_out: &mut dyn AudioSink,
+        on_event: &mut dyn FnMut(TurnEvent),
+    ) -> Result<TurnOutcome, VoiceError> {
+        *self
+            .override_text
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(text.to_owned());
+        let res = self
+            .engine
+            .run_turn(&[], system_prompt, cancel, audio_out, on_event);
+        // Clear in case the turn cancelled before invoking STT.
+        self.override_text
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        res
+    }
+
+    fn shutdown(&mut self) {
+        self.override_text
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        self.engine.shutdown();
+    }
+}
+
+/// Fallback [`SttEngine`] returning [`VoiceError::ModelMissing`] when local STT
+/// weights have not been installed yet.
+#[derive(Debug, Default)]
+pub struct MissingStt {
+    /// Expected model directory shown in error messages.
+    pub detail: String,
+}
+
+impl SttEngine for MissingStt {
+    fn transcribe(
+        &mut self,
+        _pcm_16khz: &[f32],
+        cancel: &CancelToken,
+    ) -> Result<String, VoiceError> {
+        cancel.check()?;
+        Err(VoiceError::Stt(format!(
+            "local STT model not installed ({}); run `softwaked setup`",
+            self.detail
+        )))
+    }
+}
+
+/// Fallback [`TtsEngine`] that yields no audio when Kokoro-82M weights are absent,
+/// allowing text replies to stream cleanly without failing the turn.
+#[derive(Debug, Default)]
+pub struct SilentTts;
+
+impl TtsEngine for SilentTts {
+    fn synthesize_16khz(
+        &mut self,
+        _text: &str,
+        cancel: &CancelToken,
+        _on_chunk: &mut dyn FnMut(&[f32]) -> Result<(), VoiceError>,
+    ) -> Result<(), VoiceError> {
+        cancel.check()
+    }
+}
+
+/// Dynamic boxed [`SttEngine`] wrapper for runtime backend selection in `serve`.
+pub struct BoxStt(pub Box<dyn SttEngine + Send>);
+
+impl SttEngine for BoxStt {
+    fn transcribe(
+        &mut self,
+        pcm_16khz: &[f32],
+        cancel: &CancelToken,
+    ) -> Result<String, VoiceError> {
+        self.0.transcribe(pcm_16khz, cancel)
+    }
+}
+
+/// Dynamic boxed [`LlmBackend`] wrapper for runtime backend selection in `serve`.
+pub struct BoxLlm(pub Box<dyn LlmBackend + Send>);
+
+impl LlmBackend for BoxLlm {
+    fn stream_chat(
+        &mut self,
+        messages: &[softwake_voice::ChatMessage],
+        cancel: &CancelToken,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<String, VoiceError> {
+        self.0.stream_chat(messages, cancel, on_delta)
+    }
+
+    fn shutdown(&mut self) {
+        self.0.shutdown();
+    }
+}
+
+/// Dynamic boxed [`TtsEngine`] wrapper for runtime backend selection in `serve`.
+pub struct BoxTts(pub Box<dyn TtsEngine + Send>);
+
+impl TtsEngine for BoxTts {
+    fn synthesize_16khz(
+        &mut self,
+        text: &str,
+        cancel: &CancelToken,
+        on_chunk: &mut dyn FnMut(&[f32]) -> Result<(), VoiceError>,
+    ) -> Result<(), VoiceError> {
+        self.0.synthesize_16khz(text, cancel, on_chunk)
+    }
+}
+
+/// Spawn the Conversation Worker thread.
+///
+/// # Panics
+///
+/// Panics if the OS refuses to spawn the worker thread.
+pub fn spawn_worker<E: DaemonConversationEngine>(
+    mut engine: E,
+    worker_rx: Receiver<WorkerCmd>,
+    supervisor_tx: SyncSender<SupervisorMsg>,
+    mut audio_sink: PlaybackAudioSink,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("softwaked-conv-worker".to_owned())
+        .spawn(move || {
+            while let Ok(cmd) = worker_rx.recv() {
+                match cmd {
+                    WorkerCmd::PrepareSession => {
+                        engine.prepare();
+                    }
+                    WorkerCmd::RunAudioTurn {
+                        turn_id,
+                        pcm,
+                        system_prompt,
+                        cancel,
+                    } => {
+                        let tx = &supervisor_tx;
+                        let outcome = engine.run_audio_turn(
+                            &pcm,
+                            &system_prompt,
+                            &cancel,
+                            &mut audio_sink,
+                            &mut |event| {
+                                let _ = tx.send(SupervisorMsg::WorkerEvent { turn_id, event });
+                            },
+                        );
+                        report_turn_outcome(tx, turn_id, outcome);
+                    }
+                    WorkerCmd::RunTextTurn {
+                        turn_id,
+                        text,
+                        system_prompt,
+                        cancel,
+                    } => {
+                        let tx = &supervisor_tx;
+                        let outcome = engine.run_text_turn(
+                            &text,
+                            &system_prompt,
+                            &cancel,
+                            &mut audio_sink,
+                            &mut |event| {
+                                let _ = tx.send(SupervisorMsg::WorkerEvent { turn_id, event });
+                            },
+                        );
+                        report_turn_outcome(tx, turn_id, outcome);
+                    }
+                    WorkerCmd::Shutdown { ack } => {
+                        engine.shutdown();
+                        let _ = ack.send(());
+                    }
+                    WorkerCmd::Stop => {
+                        engine.shutdown();
+                        break;
+                    }
+                }
+            }
+        })
+        .expect("spawn softwaked-conv-worker thread")
+}
+
+fn report_turn_outcome(
+    supervisor_tx: &SyncSender<SupervisorMsg>,
+    turn_id: u64,
+    outcome: Result<TurnOutcome, VoiceError>,
+) {
+    match outcome {
+        Ok(TurnOutcome::Completed { .. } | TurnOutcome::Cancelled) => {}
+        Ok(TurnOutcome::EmptyTranscript) => {
+            let _ = supervisor_tx.send(SupervisorMsg::WorkerEmptyTranscript { turn_id });
+        }
+        Err(VoiceError::Cancelled) => {
+            let _ = supervisor_tx.send(SupervisorMsg::WorkerEvent {
+                turn_id,
+                event: TurnEvent::TurnCancelled,
+            });
+        }
+        Err(err) => {
+            let _ = supervisor_tx.send(SupervisorMsg::WorkerError {
+                turn_id,
+                message: err.to_string(),
+            });
+        }
+    }
+}

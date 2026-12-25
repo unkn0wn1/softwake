@@ -29,10 +29,15 @@ body {
   font-size: 1.25rem;
 }
 
+.pills {
+  display: flex;
+  gap: 6px;
+}
+
 .pill {
   padding: 4px 10px;
   border-radius: 999px;
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   font-weight: 600;
   text-transform: uppercase;
 }
@@ -50,6 +55,26 @@ body {
 .pill-hibernate {
   background: #3a2328;
   color: #fda4af;
+}
+
+.pill-idle {
+  background: #1e2636;
+  color: #93a1b5;
+}
+
+.pill-listening {
+  background: #153629;
+  color: #6ee7b7;
+}
+
+.pill-thinking {
+  background: #332a17;
+  color: #fcd34d;
+}
+
+.pill-speaking {
+  background: #1b2d47;
+  color: #93c5fd;
 }
 
 .card {

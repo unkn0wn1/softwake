@@ -1,22 +1,37 @@
-//! Local IPC server loop for `softwaked serve`.
+//! Event-driven IPC server and production backend assembly for `softwaked serve`.
 //!
-//! Accepts newline-delimited JSON connections over Unix domain sockets (Linux)
-//! or localhost TCP port files (Windows) via [`softwake_ipc`].
+//! Binds the local IPC endpoint (Unix domain socket on Linux/macOS, localhost
+//! TCP port file on Windows) and bridges client connections cleanly onto the
+//! Supervisor actor's bounded channels with zero shared runtime mutexes.
 
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::thread;
-use std::time::Instant;
 
+use softwake_audio::{AudioDuplex, MockAudioDuplex, PlaybackControl};
 use softwake_ipc::{
-    ClientMessage, Listener, ResponseBody, ServerConnection, ServerMessage, SocketError,
-    resolve_socket_path,
+    ClientMessage, Command, IpcStream, Listener, ResponseBody, ServerConnection, ServerMessage,
+    SocketError, connect_stream, resolve_socket_path,
 };
 use softwake_soul::SoulDir;
 use softwake_state::CooldownConfig;
+use softwake_voice::{
+    LlamaServerConfig, LlamaServerManager, LlamaServerMode, LocalLlmClient, LocalLlmConfig,
+    ManagedLlmBackend, MockLlm, MockStt, MockTts, TurnDetector, VadSilenceTurnDetector,
+    normalize_chat_completions_url,
+};
+use softwake_wake::{
+    EnergyFallbackVad, NullDetector, SleepGate, VadEngine, WakeDetector, softwake_data_dir,
+};
 
-use crate::runtime::DaemonRuntime;
+use crate::doctor::{find_on_path, llama_server_binary_name};
+use crate::setup::{DEFAULT_LLM_URL, detect_installed_gguf};
+use crate::supervisor::{ActorDaemon, DaemonHandle, SupervisorConfig};
+use crate::worker::{BoxLlm, BoxStt, BoxTts, LocalEngineAdapter, MissingStt, SilentTts};
+
+const CLIENT_WRITER_CAP: usize = 128;
 
 /// Errors starting or running `softwaked serve`.
 #[derive(Debug, thiserror::Error)]
@@ -26,187 +41,646 @@ pub enum ServeError {
     Socket(#[from] SocketError),
 }
 
-struct SharedState {
-    runtime: DaemonRuntime,
-    last_tick: Instant,
+/// Runtime options for `softwaked serve`.
+#[derive(Debug, Clone)]
+pub struct ServeOptions {
+    /// Optional explicit IPC socket / port-file path.
+    pub socket: Option<PathBuf>,
+    /// Four-file soul pack directory.
+    pub soul_dir: SoulDir,
+    /// Local model data directory (`<data>/vad`, `kws`, `turn`, `asr`, `tts`, `llm`).
+    pub data_dir: PathBuf,
+    /// Optional external OpenAI-compatible LLM endpoint URL (e.g. Ollama / llama-server).
+    pub llm_url: Option<String>,
+    /// Model name sent in OpenAI-compatible chat payloads.
+    pub llm_model: String,
+    /// Optional explicit `llama-server` executable path.
+    pub llama_bin: Option<PathBuf>,
+    /// Optional explicit `.gguf` model file path for managed `llama-server`.
+    pub gguf_path: Option<PathBuf>,
+    /// Force `MockAudioDuplex` instead of opening native OS audio hardware.
+    pub mock_audio: bool,
+    /// Force mock STT/LLM/TTS engines (useful for offline UI testing).
+    pub mock_voice: bool,
 }
 
-impl SharedState {
-    fn new(soul_dir: SoulDir) -> Self {
+impl ServeOptions {
+    /// Build default serve options using XDG / `AppData` directories.
+    #[must_use]
+    pub fn with_defaults(soul_dir: SoulDir) -> Self {
+        let env_llm_url = std::env::var("SOFTWAKE_LLM_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
         Self {
-            runtime: DaemonRuntime::new(soul_dir, CooldownConfig::default()),
-            last_tick: Instant::now(),
+            socket: None,
+            soul_dir,
+            data_dir: softwake_data_dir(),
+            llm_url: env_llm_url,
+            llm_model: "local-model".to_owned(),
+            llama_bin: None,
+            gguf_path: None,
+            mock_audio: false,
+            mock_voice: false,
         }
     }
-
-    fn advance_clock(&mut self) {
-        let now = Instant::now();
-        let elapsed = now.saturating_duration_since(self.last_tick);
-        self.last_tick = now;
-        self.runtime.advance(elapsed);
-    }
 }
 
-/// Bind the IPC socket and serve clients until stopped.
+/// Bind the IPC socket, spawn the 3-thread actor daemon (booting strictly in
+/// `Sleep` with zero network I/O), install Ctrl-C / SIGTERM handlers, and serve
+/// clients until stopped.
 ///
 /// # Errors
 ///
 /// Returns [`ServeError`] if the socket path cannot be resolved or bound.
-pub fn run(socket: Option<&Path>, soul_dir: SoulDir) -> Result<(), ServeError> {
-    let path = resolve_socket_path(socket)?;
+pub fn run(options: &ServeOptions) -> Result<(), ServeError> {
+    let path = resolve_socket_path(options.socket.as_deref())?;
     let listener = Listener::bind(&path)?;
-    let shared = Arc::new(Mutex::new(SharedState::new(soul_dir)));
+    tracing::info!(socket = %path.display(), "softwaked IPC listener bound");
+
+    let daemon = build_production_daemon(options);
     let stop = Arc::new(AtomicBool::new(false));
-    serve_listener(&listener, &shared, &stop)
+    install_signal_handler(Arc::clone(&stop), path);
+    serve_until_stopped(listener, daemon, &stop)
 }
 
-fn serve_listener(
-    listener: &Listener,
-    shared: &Arc<Mutex<SharedState>>,
+fn install_signal_handler(stop: Arc<AtomicBool>, wake_path: PathBuf) {
+    if let Err(err) = ctrlc::set_handler(move || {
+        stop.store(true, Ordering::SeqCst);
+        let _ = connect_stream(&wake_path);
+    }) {
+        tracing::warn!(error = %err, "failed to install Ctrl-C / SIGTERM handler");
+    }
+}
+
+fn serve_until_stopped(
+    listener: Listener,
+    daemon: ActorDaemon,
     stop: &Arc<AtomicBool>,
 ) -> Result<(), ServeError> {
-    while !stop.load(Ordering::Relaxed) {
+    let res = serve_with_handle(&listener, &daemon.handle(), stop);
+    daemon.shutdown();
+    drop(listener);
+    res
+}
+
+/// Serve IPC clients on `listener` backed by an already-running [`DaemonHandle`].
+///
+/// Used by both production `softwaked serve` and deterministic E2E integration tests.
+///
+/// # Errors
+///
+/// Returns [`ServeError::Socket`] on unrecoverable accept errors.
+pub fn serve_with_handle(
+    listener: &Listener,
+    handle: &DaemonHandle,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), ServeError> {
+    static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+
+    while !stop.load(Ordering::Acquire) {
         let stream = match listener.accept() {
             Ok(stream) => stream,
             Err(error) => {
-                if stop.load(Ordering::Relaxed) {
+                if stop.load(Ordering::Acquire) {
                     break;
                 }
                 return Err(ServeError::Socket(error));
             }
         };
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Acquire) {
             break;
         }
-        let shared_ref = Arc::clone(shared);
+        let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
+        let handle_ref = handle.clone();
         let _ = thread::Builder::new()
-            .name("softwaked-ipc-client".to_owned())
-            .spawn(move || handle_client(stream, &shared_ref));
+            .name(format!("softwaked-ipc-{client_id}"))
+            .spawn(move || handle_client(client_id, stream, &handle_ref));
     }
     Ok(())
 }
 
-fn handle_client(stream: softwake_ipc::IpcStream, shared: &Mutex<SharedState>) {
-    let Ok(mut conn) = ServerConnection::handshake(stream) else {
+fn handle_client(client_id: u64, stream: IpcStream, handle: &DaemonHandle) {
+    let Ok(conn) = ServerConnection::handshake(stream) else {
         return;
     };
+    let (mut reader, mut writer) = conn.split();
+    let (writer_tx, writer_rx) = mpsc::sync_channel::<ServerMessage>(CLIENT_WRITER_CAP);
 
-    while let Ok(message) = conn.read() {
+    // Dedicated per-client writer thread so slow readers never stall Supervisor.
+    let writer_thread = thread::Builder::new()
+        .name(format!("softwaked-ipc-tx-{client_id}"))
+        .spawn(move || {
+            while let Ok(msg) = writer_rx.recv() {
+                if writer.write(&msg).is_err() {
+                    break;
+                }
+            }
+        })
+        .ok();
+
+    let mut subscribed = false;
+
+    while let Ok(message) = reader.read() {
         let response = match message {
             ClientMessage::Hello { .. } => continue,
+            ClientMessage::Request {
+                id,
+                command: Command::SubscribeEvents,
+            } => {
+                let body = match handle.subscribe(client_id, writer_tx.clone()) {
+                    Ok(status) => {
+                        subscribed = true;
+                        ResponseBody::ok(status)
+                    }
+                    Err(error) => ResponseBody::Err { error },
+                };
+                ServerMessage::Response { id, body }
+            }
             ClientMessage::Request { id, command } => {
-                let mut guard = shared
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.advance_clock();
-                let body = match guard.runtime.handle_command(command) {
-                    Ok(outcome) => ResponseBody::ok(outcome.status),
+                let body = match handle.command(command) {
+                    Ok(status) => ResponseBody::ok(status),
                     Err(error) => ResponseBody::Err { error },
                 };
                 ServerMessage::Response { id, body }
             }
             ClientMessage::SetMicMute { id, muted } => {
-                let mut guard = shared
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.advance_clock();
-                let outcome = guard.runtime.set_mic_mute(muted);
-                ServerMessage::Response {
-                    id,
-                    body: ResponseBody::ok(outcome.status),
-                }
+                let body = match handle.set_mic_mute(muted) {
+                    Ok(status) => ResponseBody::ok(status),
+                    Err(error) => ResponseBody::Err { error },
+                };
+                ServerMessage::Response { id, body }
+            }
+            ClientMessage::SendTextTurn { id, text } => {
+                let body = match handle.send_text_turn(text) {
+                    Ok(status) => ResponseBody::ok(status),
+                    Err(error) => ResponseBody::Err { error },
+                };
+                ServerMessage::Response { id, body }
             }
         };
 
-        if conn.write(&response).is_err() {
+        if writer_tx.send(response).is_err() {
             break;
         }
     }
+
+    if subscribed {
+        handle.unsubscribe(client_id);
+    }
+    drop(writer_tx);
+    if let Some(t) = writer_thread {
+        let _ = t.join();
+    }
+}
+
+struct BoxAudioDuplex(Box<dyn AudioDuplex<Error = softwake_audio::AudioError> + Send>);
+
+impl softwake_audio::AudioPlayback for BoxAudioDuplex {
+    type Error = softwake_audio::AudioError;
+
+    fn enqueue_16k(&mut self, samples: &[f32], generation: u64) -> Result<usize, Self::Error> {
+        self.0.enqueue_16k(samples, generation)
+    }
+
+    fn enqueue_pcm(
+        &mut self,
+        samples: &[f32],
+        sample_rate_hz: u32,
+        generation: u64,
+    ) -> Result<usize, Self::Error> {
+        self.0.enqueue_pcm(samples, sample_rate_hz, generation)
+    }
+
+    fn flush(&mut self) -> u64 {
+        self.0.flush()
+    }
+
+    fn is_playing(&self) -> bool {
+        self.0.is_playing()
+    }
+
+    fn generation(&self) -> u64 {
+        self.0.generation()
+    }
+}
+
+impl AudioDuplex for BoxAudioDuplex {
+    fn start(&mut self) -> Result<(), softwake_audio::AudioError> {
+        self.0.start()
+    }
+
+    fn stop(&mut self) -> Result<(), softwake_audio::AudioError> {
+        self.0.stop()
+    }
+
+    fn is_running(&self) -> bool {
+        self.0.is_running()
+    }
+
+    fn poll_capture_frame(
+        &mut self,
+    ) -> Result<Option<softwake_audio::CapturedFrame>, softwake_audio::AudioError> {
+        self.0.poll_capture_frame()
+    }
+
+    fn poll_render_reference(&mut self) -> Option<[f32; softwake_audio::FRAME_SAMPLES]> {
+        self.0.poll_render_reference()
+    }
+
+    fn dropped_capture_frames(&self) -> u64 {
+        self.0.dropped_capture_frames()
+    }
+
+    fn dropped_render_frames(&self) -> u64 {
+        self.0.dropped_render_frames()
+    }
+}
+
+struct BoxVad(Box<dyn VadEngine + Send>);
+
+impl VadEngine for BoxVad {
+    fn process_frame(&mut self, samples_f32: &[f32; 160]) -> softwake_wake::VadDecision {
+        self.0.process_frame(samples_f32)
+    }
+
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+}
+
+struct BoxWake(Box<dyn WakeDetector + Send>);
+
+impl WakeDetector for BoxWake {
+    fn push_samples(&mut self, samples: &[i16]) -> softwake_wake::PhraseHit {
+        self.0.push_samples(samples)
+    }
+
+    fn push_samples_detected(&mut self, samples: &[i16]) -> Option<softwake_wake::PhraseDetection> {
+        self.0.push_samples_detected(samples)
+    }
+
+    fn reset_stream(&mut self) {
+        self.0.reset_stream();
+    }
+}
+
+struct BoxTurnDetector(Box<dyn TurnDetector + Send>);
+
+impl TurnDetector for BoxTurnDetector {
+    fn is_turn_complete(
+        &mut self,
+        pcm_16khz: &[f32],
+        trailing_silence_ms: u32,
+    ) -> Result<softwake_voice::TurnDecision, softwake_voice::VoiceError> {
+        self.0.is_turn_complete(pcm_16khz, trailing_silence_ms)
+    }
+}
+
+fn build_production_daemon(options: &ServeOptions) -> ActorDaemon {
+    let (duplex, playback_ctrl) = open_audio_backend(options.mock_audio);
+    let vad = build_vad(&options.data_dir);
+    let wake = build_wake_detector(&options.data_dir);
+    let sleep_gate = SleepGate::new(vad, wake);
+    let turn_detector = build_turn_detector(&options.data_dir);
+    let (engine, llm_endpoint) = build_conversation_engine(options);
+
+    let sup_cfg = SupervisorConfig {
+        soul_dir: options.soul_dir.clone(),
+        data_dir: options.data_dir.clone(),
+        llm_endpoint,
+        cooldowns: CooldownConfig::default(),
+    };
+
+    ActorDaemon::spawn(
+        sup_cfg,
+        duplex,
+        playback_ctrl,
+        sleep_gate,
+        turn_detector,
+        engine,
+    )
+}
+
+fn open_audio_backend(force_mock: bool) -> (BoxAudioDuplex, PlaybackControl) {
+    #[cfg(any(feature = "cpal-native", target_os = "windows", target_os = "macos"))]
+    if !force_mock {
+        match softwake_audio::CpalDuplex::open(&softwake_audio::CpalConfig::default()) {
+            Ok(cpal) => {
+                let ctrl = cpal.playback_control();
+                tracing::info!("opened native cpal full-duplex audio backend");
+                return (BoxAudioDuplex(Box::new(cpal)), ctrl);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "native cpal audio unavailable; falling back to MockAudioDuplex"
+                );
+            }
+        }
+    }
+    let _ = force_mock;
+    let mock = MockAudioDuplex::new();
+    let ctrl = mock.playback_control();
+    (BoxAudioDuplex(Box::new(mock)), ctrl)
+}
+
+fn build_vad(data_dir: &Path) -> BoxVad {
+    #[cfg(feature = "sherpa-local")]
+    {
+        let vad_path = softwake_wake::SILERO_VAD_MODEL
+            .install_dir(data_dir)
+            .join("silero_vad.onnx");
+        if vad_path.is_file() {
+            let cfg = softwake_wake::SileroVadConfig {
+                model_path: vad_path.clone(),
+                ..softwake_wake::SileroVadConfig::default()
+            };
+            match softwake_wake::SherpaSileroVad::new(cfg) {
+                Ok(vad) => {
+                    tracing::info!(path = %vad_path.display(), "loaded Silero VAD v5");
+                    return BoxVad(Box::new(vad));
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Silero VAD init failed; using EnergyFallbackVad");
+                }
+            }
+        }
+    }
+    let _ = data_dir;
+    BoxVad(Box::new(EnergyFallbackVad::default()))
+}
+
+fn build_wake_detector(data_dir: &Path) -> BoxWake {
+    #[cfg(feature = "sherpa-local")]
+    {
+        let kws_dir = softwake_wake::KWS_ZIPFORMER_MODEL.install_dir(data_dir);
+        if softwake_wake::KWS_ZIPFORMER_MODEL.is_installed(data_dir) {
+            let phrases = softwake_wake::DefaultPhrases::default();
+            let thresholds = softwake_wake::KwsThresholds::default();
+            match softwake_wake::SherpaKwsDetector::try_new(&kws_dir, phrases, thresholds) {
+                Ok(kws) => {
+                    tracing::info!(dir = %kws_dir.display(), "loaded sherpa-onnx KWS");
+                    return BoxWake(Box::new(kws));
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "sherpa-onnx KWS init failed; using NullDetector");
+                }
+            }
+        }
+    }
+    let _ = data_dir;
+    BoxWake(Box::new(NullDetector))
+}
+
+fn build_turn_detector(data_dir: &Path) -> BoxTurnDetector {
+    #[cfg(feature = "smart-turn")]
+    {
+        let turn_dir =
+            crate::setup::voice_model_target_dir(data_dir, &softwake_voice::SMART_TURN_V3_2_CPU);
+        let model_path = turn_dir.join("smart-turn-v3.2-cpu.onnx");
+        if model_path.is_file() {
+            let cfg = softwake_voice::SmartTurnConfig::new(&model_path);
+            match softwake_voice::SmartTurnOnnx::load(&cfg) {
+                Ok(detector) => {
+                    tracing::info!(path = %model_path.display(), "loaded Smart Turn v3.2 ONNX");
+                    return BoxTurnDetector(Box::new(detector));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Smart Turn v3.2 load failed; falling back to VadSilenceTurnDetector"
+                    );
+                }
+            }
+        }
+    }
+    let _ = data_dir;
+    BoxTurnDetector(Box::new(VadSilenceTurnDetector::default()))
+}
+
+fn build_conversation_engine(
+    options: &ServeOptions,
+) -> (LocalEngineAdapter<BoxStt, BoxLlm, BoxTts>, String) {
+    if options.mock_voice {
+        let stt = BoxStt(Box::new(MockStt::with_fixed("hello softwake")));
+        let llm = BoxLlm(Box::new(MockLlm::with_fixed_deltas([
+            "Hello from Softwake mock voice mode.",
+        ])));
+        let tts = BoxTts(Box::new(MockTts::new(2, 160)));
+        return (
+            LocalEngineAdapter::new(stt, llm, tts),
+            "mock://local".to_owned(),
+        );
+    }
+
+    let stt = build_stt(&options.data_dir);
+    let (llm, llm_endpoint) = build_llm(options);
+    let tts = build_tts(&options.data_dir);
+    (LocalEngineAdapter::new(stt, llm, tts), llm_endpoint)
+}
+
+fn build_stt(data_dir: &Path) -> BoxStt {
+    #[cfg(feature = "sherpa-local")]
+    if let Some((spec, dir)) = crate::setup::detect_installed_stt(data_dir) {
+        let kind = if spec.id == softwake_voice::PARAKEET_TDT_0_6B_INT8.id {
+            softwake_voice::SttModelKind::parakeet_tdt_in_dir(&dir)
+        } else {
+            softwake_voice::SttModelKind::moonshine_v1_in_dir(&dir)
+        };
+        let cfg = softwake_voice::SherpaSttConfig::new(kind);
+        match softwake_voice::SherpaStt::new(&cfg) {
+            Ok(stt) => {
+                tracing::info!(model = spec.id, dir = %dir.display(), "loaded sherpa-onnx STT");
+                return BoxStt(Box::new(stt));
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "sherpa-onnx STT init failed");
+            }
+        }
+    }
+    BoxStt(Box::new(MissingStt {
+        detail: data_dir.join("asr").display().to_string(),
+    }))
+}
+
+fn build_tts(data_dir: &Path) -> BoxTts {
+    #[cfg(feature = "sherpa-local")]
+    if let Some((spec, dir)) = crate::setup::detect_installed_tts(data_dir) {
+        let cfg = if spec.id == softwake_voice::KOKORO_MULTI_LANG_V1_0.id {
+            softwake_voice::KokoroTtsConfig::multi_lang_in_dir(&dir)
+        } else {
+            softwake_voice::KokoroTtsConfig::en_v0_19_in_dir(&dir)
+        };
+        match softwake_voice::SherpaKokoroTts::new(cfg) {
+            Ok(tts) => {
+                tracing::info!(model = spec.id, dir = %dir.display(), "loaded Kokoro-82M TTS");
+                return BoxTts(Box::new(tts));
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Kokoro-82M TTS init failed; using SilentTts");
+            }
+        }
+    }
+    let _ = data_dir;
+    BoxTts(Box::new(SilentTts))
+}
+
+fn build_llm(options: &ServeOptions) -> (BoxLlm, String) {
+    if let Some(url) = &options.llm_url {
+        let normalized = normalize_chat_completions_url(url);
+        let cfg = LocalLlmConfig {
+            endpoint: normalized,
+            model: options.llm_model.clone(),
+            ..LocalLlmConfig::default()
+        };
+        let manager = LlamaServerManager::new(LlamaServerMode::ExternalEndpoint(url.clone()));
+        let backend = ManagedLlmBackend::new(manager, cfg, false);
+        return (BoxLlm(Box::new(backend)), url.clone());
+    }
+
+    let gguf = options
+        .gguf_path
+        .clone()
+        .or_else(|| detect_installed_gguf(&options.data_dir));
+    let llama_bin = options
+        .llama_bin
+        .clone()
+        .or_else(|| find_on_path(llama_server_binary_name()));
+
+    if let (Some(model_path), Some(binary_path)) = (gguf, llama_bin) {
+        let mut server_cfg = LlamaServerConfig::new(model_path);
+        server_cfg.binary_path = binary_path;
+        let base_url = server_cfg.base_url();
+        let llm_cfg = LocalLlmConfig {
+            endpoint: server_cfg.chat_completions_url(),
+            model: options.llm_model.clone(),
+            ..LocalLlmConfig::default()
+        };
+        // ManagedLlmBackend is strictly lazy: spawns llama-server ONLY on awake turn,
+        // NEVER during Sleep boot, and stops it synchronously on Sleep (`stop_on_shutdown = true`).
+        let manager = LlamaServerManager::new(LlamaServerMode::Managed(server_cfg));
+        let backend = ManagedLlmBackend::new(manager, llm_cfg, true);
+        return (BoxLlm(Box::new(backend)), base_url);
+    }
+
+    let cfg = LocalLlmConfig {
+        endpoint: normalize_chat_completions_url(DEFAULT_LLM_URL),
+        model: options.llm_model.clone(),
+        ..LocalLlmConfig::default()
+    };
+    (
+        BoxLlm(Box::new(LocalLlmClient::new(cfg))),
+        DEFAULT_LLM_URL.to_owned(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::thread;
 
+    use softwake_audio::MockAudioDuplex;
     use softwake_ipc::{Client, Command, Listener, VoiceState, connect_stream};
     use softwake_soul::SoulDir;
+    use softwake_state::CooldownConfig;
+    use softwake_voice::{
+        CancelToken, ChatMessage, LlmBackend, MockStt, MockTts, VadSilenceTurnDetector, VoiceError,
+    };
+    use softwake_wake::{EnergyFallbackVad, NullDetector, SleepGate};
 
-    use super::{SharedState, serve_listener};
+    use super::serve_until_stopped;
+    use crate::supervisor::{ActorDaemon, SupervisorConfig};
+    use crate::worker::LocalEngineAdapter;
 
-    struct TempEnv {
-        dir: PathBuf,
-        socket: PathBuf,
-        soul: PathBuf,
+    struct ShutdownSpyLlm {
+        shutdowns: Arc<AtomicUsize>,
     }
 
-    impl TempEnv {
-        fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(1);
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let dir =
-                std::env::temp_dir().join(format!("softwake-serve-{}-{n}", std::process::id()));
-            let soul = dir.join("soul");
-            fs::create_dir_all(&soul).expect("soul dir");
-            fs::write(soul.join("soul.md"), "Softwake.\n").expect("soul");
-            fs::write(soul.join("user.md"), "User.\n").expect("user");
-            fs::write(soul.join("rules.md"), "Be brief.\n").expect("rules");
-            fs::write(soul.join("glossary.md"), "# empty\n").expect("glossary");
-            let socket = dir.join("softwaked.sock");
-            Self { dir, socket, soul }
+    impl LlmBackend for ShutdownSpyLlm {
+        fn stream_chat(
+            &mut self,
+            _messages: &[ChatMessage],
+            _cancel: &CancelToken,
+            _on_delta: &mut dyn FnMut(&str),
+        ) -> Result<String, VoiceError> {
+            Ok("ok".to_owned())
         }
-    }
 
-    impl Drop for TempEnv {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.dir);
+        fn shutdown(&mut self) {
+            self.shutdowns.fetch_add(1, Ordering::AcqRel);
         }
     }
 
     #[test]
-    fn ipc_round_trip_boots_sleep_and_transitions() {
-        let env = TempEnv::new();
-        let listener = Listener::bind(&env.socket).expect("bind");
-        let shared = Arc::new(Mutex::new(SharedState::new(SoulDir::new(env.soul.clone()))));
+    fn stop_flag_exits_serve_loop_runs_shutdown_and_cleans_up_socket() {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("softwake-serve-stop-{}-{n}", std::process::id()));
+        let soul = root.join("soul");
+        let data = root.join("data");
+        fs::create_dir_all(&soul).expect("mkdir soul");
+        fs::create_dir_all(&data).expect("mkdir data");
+        fs::write(soul.join("soul.md"), "Softwake.\n").expect("soul");
+        fs::write(soul.join("user.md"), "User.\n").expect("user");
+        fs::write(soul.join("rules.md"), "Rules.\n").expect("rules");
+        fs::write(soul.join("glossary.md"), "# empty\n").expect("glossary");
+        let socket_path = root.join("softwaked.sock");
+
+        let listener = Listener::bind(&socket_path).expect("bind");
+        let duplex = MockAudioDuplex::new();
+        let playback_ctrl = duplex.playback_control();
+        let sleep_gate = SleepGate::new(EnergyFallbackVad::default(), NullDetector);
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let engine = LocalEngineAdapter::new(
+            MockStt::with_fixed("hi"),
+            ShutdownSpyLlm {
+                shutdowns: Arc::clone(&shutdowns),
+            },
+            MockTts::new(1, 160),
+        );
+        let daemon = ActorDaemon::spawn(
+            SupervisorConfig {
+                soul_dir: SoulDir::new(soul),
+                data_dir: data,
+                llm_endpoint: "http://127.0.0.1:8080".to_owned(),
+                cooldowns: CooldownConfig::default(),
+            },
+            duplex,
+            playback_ctrl,
+            sleep_gate,
+            VadSilenceTurnDetector::default(),
+            engine,
+        );
+
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
-        let shared_bg = Arc::clone(&shared);
+        let server = thread::spawn(move || serve_until_stopped(listener, daemon, &stop_bg));
 
-        let server = thread::spawn(move || {
-            let _ = serve_listener(&listener, &shared_bg, &stop_bg);
-        });
-
-        let mut client = Client::connect(&env.socket).expect("connect");
-        let st = client.call(Command::GetStatus).expect("status");
-        assert_eq!(st.state, VoiceState::Sleep);
-        assert!(st.capture_running);
-
-        let awake = client.call(Command::WakeFromUi).expect("wake");
-        assert_eq!(awake.state, VoiceState::Awake);
-
-        let muted = client.set_mic_mute(true).expect("mute");
-        assert!(muted.mic_muted);
-
-        let slept = client.call(Command::Sleep).expect("sleep");
-        assert_eq!(slept.state, VoiceState::Sleep);
-
-        let hib = client.call(Command::Hibernate).expect("hibernate");
-        assert_eq!(hib.state, VoiceState::Hibernate);
-        assert!(!hib.capture_running);
-
-        let resumed = client.call(Command::UiResume).expect("resume");
-        assert_eq!(resumed.state, VoiceState::Sleep);
-        assert!(resumed.capture_running);
-
-        let sub = client.subscribe_events().expect("subscribe");
-        assert_eq!(sub.state, VoiceState::Sleep);
-
+        let mut client = Client::connect(&socket_path).expect("connect");
+        let status = client.call(Command::GetStatus).expect("status");
+        assert_eq!(status.state, VoiceState::Sleep);
         drop(client);
-        stop.store(true, Ordering::Relaxed);
-        let _ = connect_stream(&env.socket);
-        server.join().expect("server join");
+
+        // Mirror Ctrl-C / SIGTERM handler: flip stop and wake blocking accept().
+        stop.store(true, Ordering::SeqCst);
+        let _ = connect_stream(&socket_path);
+
+        server
+            .join()
+            .expect("serve thread join")
+            .expect("clean serve exit");
+        assert!(
+            shutdowns.load(Ordering::Acquire) >= 1,
+            "daemon.shutdown() must tear down conversation engine on stop"
+        );
+        assert!(
+            !socket_path.exists(),
+            "listener drop must remove socket / port file on exit"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

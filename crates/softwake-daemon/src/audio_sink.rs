@@ -1,0 +1,209 @@
+//! Lock-free playback bridge (`PlaybackAudioSink`), audio-thread control channel,
+//! and shared active-turn cancellation slot.
+
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use softwake_audio::{AudioPlayback, Earcon, PlaybackControl};
+use softwake_ipc::TurnPhase;
+use softwake_state::VoiceState;
+use softwake_voice::{AudioSink, CancelToken, VoiceError};
+
+/// Bounded control messages sent into the real-time audio/DSP thread.
+#[derive(Debug)]
+pub enum AudioControl {
+    /// Start full-duplex audio capture/playback streams.
+    StartCapture {
+        /// Optional synchronous completion acknowledgement.
+        ack: Option<SyncSender<Result<(), String>>>,
+    },
+    /// Stop audio capture/playback streams (used on `Hibernate`).
+    StopCapture {
+        /// Optional synchronous completion acknowledgement.
+        ack: Option<SyncSender<()>>,
+    },
+    /// Mirror the supervisor's committed [`VoiceState`] onto the audio loop.
+    SetVoiceState(VoiceState),
+    /// Mirror the supervisor's active [`TurnPhase`] onto the audio loop.
+    SetTurnPhase(TurnPhase),
+    /// Update operator microphone mute state.
+    SetMicMuted(bool),
+    /// Enqueue synthesized 16 kHz mono `f32` TTS PCM tagged with `generation`.
+    EnqueuePcm16k {
+        /// 16 kHz mono `f32` PCM samples.
+        samples: Vec<f32>,
+        /// Playback generation counter; stale chunks are dropped cleanly.
+        generation: u64,
+    },
+    /// Synthesize and enqueue a bundled local [`Earcon`] chime.
+    PlayEarcon {
+        /// Chime to synthesize and play locally.
+        earcon: Earcon,
+    },
+    /// Immediately flush active playback and bump generation.
+    Flush {
+        /// Optional reply returning the new generation counter.
+        ack: Option<SyncSender<u64>>,
+    },
+    /// FIFO barrier sent after `TurnCompleted`: notifies Supervisor if playback is already drained.
+    CheckPlaybackDrained,
+    /// Stop the audio thread cleanly on daemon shutdown.
+    Shutdown,
+}
+
+/// Shared slot holding the active conversation turn's [`CancelToken`].
+///
+/// Allows the real-time audio thread to cancel an in-flight LLM/TTS turn in
+/// microseconds on barge-in or sleep phrase without waiting on the supervisor.
+#[derive(Debug, Clone, Default)]
+pub struct ActiveCancel {
+    inner: Arc<Mutex<CancelToken>>,
+}
+
+impl ActiveCancel {
+    /// Create a fresh slot with a non-cancelled token.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cancel any currently active turn token immediately.
+    pub fn cancel_current(&self) {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.cancel();
+    }
+
+    /// Cancel any previous token, install a fresh token, and return a clone.
+    #[must_use]
+    pub fn replace_fresh(&self) -> CancelToken {
+        let fresh = CancelToken::new();
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.cancel();
+        *guard = fresh.clone();
+        fresh
+    }
+
+    /// Whether the currently installed token has been cancelled.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.is_cancelled()
+    }
+}
+
+/// [`AudioSink`] adapter bridging `softwake-voice` TTS chunks into the
+/// real-time audio thread's [`AudioPlayback`] with lock-free generation checks.
+#[derive(Debug, Clone)]
+pub struct PlaybackAudioSink {
+    playback_ctrl: PlaybackControl,
+    audio_tx: SyncSender<AudioControl>,
+}
+
+impl PlaybackAudioSink {
+    /// Construct a sink backed by lock-free [`PlaybackControl`] and `audio_tx`.
+    #[must_use]
+    pub const fn new(playback_ctrl: PlaybackControl, audio_tx: SyncSender<AudioControl>) -> Self {
+        Self {
+            playback_ctrl,
+            audio_tx,
+        }
+    }
+
+    /// Borrow the underlying atomic [`PlaybackControl`].
+    #[must_use]
+    pub const fn playback_control(&self) -> &PlaybackControl {
+        &self.playback_ctrl
+    }
+}
+
+impl AudioSink for PlaybackAudioSink {
+    fn push_pcm_16khz(&mut self, samples: &[f32], generation: u64) -> Result<(), VoiceError> {
+        if samples.is_empty() || generation != self.playback_ctrl.generation() {
+            return Ok(());
+        }
+        self.audio_tx
+            .send(AudioControl::EnqueuePcm16k {
+                samples: samples.to_vec(),
+                generation,
+            })
+            .map_err(|_| VoiceError::AudioSink("audio thread disconnected".to_owned()))
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.playback_ctrl.generation()
+    }
+
+    fn flush_barge_in(&mut self) -> u64 {
+        self.playback_ctrl.flush()
+    }
+}
+
+/// Direct single-thread [`AudioSink`] adapter over any [`AudioPlayback`].
+pub struct DirectPlaybackSink<'a, P> {
+    playback: &'a mut P,
+}
+
+impl<'a, P: AudioPlayback> DirectPlaybackSink<'a, P> {
+    /// Wrap a mutable [`AudioPlayback`] backend directly.
+    #[must_use]
+    pub fn new(playback: &'a mut P) -> Self {
+        Self { playback }
+    }
+}
+
+impl<P: AudioPlayback> AudioSink for DirectPlaybackSink<'_, P> {
+    fn push_pcm_16khz(&mut self, samples: &[f32], generation: u64) -> Result<(), VoiceError> {
+        if samples.is_empty() || generation != self.playback.generation() {
+            return Ok(());
+        }
+        self.playback
+            .enqueue_16k(samples, generation)
+            .map(|_| ())
+            .map_err(|err| VoiceError::AudioSink(err.to_string()))
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.playback.generation()
+    }
+
+    fn flush_barge_in(&mut self) -> u64 {
+        self.playback.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use softwake_audio::{AudioDuplex, AudioPlayback, MockAudioDuplex};
+    use softwake_voice::AudioSink;
+
+    use super::{ActiveCancel, DirectPlaybackSink};
+
+    #[test]
+    fn direct_playback_sink_enqueues_and_flushes_stale_generations() {
+        let mut duplex = MockAudioDuplex::new();
+        AudioDuplex::start(&mut duplex).expect("start");
+        let mut sink = DirectPlaybackSink::new(&mut duplex);
+
+        let gen0 = sink.current_generation();
+        sink.push_pcm_16khz(&[0.25; 160], gen0).expect("push");
+        assert!(duplex.is_playing());
+
+        let mut sink = DirectPlaybackSink::new(&mut duplex);
+        let gen1 = sink.flush_barge_in();
+        assert_eq!(gen1, gen0 + 1);
+        sink.push_pcm_16khz(&[0.5; 160], gen0).expect("stale drop");
+        assert!(!duplex.is_playing());
+    }
+
+    #[test]
+    fn active_cancel_cancels_previous_token_on_replace() {
+        let slot = ActiveCancel::new();
+        let t1 = slot.replace_fresh();
+        assert!(!t1.is_cancelled());
+        let t2 = slot.replace_fresh();
+        assert!(t1.is_cancelled());
+        assert!(!t2.is_cancelled());
+        slot.cancel_current();
+        assert!(t2.is_cancelled());
+    }
+}

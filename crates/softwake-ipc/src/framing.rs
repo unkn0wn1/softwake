@@ -183,7 +183,10 @@ mod tests {
     use super::{
         MAX_MESSAGE_BYTES, TransportError, read_line_limited, read_message_limited, write_message,
     };
-    use crate::{ClientMessage, Command, Event, ResponseBody, ServerMessage, Status, VoiceState};
+    use crate::{
+        ClientMessage, Command, DaemonEvent, ResponseBody, ServerMessage, Status, TurnPhase,
+        VoiceState,
+    };
 
     #[test]
     fn round_trip_covers_commands_responses_and_state_changes() {
@@ -200,20 +203,23 @@ mod tests {
                 id: 1,
                 body: ResponseBody::ok(Status {
                     state: VoiceState::Hibernate,
+                    turn_phase: TurnPhase::Idle,
                     capture_running: false,
                     capture_level: None,
                     mic_muted: false,
                     soul_reload_pending: false,
                     soul: None,
-                    phase: None,
+                    setup: None,
                     detail: Some("has\na newline".to_owned()),
                     build: None,
                 }),
             }),
             line(&ServerMessage::Event {
-                body: Event::StateChanged {
+                body: DaemonEvent::StateChanged {
                     state: VoiceState::Hibernate,
-                    previous: VoiceState::Sleep,
+                    turn_phase: TurnPhase::Idle,
+                    mic_muted: false,
+                    soul_ready: true,
                     capture_running: false,
                     detail: Some("sleep -> hibernate".to_owned()),
                 },
@@ -258,9 +264,9 @@ mod tests {
         assert!(matches!(
             event,
             ServerMessage::Event {
-                body: Event::StateChanged {
+                body: DaemonEvent::StateChanged {
                     state: VoiceState::Hibernate,
-                    previous: VoiceState::Sleep,
+                    turn_phase: TurnPhase::Idle,
                     capture_running: false,
                     ..
                 }
