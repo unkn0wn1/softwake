@@ -12,10 +12,10 @@
       {
         "label": "main",
         "title": "Softwake",
-        "width": 940,
-        "height": 740,
-        "minWidth": 800,
-        "minHeight": 620,
+        "width": 520,
+        "height": 420,
+        "minWidth": 420,
+        "minHeight": 320,
         "resizable": true
       }
     ]
@@ -23,8 +23,8 @@
   "bundle": {
     "active": false,
     "category": "Utility",
-    "shortDescription": "Softwake local assistant",
-    "longDescription": "Softwake settings window, system tray, and HUD. Release builds bundle softwaked beside the UI.",
+    "shortDescription": "Softwake local voice core",
+    "longDescription": "Softwake Phase-1 local voice shell (tray, HUD, and voice-state controls).",
     "icon": [
       "icons/icon.png",
       "icons/icon.ico"

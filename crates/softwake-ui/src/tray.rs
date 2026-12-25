@@ -1,8 +1,9 @@
-//! System tray: state-aware icon and Settings / Quit menu.
+//! System tray: state-aware icon and Controls / Quit menu.
 
-use softwake_ipc::{Client, Command, VoiceState, resolve_socket_path};
 use std::sync::Mutex;
 use std::time::Duration;
+
+use softwake_ipc::{Client, Command, VoiceState, resolve_socket_path};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -42,7 +43,7 @@ impl TrayIcons {
 pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let icons = TrayIcons::load()?;
     let status_item = MenuItem::with_id(app, "status", "Status: …", false, None::<&str>)?;
-    let settings_item = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
+    let settings_item = MenuItem::with_id(app, "settings", "Controls", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(app, &[&status_item, &sep, &settings_item, &quit_item])?;
@@ -96,19 +97,11 @@ fn fetch_state() -> Option<(VoiceState, String)> {
     let path = resolve_socket_path(None).ok()?;
     let mut client = Client::connect(&path).ok()?;
     let status = client.call(Command::GetStatus).ok()?;
-    let capture = if status.capture_running {
-        " · capture"
-    } else {
-        ""
-    };
+    let mute = if status.mic_muted { " · muted" } else { "" };
     let label = match status.state {
-        VoiceState::Awake => format!("Status: awake · 2-way on{capture}"),
-        VoiceState::Sleep => {
-            format!("Status: sleep · 2-way off (wake word still works){capture}")
-        }
-        VoiceState::Hibernate => {
-            format!("Status: hibernate · Resume in Settings (not 2-way){capture}")
-        }
+        VoiceState::Awake => format!("Status: awake{mute}"),
+        VoiceState::Sleep => format!("Status: sleep (listening){mute}"),
+        VoiceState::Hibernate => format!("Status: hibernate (mic off){mute}"),
     };
     Some((status.state, label))
 }
@@ -118,6 +111,5 @@ pub(crate) fn show_settings<R: Runtime>(app: &AppHandle<R>) {
         let _ = window.show();
         let _ = window.set_focus();
     }
-    // Re-park saved or primary BR and keep always-on-top above Settings.
     crate::reassert_hud_placement(app);
 }

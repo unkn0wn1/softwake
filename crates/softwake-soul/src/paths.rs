@@ -1,7 +1,7 @@
 //! Soul directory and the four file paths inside it.
 //!
-//! Constructing these types does not read the files. [`SoulDir::load`](crate::SoulDir::load)
-//! and [`crate::load`] do.
+//! Constructing these types does not read the files. [`SoulDir::load`] and
+//! [`crate::load`] do.
 
 use std::env;
 use std::ffi::OsStr;
@@ -101,33 +101,48 @@ impl SoulPaths {
     }
 }
 
-/// Soul directory from a flag, then the environment, then the active profile.
-///
-/// Order:
-///
-/// 1. `flag`, when it is set and not empty (raw pack dir; skips profiles)
-/// 2. `SOFTWAKE_SOUL_DIR`, when it is set and not empty (same)
-/// 3. Active profile pack under `$XDG_CONFIG_HOME/softwake/profiles/<id>/`,
-///    after an idempotent migrate from legacy `soul/` when needed
-/// 4. Same under `$HOME/.config/softwake/profiles/<id>/`
-///
-/// The directory does not have to exist yet when a flag or env override is
-/// used. Profile resolution creates the default profile on first use.
+/// Resolve the Softwake config root from `XDG_CONFIG_HOME` or `HOME`.
 ///
 /// # Errors
 ///
-/// Returns [`SoulError::Unresolved`] when every source is unset, or a profile
-/// config I/O error from migrate.
+/// Returns [`SoulError::Unresolved`] when both are unset or empty.
+pub fn resolve_config_dir(
+    xdg_config_home: Option<&Path>,
+    home: Option<&Path>,
+) -> Result<PathBuf, SoulError> {
+    if let Some(xdg) = nonempty(xdg_config_home) {
+        return Ok(xdg.join("softwake"));
+    }
+    if let Some(home) = nonempty(home) {
+        return Ok(home.join(".config").join("softwake"));
+    }
+    Err(SoulError::Unresolved)
+}
+
+/// Soul directory from a flag, then the environment, then the config root.
+///
+/// Order:
+///
+/// 1. `flag`, when set and not empty
+/// 2. `SOFTWAKE_SOUL_DIR`, when set and not empty
+/// 3. `$XDG_CONFIG_HOME/softwake/soul`
+/// 4. `$HOME/.config/softwake/soul` (or `%APPDATA%/softwake/soul` on Windows)
+///
+/// The directory does not have to exist yet.
+///
+/// # Errors
+///
+/// Returns [`SoulError::Unresolved`] when every source is unset.
 pub fn resolve_soul_dir(flag: Option<&Path>) -> Result<SoulDir, SoulError> {
     let env_dir = path_from_env("SOFTWAKE_SOUL_DIR");
-    let xdg = path_from_env("XDG_CONFIG_HOME");
-    let home = path_from_env("HOME");
+    let xdg = path_from_env("XDG_CONFIG_HOME").or_else(|| path_from_env("APPDATA"));
+    let home = path_from_env("HOME").or_else(|| path_from_env("USERPROFILE"));
     resolve_soul_dir_from(flag, env_dir.as_deref(), xdg.as_deref(), home.as_deref())
 }
 
 /// [`resolve_soul_dir`] with the environment passed in.
 ///
-/// Empty paths count as unset. Tests use this so they do not change process
+/// Empty paths count as unset. Tests use this so they do not mutate process
 /// environment variables.
 ///
 /// # Errors
@@ -145,8 +160,8 @@ pub fn resolve_soul_dir_from(
     if let Some(path) = nonempty(env_dir) {
         return Ok(SoulDir::new(path.to_path_buf()));
     }
-    let pack = crate::profile::resolve_active_pack_dir(xdg_config_home, home)?;
-    Ok(SoulDir::new(pack))
+    let config = resolve_config_dir(xdg_config_home, home)?;
+    Ok(SoulDir::new(config.join("soul")))
 }
 
 fn path_from_env(key: &str) -> Option<PathBuf> {
@@ -169,11 +184,11 @@ fn nonempty(path: Option<&Path>) -> Option<&Path> {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
-    use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{SoulDir, SoulPaths, path_from_env_value, resolve_soul_dir_from};
+    use super::{
+        SoulDir, SoulPaths, path_from_env_value, resolve_config_dir, resolve_soul_dir_from,
+    };
     use crate::SoulError;
 
     #[test]
@@ -226,61 +241,39 @@ mod tests {
         assert_eq!(dir.path(), Path::new("from-env"));
     }
 
-    fn temp_root(label: &str) -> PathBuf {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("softwake-paths-{label}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&path).expect("temp root");
-        path
+    #[test]
+    fn xdg_config_home_resolves_single_soul_pack() {
+        let dir = resolve_soul_dir_from(
+            None,
+            None,
+            Some(Path::new("/xdg")),
+            Some(Path::new("/home/ada")),
+        )
+        .expect("xdg");
+        assert_eq!(dir.path(), Path::new("/xdg/softwake/soul"));
+        assert_eq!(
+            resolve_config_dir(Some(Path::new("/xdg")), None).expect("config"),
+            PathBuf::from("/xdg/softwake")
+        );
     }
 
     #[test]
-    fn xdg_config_home_uses_active_profile_pack() {
-        let xdg = temp_root("xdg");
-        let home = temp_root("home-unused");
-        let dir = resolve_soul_dir_from(None, None, Some(xdg.as_path()), Some(home.as_path()))
-            .expect("xdg");
-        assert_eq!(
-            dir.path(),
-            xdg.join("softwake").join("profiles").join("default")
-        );
-        let _ = fs::remove_dir_all(&xdg);
-        let _ = fs::remove_dir_all(&home);
-    }
-
-    #[test]
-    fn home_uses_active_profile_when_xdg_is_unset() {
-        let home = temp_root("home");
-        let dir = resolve_soul_dir_from(None, None, None, Some(home.as_path())).expect("home");
-        assert_eq!(
-            dir.path(),
-            home.join(".config")
-                .join("softwake")
-                .join("profiles")
-                .join("default")
-        );
-        let _ = fs::remove_dir_all(&home);
+    fn home_resolves_single_soul_pack_when_xdg_is_unset() {
+        let dir =
+            resolve_soul_dir_from(None, None, None, Some(Path::new("/home/ada"))).expect("home");
+        assert_eq!(dir.path(), Path::new("/home/ada/.config/softwake/soul"));
     }
 
     #[test]
     fn empty_paths_are_skipped() {
-        let home = temp_root("empty");
         let dir = resolve_soul_dir_from(
             Some(Path::new("")),
             Some(Path::new("")),
             Some(Path::new("")),
-            Some(home.as_path()),
+            Some(Path::new("/home/ada")),
         )
         .expect("home");
-        assert_eq!(
-            dir.path(),
-            home.join(".config")
-                .join("softwake")
-                .join("profiles")
-                .join("default")
-        );
-        let _ = fs::remove_dir_all(&home);
+        assert_eq!(dir.path(), Path::new("/home/ada/.config/softwake/soul"));
     }
 
     #[test]

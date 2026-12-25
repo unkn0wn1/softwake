@@ -60,5 +60,4 @@ if [[ -f "${SRC}/bpe.model" ]]; then
   cp -f "${SRC}/bpe.model" "${DEST}/bpe.model"
 fi
 echo "Installed KWS weights in ${DEST}"
-echo "Rebuild daemon with: cargo build -p softwake-daemon --features sherpa-kws,pipewire-capture"
-echo "Set the active profile name in Settings → Profiles, then speak that name (or hey Softwake) to wake."
+echo "Rebuild daemon with: cargo build -p softwake-daemon --features sherpa-kws"
