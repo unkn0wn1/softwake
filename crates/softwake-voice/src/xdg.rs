@@ -21,26 +21,32 @@ fn data_home() -> PathBuf {
     PathBuf::from(home).join(".local").join("share")
 }
 
+/// Root Softwake local data directory (`$XDG_DATA_HOME/softwake` or platform default).
+#[must_use]
+pub fn softwake_data_dir() -> PathBuf {
+    data_home().join("softwake")
+}
+
 /// Directory for local end-of-turn detection weights (Smart Turn v3.2).
 #[must_use]
 pub fn turn_model_dir() -> PathBuf {
-    data_home().join("softwake").join("turn")
+    softwake_data_dir().join("turn")
 }
 
 /// Directory for local STT checkpoints (Moonshine / Parakeet).
 #[must_use]
 pub fn asr_model_dir() -> PathBuf {
-    data_home().join("softwake").join("asr")
+    softwake_data_dir().join("asr")
 }
 
 /// Directory for local LLM GGUF models (`llama-server`).
 #[must_use]
 pub fn llm_model_dir() -> PathBuf {
-    data_home().join("softwake").join("llm")
+    softwake_data_dir().join("llm")
 }
 
 /// Directory for local TTS assets (Kokoro-82M).
 #[must_use]
 pub fn tts_model_dir() -> PathBuf {
-    data_home().join("softwake").join("tts")
+    softwake_data_dir().join("tts")
 }

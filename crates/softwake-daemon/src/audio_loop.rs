@@ -340,6 +340,7 @@ where
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_awake_frame(
         &mut self,
         samples: &[f32; FRAME_SAMPLES],
@@ -385,9 +386,16 @@ where
                 self.barge_in_preroll.extend_from_slice(samples);
                 if self.barge_in_streak >= BARGE_IN_CONSECUTIVE_FRAMES {
                     // Instantaneous (<20 ms) barge-in flush + cancel!
+                    let flush_start = Instant::now();
                     let new_gen = self.duplex.flush();
                     self.tts_playback_gen = None;
                     self.active_cancel.cancel_current();
+                    let flush_us = flush_start.elapsed().as_micros();
+                    tracing::info!(
+                        generation = new_gen,
+                        flush_us,
+                        "barge-in detected; playback flushed"
+                    );
                     self.turn_phase = TurnPhase::Listening;
 
                     // Preserve the 120 ms speech onset that triggered barge-in.
@@ -434,7 +442,16 @@ where
                 .turn_detector
                 .is_turn_complete(&self.utterance_buf, self.trailing_silence_ms)
             {
-                Ok(decision) => decision.complete,
+                Ok(decision) => {
+                    if decision.complete {
+                        tracing::debug!(
+                            probability = format_args!("{:.3}", decision.probability),
+                            trailing_silence_ms = self.trailing_silence_ms,
+                            "turn detector marked utterance complete"
+                        );
+                    }
+                    decision.complete
+                }
                 Err(err) => {
                     tracing::warn!(error = %err, "turn detector failed; falling back to hangover");
                     gate.speech_ended
@@ -459,6 +476,12 @@ where
         if pcm.len() < MIN_UTTERANCE_SAMPLES {
             return;
         }
+        let duration_ms = pcm.len().saturating_mul(1_000) / (SAMPLE_RATE_HZ as usize);
+        tracing::info!(
+            duration_ms,
+            samples = pcm.len(),
+            "turn finalized; dispatching utterance"
+        );
         self.turn_phase = TurnPhase::Thinking;
         let _ = self
             .supervisor_tx

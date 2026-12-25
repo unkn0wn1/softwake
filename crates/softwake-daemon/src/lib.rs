@@ -27,8 +27,9 @@ pub use cli::execute;
 pub use doctor::{DoctorOptions, DoctorReport, format_doctor_report, run_doctor};
 pub use serve::{ServeError, ServeOptions, run as run_serve, serve_with_handle};
 pub use setup::{
-    DEFAULT_LLM_URL, PlannedAsset, SetupError, SetupOptions, SetupReport, SttChoice,
-    check_setup_status, ensure_default_soul_pack, format_setup_report, run_setup,
+    AssetArchiveFormat, DEFAULT_LLM_URL, OrtArchiveSpec, PlannedAsset, SetupError, SetupOptions,
+    SetupReport, SttChoice, check_setup_status, ensure_default_soul_pack, format_setup_report,
+    ort_archive_for_target, run_setup,
 };
 pub use supervisor::{ActorDaemon, DaemonHandle, SupervisorConfig, SupervisorMsg};
 pub use worker::{

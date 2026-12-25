@@ -18,9 +18,9 @@ use softwake_ipc::{
 use softwake_soul::SoulDir;
 use softwake_state::CooldownConfig;
 use softwake_voice::{
-    LlamaServerConfig, LlamaServerManager, LlamaServerMode, LocalLlmClient, LocalLlmConfig,
-    ManagedLlmBackend, MockLlm, MockStt, MockTts, TurnDetector, VadSilenceTurnDetector,
-    normalize_chat_completions_url,
+    GpuBackend, LlamaServerConfig, LlamaServerManager, LlamaServerMode, LocalLlmClient,
+    LocalLlmConfig, ManagedLlmBackend, MockLlm, MockStt, MockTts, TurnDetector,
+    VadSilenceTurnDetector, normalize_chat_completions_url,
 };
 use softwake_wake::{
     EnergyFallbackVad, NullDetector, SleepGate, VadEngine, WakeDetector, softwake_data_dir,
@@ -58,6 +58,14 @@ pub struct ServeOptions {
     pub llama_bin: Option<PathBuf>,
     /// Optional explicit `.gguf` model file path for managed `llama-server`.
     pub gguf_path: Option<PathBuf>,
+    /// GPU acceleration profile for managed `llama-server` (`Auto`, `Vulkan`, `Metal`, `Cpu`).
+    pub gpu_backend: GpuBackend,
+    /// Context window passed via `--ctx-size` to managed `llama-server` (default `4096`).
+    pub ctx_size: u32,
+    /// Optional explicit `llama-server --device` name (also reads `SOFTWAKE_LLAMA_DEVICE`).
+    pub llama_device: Option<String>,
+    /// Keep managed `llama-server` resident across `Sleep` transitions (`false` stops it for zero idle VRAM).
+    pub keep_llm_warm: bool,
     /// Force `MockAudioDuplex` instead of opening native OS audio hardware.
     pub mock_audio: bool,
     /// Force mock STT/LLM/TTS engines (useful for offline UI testing).
@@ -71,6 +79,9 @@ impl ServeOptions {
         let env_llm_url = std::env::var("SOFTWAKE_LLM_URL")
             .ok()
             .filter(|v| !v.trim().is_empty());
+        let env_llama_device = std::env::var("SOFTWAKE_LLAMA_DEVICE")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
         Self {
             socket: None,
             soul_dir,
@@ -79,6 +90,10 @@ impl ServeOptions {
             llm_model: "local-model".to_owned(),
             llama_bin: None,
             gguf_path: None,
+            gpu_backend: GpuBackend::Auto,
+            ctx_size: 4096,
+            llama_device: env_llama_device,
+            keep_llm_warm: false,
             mock_audio: false,
             mock_voice: false,
         }
@@ -337,12 +352,27 @@ impl TurnDetector for BoxTurnDetector {
 }
 
 fn build_production_daemon(options: &ServeOptions) -> ActorDaemon {
-    let (duplex, playback_ctrl) = open_audio_backend(options.mock_audio);
-    let vad = build_vad(&options.data_dir);
-    let wake = build_wake_detector(&options.data_dir);
+    let (duplex, playback_ctrl, audio_label) = open_audio_backend(options.mock_audio);
+    let (vad, vad_label) = build_vad(&options.data_dir);
+    let (wake, kws_label) = build_wake_detector(&options.data_dir);
     let sleep_gate = SleepGate::new(vad, wake);
-    let turn_detector = build_turn_detector(&options.data_dir);
-    let (engine, llm_endpoint) = build_conversation_engine(options);
+    let (turn_detector, turn_label) = build_turn_detector(&options.data_dir);
+    let (engine, llm_endpoint, stt_label, llm_label, tts_label) =
+        build_conversation_engine(options);
+
+    tracing::info!(
+        state = "sleep",
+        audio = %audio_label,
+        vad = %vad_label,
+        kws = %kws_label,
+        turn = %turn_label,
+        stt = %stt_label,
+        llm = %llm_label,
+        tts = %tts_label,
+        soul_dir = %options.soul_dir.path().display(),
+        data_dir = %options.data_dir.display(),
+        "softwaked ready in Sleep state"
+    );
 
     let sup_cfg = SupervisorConfig {
         soul_dir: options.soul_dir.clone(),
@@ -361,14 +391,14 @@ fn build_production_daemon(options: &ServeOptions) -> ActorDaemon {
     )
 }
 
-fn open_audio_backend(force_mock: bool) -> (BoxAudioDuplex, PlaybackControl) {
+fn open_audio_backend(force_mock: bool) -> (BoxAudioDuplex, PlaybackControl, &'static str) {
     #[cfg(any(feature = "cpal-native", target_os = "windows", target_os = "macos"))]
     if !force_mock {
         match softwake_audio::CpalDuplex::open(&softwake_audio::CpalConfig::default()) {
             Ok(cpal) => {
                 let ctrl = cpal.playback_control();
                 tracing::info!("opened native cpal full-duplex audio backend");
-                return (BoxAudioDuplex(Box::new(cpal)), ctrl);
+                return (BoxAudioDuplex(Box::new(cpal)), ctrl, "cpal-native");
             }
             Err(err) => {
                 tracing::warn!(
@@ -381,10 +411,10 @@ fn open_audio_backend(force_mock: bool) -> (BoxAudioDuplex, PlaybackControl) {
     let _ = force_mock;
     let mock = MockAudioDuplex::new();
     let ctrl = mock.playback_control();
-    (BoxAudioDuplex(Box::new(mock)), ctrl)
+    (BoxAudioDuplex(Box::new(mock)), ctrl, "mock")
 }
 
-fn build_vad(data_dir: &Path) -> BoxVad {
+fn build_vad(data_dir: &Path) -> (BoxVad, &'static str) {
     #[cfg(feature = "sherpa-local")]
     {
         let vad_path = softwake_wake::SILERO_VAD_MODEL
@@ -398,7 +428,7 @@ fn build_vad(data_dir: &Path) -> BoxVad {
             match softwake_wake::SherpaSileroVad::new(cfg) {
                 Ok(vad) => {
                     tracing::info!(path = %vad_path.display(), "loaded Silero VAD v5");
-                    return BoxVad(Box::new(vad));
+                    return (BoxVad(Box::new(vad)), "silero-vad-v5");
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "Silero VAD init failed; using EnergyFallbackVad");
@@ -407,10 +437,13 @@ fn build_vad(data_dir: &Path) -> BoxVad {
         }
     }
     let _ = data_dir;
-    BoxVad(Box::new(EnergyFallbackVad::default()))
+    (
+        BoxVad(Box::new(EnergyFallbackVad::default())),
+        "energy-fallback",
+    )
 }
 
-fn build_wake_detector(data_dir: &Path) -> BoxWake {
+fn build_wake_detector(data_dir: &Path) -> (BoxWake, &'static str) {
     #[cfg(feature = "sherpa-local")]
     {
         let kws_dir = softwake_wake::KWS_ZIPFORMER_MODEL.install_dir(data_dir);
@@ -420,7 +453,7 @@ fn build_wake_detector(data_dir: &Path) -> BoxWake {
             match softwake_wake::SherpaKwsDetector::try_new(&kws_dir, phrases, thresholds) {
                 Ok(kws) => {
                     tracing::info!(dir = %kws_dir.display(), "loaded sherpa-onnx KWS");
-                    return BoxWake(Box::new(kws));
+                    return (BoxWake(Box::new(kws)), "sherpa-zipformer");
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "sherpa-onnx KWS init failed; using NullDetector");
@@ -429,21 +462,35 @@ fn build_wake_detector(data_dir: &Path) -> BoxWake {
         }
     }
     let _ = data_dir;
-    BoxWake(Box::new(NullDetector))
+    (BoxWake(Box::new(NullDetector)), "disabled")
 }
 
-fn build_turn_detector(data_dir: &Path) -> BoxTurnDetector {
+fn build_turn_detector(data_dir: &Path) -> (BoxTurnDetector, &'static str) {
     #[cfg(feature = "smart-turn")]
     {
         let turn_dir =
             crate::setup::voice_model_target_dir(data_dir, &softwake_voice::SMART_TURN_V3_2_CPU);
         let model_path = turn_dir.join("smart-turn-v3.2-cpu.onnx");
         if model_path.is_file() {
-            let cfg = softwake_voice::SmartTurnConfig::new(&model_path);
+            let mut cfg = softwake_voice::SmartTurnConfig::new(&model_path);
+            let ort_path = softwake_voice::discover_ort_dylib(data_dir)
+                .unwrap_or_else(|| softwake_voice::managed_ort_dylib_path(data_dir));
+            cfg.ort_dylib_path = Some(ort_path.clone());
             match softwake_voice::SmartTurnOnnx::load(&cfg) {
                 Ok(detector) => {
-                    tracing::info!(path = %model_path.display(), "loaded Smart Turn v3.2 ONNX");
-                    return BoxTurnDetector(Box::new(detector));
+                    tracing::info!(
+                        path = %model_path.display(),
+                        ort = %ort_path.display(),
+                        "loaded Smart Turn v3.2 ONNX"
+                    );
+                    return (BoxTurnDetector(Box::new(detector)), "smart-turn-v3.2");
+                }
+                Err(softwake_voice::VoiceError::ModelMissing { path, detail }) => {
+                    tracing::info!(
+                        missing = %path.display(),
+                        %detail,
+                        "Smart Turn v3.2 unavailable; falling back to VadSilenceTurnDetector"
+                    );
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -455,12 +502,21 @@ fn build_turn_detector(data_dir: &Path) -> BoxTurnDetector {
         }
     }
     let _ = data_dir;
-    BoxTurnDetector(Box::new(VadSilenceTurnDetector::default()))
+    (
+        BoxTurnDetector(Box::new(VadSilenceTurnDetector::default())),
+        "vad-silence",
+    )
 }
 
 fn build_conversation_engine(
     options: &ServeOptions,
-) -> (LocalEngineAdapter<BoxStt, BoxLlm, BoxTts>, String) {
+) -> (
+    LocalEngineAdapter<BoxStt, BoxLlm, BoxTts>,
+    String,
+    String,
+    String,
+    String,
+) {
     if options.mock_voice {
         let stt = BoxStt(Box::new(MockStt::with_fixed("hello softwake")));
         let llm = BoxLlm(Box::new(MockLlm::with_fixed_deltas([
@@ -470,16 +526,25 @@ fn build_conversation_engine(
         return (
             LocalEngineAdapter::new(stt, llm, tts),
             "mock://local".to_owned(),
+            "mock".to_owned(),
+            "mock".to_owned(),
+            "mock".to_owned(),
         );
     }
 
-    let stt = build_stt(&options.data_dir);
-    let (llm, llm_endpoint) = build_llm(options);
-    let tts = build_tts(&options.data_dir);
-    (LocalEngineAdapter::new(stt, llm, tts), llm_endpoint)
+    let (stt, stt_label) = build_stt(&options.data_dir);
+    let (llm, llm_endpoint, llm_label) = build_llm(options);
+    let (tts, tts_label) = build_tts(&options.data_dir);
+    (
+        LocalEngineAdapter::new(stt, llm, tts),
+        llm_endpoint,
+        stt_label,
+        llm_label,
+        tts_label,
+    )
 }
 
-fn build_stt(data_dir: &Path) -> BoxStt {
+fn build_stt(data_dir: &Path) -> (BoxStt, String) {
     #[cfg(feature = "sherpa-local")]
     if let Some((spec, dir)) = crate::setup::detect_installed_stt(data_dir) {
         let kind = if spec.id == softwake_voice::PARAKEET_TDT_0_6B_INT8.id {
@@ -491,19 +556,22 @@ fn build_stt(data_dir: &Path) -> BoxStt {
         match softwake_voice::SherpaStt::new(&cfg) {
             Ok(stt) => {
                 tracing::info!(model = spec.id, dir = %dir.display(), "loaded sherpa-onnx STT");
-                return BoxStt(Box::new(stt));
+                return (BoxStt(Box::new(stt)), spec.id.to_owned());
             }
             Err(err) => {
                 tracing::warn!(error = %err, "sherpa-onnx STT init failed");
             }
         }
     }
-    BoxStt(Box::new(MissingStt {
-        detail: data_dir.join("asr").display().to_string(),
-    }))
+    (
+        BoxStt(Box::new(MissingStt {
+            detail: data_dir.join("asr").display().to_string(),
+        })),
+        "missing".to_owned(),
+    )
 }
 
-fn build_tts(data_dir: &Path) -> BoxTts {
+fn build_tts(data_dir: &Path) -> (BoxTts, String) {
     #[cfg(feature = "sherpa-local")]
     if let Some((spec, dir)) = crate::setup::detect_installed_tts(data_dir) {
         let cfg = if spec.id == softwake_voice::KOKORO_MULTI_LANG_V1_0.id {
@@ -514,7 +582,7 @@ fn build_tts(data_dir: &Path) -> BoxTts {
         match softwake_voice::SherpaKokoroTts::new(cfg) {
             Ok(tts) => {
                 tracing::info!(model = spec.id, dir = %dir.display(), "loaded Kokoro-82M TTS");
-                return BoxTts(Box::new(tts));
+                return (BoxTts(Box::new(tts)), spec.id.to_owned());
             }
             Err(err) => {
                 tracing::warn!(error = %err, "Kokoro-82M TTS init failed; using SilentTts");
@@ -522,10 +590,22 @@ fn build_tts(data_dir: &Path) -> BoxTts {
         }
     }
     let _ = data_dir;
-    BoxTts(Box::new(SilentTts))
+    (BoxTts(Box::new(SilentTts)), "silent".to_owned())
 }
 
-fn build_llm(options: &ServeOptions) -> (BoxLlm, String) {
+fn redact_url_for_log(url: &str) -> String {
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let host_and_path = rest.split_once('@').map_or(rest, |(_, tail)| tail);
+        let without_query = host_and_path
+            .split_once('?')
+            .map_or(host_and_path, |(head, _)| head);
+        format!("{scheme}://{without_query}")
+    } else {
+        url.split_once('?').map_or(url, |(head, _)| head).to_owned()
+    }
+}
+
+fn build_llm(options: &ServeOptions) -> (BoxLlm, String, String) {
     if let Some(url) = &options.llm_url {
         let normalized = normalize_chat_completions_url(url);
         let cfg = LocalLlmConfig {
@@ -535,7 +615,8 @@ fn build_llm(options: &ServeOptions) -> (BoxLlm, String) {
         };
         let manager = LlamaServerManager::new(LlamaServerMode::ExternalEndpoint(url.clone()));
         let backend = ManagedLlmBackend::new(manager, cfg, false);
-        return (BoxLlm(Box::new(backend)), url.clone());
+        let label = format!("external ({})", redact_url_for_log(url));
+        return (BoxLlm(Box::new(backend)), url.clone(), label);
     }
 
     let gguf = options
@@ -550,17 +631,29 @@ fn build_llm(options: &ServeOptions) -> (BoxLlm, String) {
     if let (Some(model_path), Some(binary_path)) = (gguf, llama_bin) {
         let mut server_cfg = LlamaServerConfig::new(model_path);
         server_cfg.binary_path = binary_path;
+        server_cfg.gpu_backend = options.gpu_backend;
+        server_cfg.ctx_size = options.ctx_size;
+        server_cfg.device.clone_from(&options.llama_device);
         let base_url = server_cfg.base_url();
+        let label = format!(
+            "managed llama-server (backend={:?}, ctx={}, device={}, keep_warm={})",
+            server_cfg.gpu_backend.resolved(),
+            server_cfg.ctx_size,
+            server_cfg.device.as_deref().unwrap_or("auto"),
+            options.keep_llm_warm,
+        );
         let llm_cfg = LocalLlmConfig {
             endpoint: server_cfg.chat_completions_url(),
             model: options.llm_model.clone(),
             ..LocalLlmConfig::default()
         };
         // ManagedLlmBackend is strictly lazy: spawns llama-server ONLY on awake turn,
-        // NEVER during Sleep boot, and stops it synchronously on Sleep (`stop_on_shutdown = true`).
+        // NEVER during Sleep boot. By default stops synchronously on Sleep for zero idle VRAM;
+        // `--keep-llm-warm` keeps it resident on 127.0.0.1 for instant next-wake TTFT.
+        let stop_on_shutdown = !options.keep_llm_warm;
         let manager = LlamaServerManager::new(LlamaServerMode::Managed(server_cfg));
-        let backend = ManagedLlmBackend::new(manager, llm_cfg, true);
-        return (BoxLlm(Box::new(backend)), base_url);
+        let backend = ManagedLlmBackend::new(manager, llm_cfg, stop_on_shutdown);
+        return (BoxLlm(Box::new(backend)), base_url, label);
     }
 
     let cfg = LocalLlmConfig {
@@ -571,6 +664,7 @@ fn build_llm(options: &ServeOptions) -> (BoxLlm, String) {
     (
         BoxLlm(Box::new(LocalLlmClient::new(cfg))),
         DEFAULT_LLM_URL.to_owned(),
+        format!("external ({DEFAULT_LLM_URL})"),
     )
 }
 

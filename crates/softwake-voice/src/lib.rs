@@ -52,10 +52,11 @@ pub use sentence::{SentenceChunker, SentenceChunkerConfig, sanitize_for_speech};
 #[cfg(feature = "smart-turn")]
 pub use smart_turn::SmartTurnOnnx;
 pub use smart_turn::{
-    SMART_TURN_DEFAULT_THRESHOLD, SMART_TURN_FEATURE_LEN, SMART_TURN_SAMPLE_RATE,
-    SMART_TURN_WINDOW_SAMPLES, SMART_TURN_WINDOW_SECS, SmartTurnConfig, WHISPER_HOP_LENGTH,
-    WHISPER_N_FFT, WHISPER_N_FRAMES, WHISPER_N_MELS, WhisperLogMelExtractor,
-    extract_whisper_log_mel_80x800, prepare_smart_turn_window,
+    ORT_REQUIRED_VERSION, SMART_TURN_DEFAULT_THRESHOLD, SMART_TURN_FEATURE_LEN,
+    SMART_TURN_SAMPLE_RATE, SMART_TURN_WINDOW_SAMPLES, SMART_TURN_WINDOW_SECS, SmartTurnConfig,
+    WHISPER_HOP_LENGTH, WHISPER_N_FFT, WHISPER_N_FRAMES, WHISPER_N_MELS, WhisperLogMelExtractor,
+    discover_ort_dylib, extract_whisper_log_mel_80x800, managed_ort_dylib_path, ort_dylib_filename,
+    prepare_smart_turn_window,
 };
 #[cfg(feature = "sherpa-local")]
 pub use stt::SherpaStt;
@@ -68,7 +69,7 @@ pub use traits::{
 pub use tts::SherpaKokoroTts;
 pub use tts::{KokoroTtsConfig, MockTts, TTS_OUTPUT_SAMPLE_RATE_HZ, TtsEngine, resample_to_16khz};
 pub use turn::{TurnDecision, TurnDetector, VadSilenceConfig, VadSilenceTurnDetector};
-pub use xdg::{asr_model_dir, llm_model_dir, tts_model_dir, turn_model_dir};
+pub use xdg::{asr_model_dir, llm_model_dir, softwake_data_dir, tts_model_dir, turn_model_dir};
 
 #[cfg(test)]
 mod tests {
