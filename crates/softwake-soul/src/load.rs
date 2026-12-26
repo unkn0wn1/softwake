@@ -25,7 +25,7 @@ const GLOSSARY_LEAD: &str =
 // Code-owned runtime policy block so a pack file cannot drop it.
 const POLICY: &str = "\
 State: awake.
-Mode: local voice conversation (Phase 1).
+Mode: live voice conversation.
 Rules override identity. A glossary alias is a name, not a permission.
 ";
 
@@ -656,6 +656,8 @@ mod tests {
         assert!(text.contains("# Runtime policy"));
         assert!(text.contains("/path/to/docs"));
         assert!(text.contains("State: awake."));
+        assert!(!text.contains("(Phase 1)"));
+        assert!(!text.to_ascii_lowercase().contains("do not run a shell"));
         assert_ne!(text.trim(), "");
         assert_eq!(pack.aliases().get("docs"), Some("/path/to/docs"));
         assert_eq!(pack.aliases().get("notes"), Some("/path/to/notes"));

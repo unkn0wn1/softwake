@@ -184,7 +184,7 @@ enum S2sControl {
     SendTextTurn { text: String },
     ToolResult { call_id: String, output: String },
     ToolCancelled { call_id: String, output: String },
-    RefreshTools,
+    RefreshSession { instructions: String },
     Shutdown,
 }
 
@@ -247,9 +247,11 @@ impl S2sBridgeHandle {
         let _ = self.ctrl_tx.try_send(S2sControl::SendTextTurn { text });
     }
 
-    /// Re-send `session.update` with refreshed tool definitions after live settings changes.
-    pub fn refresh_tools(&self) {
-        let _ = self.ctrl_tx.try_send(S2sControl::RefreshTools);
+    /// Re-send `session.update` with refreshed instructions and tool definitions after live policy/taint changes.
+    pub fn refresh_session(&self, instructions: String) {
+        let _ = self
+            .ctrl_tx
+            .try_send(S2sControl::RefreshSession { instructions });
     }
 
     /// Synchronously send `response.cancel`, close the WebSocket, cancel and join
@@ -337,16 +339,19 @@ fn run_s2s_thread(
     if shutdown_flag.load(Ordering::Acquire) {
         return;
     }
+    let mut current_instructions = cfg.instructions.clone();
     let mut queued_text_turns: Vec<String> = Vec::new();
     loop {
         match ctrl_rx.try_recv() {
             Ok(S2sControl::Shutdown) | Err(TryRecvError::Disconnected) => return,
             Ok(S2sControl::SendTextTurn { text }) => queued_text_turns.push(text),
+            Ok(S2sControl::RefreshSession { instructions }) => {
+                current_instructions = instructions;
+            }
             Ok(
                 S2sControl::LocalBargeIn { .. }
                 | S2sControl::ToolResult { .. }
-                | S2sControl::ToolCancelled { .. }
-                | S2sControl::RefreshTools,
+                | S2sControl::ToolCancelled { .. },
             ) => {}
             Err(TryRecvError::Empty) => break,
         }
@@ -369,11 +374,13 @@ fn run_s2s_thread(
         match ctrl_rx.try_recv() {
             Ok(S2sControl::Shutdown) | Err(TryRecvError::Disconnected) => return,
             Ok(S2sControl::SendTextTurn { text }) => queued_text_turns.push(text),
+            Ok(S2sControl::RefreshSession { instructions }) => {
+                current_instructions = instructions;
+            }
             Ok(
                 S2sControl::LocalBargeIn { .. }
                 | S2sControl::ToolResult { .. }
-                | S2sControl::ToolCancelled { .. }
-                | S2sControl::RefreshTools,
+                | S2sControl::ToolCancelled { .. },
             ) => {}
             Err(TryRecvError::Empty) => break,
         }
@@ -392,7 +399,7 @@ fn run_s2s_thread(
     let realtime_tools = collect_realtime_tools(cfg.tools_runtime.as_ref());
     if let Err(err) = session.send_session_update_with_tools(
         &cfg.voice,
-        &cfg.instructions,
+        &current_instructions,
         cfg.speed,
         &realtime_tools,
     ) {
@@ -438,7 +445,7 @@ fn run_s2s_thread(
     }
 
     'session: loop {
-        // 1. Drain urgent control messages (Shutdown, ToolResult, LocalBargeIn, SendTextTurn, RefreshTools).
+        // 1. Drain urgent control messages (Shutdown, ToolResult, LocalBargeIn, SendTextTurn, RefreshSession).
         if shutdown_flag.load(Ordering::Acquire) {
             session.cancel_response();
             session.close();
@@ -508,11 +515,12 @@ fn run_s2s_thread(
                         break 'session;
                     }
                 }
-                Ok(S2sControl::RefreshTools) => {
+                Ok(S2sControl::RefreshSession { instructions }) => {
+                    current_instructions = instructions;
                     let refreshed = collect_realtime_tools(cfg.tools_runtime.as_ref());
                     if let Err(err) = session.send_session_update_with_tools(
                         &cfg.voice,
-                        &cfg.instructions,
+                        &current_instructions,
                         cfg.speed,
                         &refreshed,
                     ) {

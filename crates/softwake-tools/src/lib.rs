@@ -53,17 +53,86 @@ pub use orca::{
 pub use policy::{
     DEFAULT_CONFIRM_TIMEOUT, ORCA_SEND_MESSAGE_TOOL_NAME, SHELL_TOOL_NAME, ShellMode, ToolError,
     ToolOutput, ToolPolicy, ToolPolicyOverride, ToolSpec, ToolTier, TurnTaint,
-    allow_always_allowed, is_shell_tool, is_taint_downgraded_tool, is_taint_source,
-    sanitize_preview, truncate_utf8,
+    allow_always_allowed, compose_instructions, is_shell_tool, is_taint_downgraded_tool,
+    is_taint_source, sanitize_preview, truncate_utf8,
 };
 pub use registry::{ExecutionContext, ToolHandler, ToolRegistry};
 pub use screen::{
     CaptureScreenTool, DEFAULT_JPEG_QUALITY, DEFAULT_MAX_DIMENSION, DEFAULT_MAX_ENCODED_BYTES,
     LinuxCaptureBackend, OsScreenCapturer, PortalResponse, ScreenCaptureConfig, ScreenCapturer,
-    TempFileGuard, VisionAnalyzer, encode_capture_jpeg, extract_file_uri_path,
-    parse_portal_request_path, parse_portal_response_line, select_linux_capture_backends,
+    TempFileGuard, VisionAnalyzer, build_portal_request_path, encode_capture_jpeg,
+    extract_file_uri_path, parse_portal_response, select_linux_capture_backends,
 };
 pub use shell::{
     DEFAULT_SHELL_TIMEOUT_SECS, MAX_SHELL_OUTPUT_BYTES, MAX_SHELL_TIMEOUT_SECS, OsShellRunner,
     RunShellTool, ShellCommandOutput, ShellRunner, ShellToolConfig, register_shell_tool,
 };
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    struct NoopVision;
+    impl VisionAnalyzer for NoopVision {
+        fn analyze(
+            &self,
+            _question: &str,
+            _jpeg_b64: &str,
+            _mime: &str,
+        ) -> Result<String, ToolError> {
+            Ok(String::new())
+        }
+    }
+
+    #[test]
+    fn builtin_tool_descriptions_do_not_claim_requires_confirmation() {
+        let mut registry = ToolRegistry::with_policy(ToolPolicy {
+            shell_enabled: true,
+            ..ToolPolicy::default()
+        });
+        register_clipboard_tools(&mut registry, Arc::new(OsClipboard));
+        register_launcher_tools(
+            &mut registry,
+            LauncherConfig::default(),
+            Arc::new(OsLauncher),
+        );
+        register_orca_tools(
+            &mut registry,
+            OrcaBridgeConfig {
+                enabled: true,
+                ..OrcaBridgeConfig::default()
+            },
+            Arc::new(OsOrcaRunner),
+        );
+        register_shell_tool(
+            &mut registry,
+            ShellToolConfig {
+                enabled: true,
+                ..ShellToolConfig::default()
+            },
+            Arc::new(OsShellRunner),
+        );
+        registry.register(Arc::new(CaptureScreenTool::new(
+            ScreenCaptureConfig {
+                screen_capture_enabled: true,
+                ..ScreenCaptureConfig::default()
+            },
+            Arc::new(OsScreenCapturer),
+            Arc::new(NoopVision),
+        )));
+
+        let specs = registry.specs();
+        assert!(specs.len() >= 9, "expected all built-in tools registered");
+        for spec in specs {
+            let lower = spec.description.to_ascii_lowercase();
+            assert!(
+                !lower.contains("requires confirmation"),
+                "tool '{}' description must not hardcode confirmation claims: {:?}",
+                spec.name,
+                spec.description
+            );
+        }
+    }
+}

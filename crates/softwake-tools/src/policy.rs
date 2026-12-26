@@ -1,6 +1,7 @@
 //! Core two-tier tool types, errors, policy overrides, and UTF-8 bounding helpers.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -426,6 +427,142 @@ impl ToolPolicy {
             false
         }
     }
+
+    /// Render the authoritative `# Live Tool Execution Policy` prompt block
+    /// appended after the rendered soul pack instructions.
+    #[must_use]
+    pub fn render_runtime_prompt(
+        &self,
+        taint_sources: &[String],
+        enabled_tools: &[String],
+    ) -> String {
+        let mut out = String::new();
+        out.push_str("# Live Tool Execution Policy\n\n");
+        out.push_str(
+            "Runtime authority: this live tool execution policy supersedes any older static rule in `rules.md` or identity notes regarding shell commands or asking permission. The Softwake daemon enforces every confirmation gate in code (`ConfirmationHub`). NEVER verbally ask for permission or refuse to invoke an enabled tool because of confirmation rules — call the tool directly, and if confirmation is required the daemon will pause and prompt the user automatically.\n\n",
+        );
+
+        if enabled_tools.is_empty() {
+            out.push_str("- Tools: no tools are currently enabled.\n");
+            out.push_str("- Shell (`run_shell`): `run_shell` is disabled.\n");
+            return out;
+        }
+
+        let _ = writeln!(out, "- Enabled tools: {}.", enabled_tools.join(", "));
+
+        if self.allow_all_standard_tools {
+            out.push_str(
+                "- Standard tools: Allow All is enabled (standard and MCP tools auto-run while awake unless overridden below or downgraded by session taint).\n",
+            );
+        } else {
+            out.push_str(
+                "- Standard tools: default policy (read-only tools auto-run while awake; mutating tools prompt automatically via ConfirmationHub unless overridden below).\n",
+            );
+        }
+
+        let overrides: Vec<String> = self
+            .per_tool_overrides
+            .iter()
+            .filter(|(tool, ov)| !is_shell_tool(tool) || **ov == ToolPolicyOverride::Disabled)
+            .map(|(tool, ov)| {
+                let label = match ov {
+                    ToolPolicyOverride::ReadOnly => "Always",
+                    ToolPolicyOverride::ConfirmRequired => "Ask",
+                    ToolPolicyOverride::Disabled => "Disabled",
+                };
+                format!("{tool}={label}")
+            })
+            .collect();
+        if !overrides.is_empty() {
+            let _ = writeln!(out, "- Per-tool overrides: {}.", overrides.join(", "));
+        }
+
+        let taint_joined = taint_sources.join(", ");
+        if !taint_sources.is_empty() {
+            let _ = writeln!(
+                out,
+                "- Session taint: tainted by {taint_joined} (side-effect tools automatically require daemon confirmation)."
+            );
+        }
+
+        let shell_active = self.shell_enabled
+            && !self.is_disabled(SHELL_TOOL_NAME)
+            && enabled_tools.iter().any(|t| t == SHELL_TOOL_NAME);
+        if shell_active {
+            match self.shell_mode {
+                ShellMode::FullYolo => {
+                    out.push_str(
+                        "- Shell (`run_shell`): `run_shell` is enabled in Full YOLO mode — execute shell commands immediately via `run_shell` without asking first.\n",
+                    );
+                }
+                ShellMode::TaintAwareYolo if taint_sources.is_empty() => {
+                    out.push_str(
+                        "- Shell (`run_shell`): `run_shell` is enabled in Taint-Aware YOLO (session clean) — invoke `run_shell` directly without asking first.\n",
+                    );
+                }
+                ShellMode::TaintAwareYolo => {
+                    let _ = writeln!(
+                        out,
+                        "- Shell (`run_shell`): `run_shell` is enabled in Taint-Aware YOLO (session tainted by {taint_joined}) — invoke `run_shell` directly when requested; the daemon will automatically prompt the user to confirm."
+                    );
+                }
+                ShellMode::Ask => {
+                    out.push_str(
+                        "- Shell (`run_shell`): `run_shell` is enabled — invoke `run_shell` directly when requested; the daemon will automatically prompt the user to confirm.\n",
+                    );
+                }
+            }
+        } else {
+            out.push_str("- Shell (`run_shell`): `run_shell` is disabled.\n");
+        }
+
+        out
+    }
+}
+
+/// Compose `base_soul` and `live_policy` within `max_chars` Unicode scalar values,
+/// clipping `base_soul` **before** appending `live_policy` so the authoritative live
+/// policy suffix is never truncated away by downstream instruction caps.
+#[must_use]
+pub fn compose_instructions(base_soul: &str, live_policy: &str, max_chars: usize) -> String {
+    let base = base_soul.trim();
+    let policy = live_policy.trim();
+
+    if max_chars == 0 {
+        return String::new();
+    }
+    if policy.is_empty() {
+        return base.chars().take(max_chars).collect();
+    }
+    if base.is_empty() {
+        return policy.chars().take(max_chars).collect();
+    }
+
+    let policy_chars = policy.chars().count();
+    if policy_chars >= max_chars {
+        return policy.chars().take(max_chars).collect();
+    }
+
+    let separator = "\n\n";
+    let sep_chars = 2;
+    let remaining = max_chars - policy_chars;
+    if remaining <= sep_chars {
+        return policy.to_owned();
+    }
+
+    let base_budget = remaining - sep_chars;
+    let base_chars = base.chars().count();
+    if base_chars <= base_budget {
+        return format!("{base}{separator}{policy}");
+    }
+
+    let clipped_base: String = base.chars().take(base_budget).collect();
+    let clipped_base = clipped_base.trim_end();
+    if clipped_base.is_empty() {
+        policy.to_owned()
+    } else {
+        format!("{clipped_base}{separator}{policy}")
+    }
 }
 
 /// Truncate `input` cleanly on a UTF-8 character boundary to at most `max_bytes`.
@@ -732,5 +869,127 @@ mod tests {
         assert!(parsed.reset_yolo_on_sleep);
         assert!(parsed.per_tool_overrides.is_empty());
         assert_eq!(parsed.confirm_timeout_ms, 20_000);
+    }
+
+    #[test]
+    fn render_runtime_prompt_covers_disabled_overrides_shell_modes_and_taint() {
+        let enabled = vec!["clipboard_read".to_owned(), "open_url".to_owned()];
+        let enabled_with_shell = vec![
+            "clipboard_read".to_owned(),
+            "open_url".to_owned(),
+            SHELL_TOOL_NAME.to_owned(),
+        ];
+
+        // 1. No tools enabled
+        let disabled_prompt = ToolPolicy::default().render_runtime_prompt(&[], &[]);
+        assert!(disabled_prompt.contains("# Live Tool Execution Policy"));
+        assert!(disabled_prompt.contains("Runtime authority:"));
+        assert!(disabled_prompt.contains("NEVER verbally ask for permission"));
+        assert!(disabled_prompt.contains("no tools are currently enabled"));
+        assert!(disabled_prompt.contains("`run_shell` is disabled"));
+
+        // 2. Allow All + per_tool_overrides (Always/Ask/Disabled) + run_shell disabled
+        let mut policy = ToolPolicy {
+            allow_all_standard_tools: true,
+            shell_enabled: false,
+            shell_mode: ShellMode::Ask,
+            ..ToolPolicy::default()
+        };
+        policy
+            .per_tool_overrides
+            .insert("clipboard_write".to_owned(), ToolPolicyOverride::ReadOnly);
+        policy
+            .per_tool_overrides
+            .insert("open_url".to_owned(), ToolPolicyOverride::ConfirmRequired);
+        policy
+            .per_tool_overrides
+            .insert("launch_app".to_owned(), ToolPolicyOverride::Disabled);
+        // Bogus ReadOnly override on run_shell must never be advertised as Always.
+        policy
+            .per_tool_overrides
+            .insert(SHELL_TOOL_NAME.to_owned(), ToolPolicyOverride::ReadOnly);
+
+        let std_prompt = policy.render_runtime_prompt(&[], &enabled);
+        assert!(std_prompt.contains("Allow All is enabled"));
+        assert!(std_prompt.contains("clipboard_write=Always"));
+        assert!(std_prompt.contains("open_url=Ask"));
+        assert!(std_prompt.contains("launch_app=Disabled"));
+        assert!(!std_prompt.contains("run_shell=Always"));
+        assert!(std_prompt.contains("`run_shell` is disabled"));
+
+        // 3. ShellMode::Ask
+        policy.shell_enabled = true;
+        policy.shell_mode = ShellMode::Ask;
+        let ask_prompt = policy.render_runtime_prompt(&[], &enabled_with_shell);
+        assert!(
+            ask_prompt
+                .contains("`run_shell` is enabled — invoke `run_shell` directly when requested; the daemon will automatically prompt the user to confirm.")
+        );
+
+        // 4. ShellMode::FullYolo
+        policy.shell_mode = ShellMode::FullYolo;
+        let yolo_prompt = policy.render_runtime_prompt(&[], &enabled_with_shell);
+        assert!(
+            yolo_prompt
+                .contains("`run_shell` is enabled in Full YOLO mode — execute shell commands immediately via `run_shell` without asking first.")
+        );
+
+        // 5. ShellMode::TaintAwareYolo (clean)
+        policy.shell_mode = ShellMode::TaintAwareYolo;
+        let clean_prompt = policy.render_runtime_prompt(&[], &enabled_with_shell);
+        assert!(
+            clean_prompt
+                .contains("`run_shell` is enabled in Taint-Aware YOLO (session clean) — invoke `run_shell` directly without asking first.")
+        );
+
+        // 6. ShellMode::TaintAwareYolo (tainted)
+        let taint = vec!["capture_screen".to_owned(), "clipboard_read".to_owned()];
+        let tainted_prompt = policy.render_runtime_prompt(&taint, &enabled_with_shell);
+        assert!(tainted_prompt.contains(
+            "`run_shell` is enabled in Taint-Aware YOLO (session tainted by capture_screen, clipboard_read)"
+        ));
+        assert!(
+            tainted_prompt.contains("the daemon will automatically prompt the user to confirm")
+        );
+    }
+
+    #[test]
+    fn compose_instructions_clips_base_soul_before_appending_live_policy() {
+        let policy = ToolPolicy {
+            shell_enabled: true,
+            shell_mode: ShellMode::FullYolo,
+            ..ToolPolicy::default()
+        };
+        let live_policy = policy.render_runtime_prompt(&[], &[SHELL_TOOL_NAME.to_owned()]);
+
+        // Short base soul: both preserved in full, policy comes AFTER soul.
+        let short = compose_instructions("# Identity\nYou are Softwake.", &live_policy, 8_000);
+        let id_pos = short.find("# Identity").expect("identity");
+        let pol_pos = short
+            .find("# Live Tool Execution Policy")
+            .expect("live policy");
+        assert!(id_pos < pol_pos);
+        assert!(short.ends_with(live_policy.trim()));
+
+        // Oversized custom soul pack with multi-byte UTF-8 (> 8_000 chars):
+        // base soul is clipped BEFORE appending live_policy so live_policy is NEVER truncated.
+        let huge_soul = format!("# Identity\n{}", "héllo 🌍 ".repeat(1_500));
+        assert!(huge_soul.chars().count() > 8_000);
+        let composed = compose_instructions(&huge_soul, &live_policy, 8_000);
+        assert!(composed.chars().count() <= 8_000);
+        assert!(composed.starts_with("# Identity"));
+        assert!(
+            composed.ends_with(live_policy.trim()),
+            "live policy suffix must remain completely intact after clipping long soul"
+        );
+        assert!(composed.contains("Full YOLO mode"));
+
+        // Edge cases: empty inputs and tiny caps
+        assert_eq!(
+            compose_instructions("", &live_policy, 8_000),
+            live_policy.trim()
+        );
+        assert_eq!(compose_instructions("hello world", "", 5), "hello");
+        assert_eq!(compose_instructions("hello", &live_policy, 0), "");
     }
 }

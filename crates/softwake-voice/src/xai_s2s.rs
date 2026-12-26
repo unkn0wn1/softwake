@@ -239,8 +239,9 @@ pub fn session_update_json(voice: &str, instructions: &str, speed: f64) -> Strin
     session_update_json_with_tools(voice, instructions, speed, &[])
 }
 
-/// Build the `session.update` JSON payload for `grok-voice-latest`, optionally
-/// registering function tools (`"tools"` + `"tool_choice": "auto"` when non-empty).
+/// Build the `session.update` JSON payload for `grok-voice-latest`, always
+/// including `"tools"` (with `[]` when empty so live updates clear previously
+/// registered tools) and `"tool_choice": "auto"` when tools are present.
 #[must_use]
 pub fn session_update_json_with_tools(
     voice: &str,
@@ -269,20 +270,20 @@ pub fn session_update_json_with_tools(
         }
     });
 
-    if !tools.is_empty() {
-        let tool_values: Vec<Value> = tools
-            .iter()
-            .map(|tool| {
-                json!({
-                    "type": "function",
-                    "name": tool.name,
-                    "description": tool.description,
-                    "parameters": tool.parameters,
-                })
+    let tool_values: Vec<Value> = tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "type": "function",
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.parameters,
             })
-            .collect();
-        if let Some(obj) = session.as_object_mut() {
-            obj.insert("tools".to_owned(), Value::Array(tool_values));
+        })
+        .collect();
+    if let Some(obj) = session.as_object_mut() {
+        obj.insert("tools".to_owned(), Value::Array(tool_values));
+        if !tools.is_empty() {
             obj.insert("tool_choice".to_owned(), Value::String("auto".to_owned()));
         }
     }
@@ -1091,7 +1092,7 @@ mod tests {
             &[],
         ))
         .expect("json");
-        assert!(without_tools["session"].get("tools").is_none());
+        assert_eq!(without_tools["session"]["tools"], json!([]));
         assert!(without_tools["session"].get("tool_choice").is_none());
     }
 
