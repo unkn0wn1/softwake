@@ -7,8 +7,8 @@ use std::sync::{Mutex, PoisonError};
 
 use serde::Serialize;
 use softwake_ipc::{
-    BargeInSettings, Client, Command, SetupStatus, Status, VoiceBackend, WakePhrasesSettings,
-    resolve_socket_path,
+    BargeInSettings, Client, Command, SetupStatus, Status, ToolsSettings, VoiceBackend,
+    WakePhrasesSettings, resolve_socket_path,
 };
 use softwake_soul::resolve_soul_dir;
 use softwake_voice::{
@@ -177,6 +177,47 @@ pub fn set_phrases(phrases: WakePhrasesSettings) -> Result<Status, String> {
     client
         .set_phrases(phrases)
         .map_err(|error| error.to_string())
+}
+
+/// Approve or deny a pending Tier 2 tool confirmation request.
+///
+/// # Errors
+///
+/// Returns the daemon rejection or socket error as text.
+#[tauri::command]
+pub fn respond_tool_confirm(call_id: String, approved: bool) -> Result<Status, String> {
+    let mut client = connect()?;
+    client
+        .respond_tool_confirm(call_id, approved)
+        .map_err(|error| error.to_string())
+}
+
+/// Merge, validate, apply live, and persist editable guarded tools settings.
+///
+/// # Errors
+///
+/// Returns the daemon validation or socket error as text.
+#[tauri::command]
+pub fn set_tools_settings(tools: ToolsSettings) -> Result<Status, String> {
+    let mut client = connect()?;
+    client
+        .set_tools_settings(tools)
+        .map_err(|error| error.to_string())
+}
+
+/// Temporarily expand or collapse the Mini-Bar HUD height for an inline Tier 2
+/// confirmation banner without overwriting persisted `hud-position.json`.
+///
+/// # Errors
+///
+/// Returns an error if the HUD window is unavailable.
+#[tauri::command]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects an owned AppHandle into window commands"
+)]
+pub fn set_hud_confirm_expanded(app: tauri::AppHandle, expanded: bool) -> Result<(), String> {
+    crate::set_hud_confirm_expanded(&app, expanded)
 }
 
 fn resolve_soul_folder_path() -> Result<PathBuf, String> {

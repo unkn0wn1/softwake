@@ -24,6 +24,7 @@ use hud_pos::HudPosition;
 const HUD_MARGIN: f64 = 16.0;
 const MINI_WIDTH: f64 = 440.0;
 const MINI_HEIGHT: f64 = 64.0;
+const MINI_CONFIRM_HEIGHT: f64 = 124.0;
 const HUD_WIDTH: f64 = 360.0;
 const HUD_HEIGHT: f64 = 460.0;
 const MOVE_SAVE_DEBOUNCE: Duration = Duration::from_millis(200);
@@ -32,6 +33,7 @@ const MINIMIZED_COORD_THRESHOLD: i32 = -10_000;
 
 struct HudRuntimeState {
     mode: HudMode,
+    confirm_expanded: bool,
     position: Option<(i32, i32)>,
     visible: bool,
     suppress_move_until: Option<Instant>,
@@ -44,6 +46,7 @@ fn hud_state() -> &'static Mutex<HudRuntimeState> {
         let loaded = hud_pos::load().unwrap_or_default();
         Mutex::new(HudRuntimeState {
             mode: loaded.mode,
+            confirm_expanded: false,
             position: loaded.x.zip(loaded.y),
             visible: true,
             suppress_move_until: None,
@@ -52,8 +55,9 @@ fn hud_state() -> &'static Mutex<HudRuntimeState> {
     })
 }
 
-const fn hud_dimensions(mode: HudMode) -> (f64, f64) {
+const fn effective_hud_dimensions(mode: HudMode, confirm_expanded: bool) -> (f64, f64) {
     match mode {
+        HudMode::Mini if confirm_expanded => (MINI_WIDTH, MINI_CONFIRM_HEIGHT),
         HudMode::Mini => (MINI_WIDTH, MINI_HEIGHT),
         HudMode::Full => (HUD_WIDTH, HUD_HEIGHT),
     }
@@ -101,6 +105,9 @@ pub fn run() {
             commands::set_barge_in,
             commands::set_phrases,
             commands::open_soul_folder,
+            commands::respond_tool_confirm,
+            commands::set_tools_settings,
+            commands::set_hud_confirm_expanded,
         ])
         .setup(|app| {
             ensure_daemon::ensure_daemon_running();
@@ -297,10 +304,15 @@ fn handle_hud_moved<R: tauri::Runtime>(window: &tauri::Window<R>, pos: PhysicalP
         {
             return;
         }
-        if guard.position == Some((lx, ly)) {
+        let persisted_ly = if guard.mode == HudMode::Mini && guard.confirm_expanded {
+            ly.saturating_add(f64_to_i32(MINI_CONFIRM_HEIGHT - MINI_HEIGHT))
+        } else {
+            ly
+        };
+        if guard.position == Some((lx, persisted_ly)) {
             return;
         }
-        guard.position = Some((lx, ly));
+        guard.position = Some((lx, persisted_ly));
         let should_save = guard
             .last_move_save
             .is_none_or(|last| now.duration_since(last) >= MOVE_SAVE_DEBOUNCE);
@@ -322,7 +334,7 @@ fn open_hud<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         let guard = hud_state().lock().unwrap_or_else(PoisonError::into_inner);
         (guard.mode, guard.position)
     };
-    let (width, height) = hud_dimensions(mode);
+    let (width, height) = effective_hud_dimensions(mode, false);
     let wayland = hud_pos::is_wayland();
 
     let mut builder = WebviewWindowBuilder::new(app, "hud", WebviewUrl::App("hud.html".into()))
@@ -375,12 +387,12 @@ pub(crate) fn apply_hud_mode<R: tauri::Runtime>(
     let window = app
         .get_webview_window("hud")
         .ok_or_else(|| "HUD window is not available".to_owned())?;
-    let (old_mode, saved_pos) = {
+    let (old_mode, was_expanded, saved_pos) = {
         let guard = hud_state().lock().unwrap_or_else(PoisonError::into_inner);
-        (guard.mode, guard.position)
+        (guard.mode, guard.confirm_expanded, guard.position)
     };
-    let (old_w, old_h) = hud_dimensions(old_mode);
-    let (new_w, new_h) = hud_dimensions(new_mode);
+    let (old_w, old_h) = effective_hud_dimensions(old_mode, was_expanded);
+    let (new_w, new_h) = effective_hud_dimensions(new_mode, false);
     let wayland = hud_pos::is_wayland();
 
     let next_pos = if wayland {
@@ -399,12 +411,20 @@ pub(crate) fn apply_hud_mode<R: tauri::Runtime>(
             } else {
                 None
             };
-        let (cur_x, cur_y) = current_xy
-            .or_else(|| saved_pos.map(|(sx, sy)| (f64::from(sx), f64::from(sy))))
-            .unwrap_or_else(|| default_hud_position(app, old_w, old_h));
+        let (cur_x, cur_y, anchor_h) = current_xy.map_or_else(
+            || {
+                let base_h = effective_hud_dimensions(old_mode, false).1;
+                let (x, y) = saved_pos.map_or_else(
+                    || default_hud_position(app, old_w, base_h),
+                    |(sx, sy)| (f64::from(sx), f64::from(sy)),
+                );
+                (x, y, base_h)
+            },
+            |(x, y)| (x, y, old_h),
+        );
 
         let right = cur_x + old_w;
-        let bottom = cur_y + old_h;
+        let bottom = cur_y + anchor_h;
         let (clamped_x, clamped_y) =
             clamp_position_to_monitors(app, right - new_w, bottom - new_h, new_w, new_h);
         Some((f64_to_i32(clamped_x), f64_to_i32(clamped_y)))
@@ -413,6 +433,7 @@ pub(crate) fn apply_hud_mode<R: tauri::Runtime>(
     {
         let mut guard = hud_state().lock().unwrap_or_else(PoisonError::into_inner);
         guard.mode = new_mode;
+        guard.confirm_expanded = false;
         guard.position = next_pos;
         guard.visible = true;
         guard.suppress_move_until = Some(Instant::now() + PROGRAMMATIC_MOVE_GUARD);
@@ -429,6 +450,85 @@ pub(crate) fn apply_hud_mode<R: tauri::Runtime>(
     persist_state(new_mode, next_pos);
     let _ = app.emit("softwake://hud-mode", new_mode.as_str());
     Ok(new_mode)
+}
+
+pub(crate) fn set_hud_confirm_expanded<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    expanded: bool,
+) -> Result<(), String> {
+    let window = app
+        .get_webview_window("hud")
+        .ok_or_else(|| "HUD window is not available".to_owned())?;
+    let (mode, was_expanded, saved_pos) = {
+        let mut guard = hud_state().lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.mode != HudMode::Mini {
+            guard.confirm_expanded = false;
+            return Ok(());
+        }
+        if guard.confirm_expanded == expanded {
+            return Ok(());
+        }
+        (guard.mode, guard.confirm_expanded, guard.position)
+    };
+
+    let (old_w, old_h) = effective_hud_dimensions(mode, was_expanded);
+    let (new_w, new_h) = effective_hud_dimensions(mode, expanded);
+    let wayland = hud_pos::is_wayland();
+
+    let next_pos = if wayland {
+        None
+    } else {
+        let current_xy =
+            if window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false) {
+                window
+                    .outer_position()
+                    .ok()
+                    .filter(|p| p.x > MINIMIZED_COORD_THRESHOLD && p.y > MINIMIZED_COORD_THRESHOLD)
+                    .map(|p| {
+                        let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+                        (f64::from(p.x) / scale, f64::from(p.y) / scale)
+                    })
+            } else {
+                None
+            };
+        let (cur_x, cur_y, anchor_h) = current_xy.map_or_else(
+            || {
+                let (x, y) = saved_pos.map_or_else(
+                    || default_hud_position(app, old_w, MINI_HEIGHT),
+                    |(sx, sy)| (f64::from(sx), f64::from(sy)),
+                );
+                (x, y, MINI_HEIGHT)
+            },
+            |(x, y)| (x, y, old_h),
+        );
+
+        let right = cur_x + old_w;
+        let bottom = cur_y + anchor_h;
+        Some(clamp_position_to_monitors(
+            app,
+            right - new_w,
+            bottom - new_h,
+            new_w,
+            new_h,
+        ))
+    };
+
+    {
+        let mut guard = hud_state().lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.mode != HudMode::Mini {
+            guard.confirm_expanded = false;
+            return Ok(());
+        }
+        guard.confirm_expanded = expanded;
+        guard.suppress_move_until = Some(Instant::now() + PROGRAMMATIC_MOVE_GUARD);
+    }
+
+    let _ = window.set_size(LogicalSize::new(new_w, new_h));
+    if let Some((nx, ny)) = next_pos {
+        let _ = window.set_position(LogicalPosition::new(nx, ny));
+    }
+    let _ = window.set_always_on_top(true);
+    Ok(())
 }
 
 pub(crate) fn hide_hud_window<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), String> {
@@ -459,18 +559,23 @@ pub(crate) fn show_hud_window<R: tauri::Runtime>(
     let window = app
         .get_webview_window("hud")
         .ok_or_else(|| "HUD window is not available".to_owned())?;
-    let (mode, saved_pos) = {
+    let (mode, confirm_expanded, saved_pos) = {
         let mut guard = hud_state().lock().unwrap_or_else(PoisonError::into_inner);
         guard.visible = true;
         guard.suppress_move_until = Some(Instant::now() + PROGRAMMATIC_MOVE_GUARD);
-        (guard.mode, guard.position)
+        (guard.mode, guard.confirm_expanded, guard.position)
     };
-    let (width, height) = hud_dimensions(mode);
+    let (width, height) = effective_hud_dimensions(mode, confirm_expanded);
     let _ = window.set_size(LogicalSize::new(width, height));
     if !hud_pos::is_wayland() {
         let (x, y) = match saved_pos {
             Some((sx, sy)) => {
-                clamp_position_to_monitors(app, f64::from(sx), f64::from(sy), width, height)
+                let base_y = if mode == HudMode::Mini && confirm_expanded {
+                    f64::from(sy) - (MINI_CONFIRM_HEIGHT - MINI_HEIGHT)
+                } else {
+                    f64::from(sy)
+                };
+                clamp_position_to_monitors(app, f64::from(sx), base_y, width, height)
             }
             None => default_hud_position(app, width, height),
         };
@@ -482,6 +587,23 @@ pub(crate) fn show_hud_window<R: tauri::Runtime>(
     let _ = app.emit("softwake://hud-mode", mode.as_str());
     let _ = app.emit("softwake://hud-visibility", true);
     Ok(())
+}
+
+pub(crate) fn surface_hud_for_confirm<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let Some(window) = app.get_webview_window("hud") else {
+        return;
+    };
+    let currently_visible = {
+        let guard = hud_state().lock().unwrap_or_else(PoisonError::into_inner);
+        guard.visible
+    } && window.is_visible().unwrap_or(false)
+        && !window.is_minimized().unwrap_or(false);
+
+    if currently_visible {
+        let _ = window.set_always_on_top(true);
+    } else {
+        let _ = show_hud_window(app, None);
+    }
 }
 
 pub(crate) fn toggle_hud_from_tray<R: tauri::Runtime>(app: &AppHandle<R>) {
@@ -503,7 +625,7 @@ pub(crate) fn toggle_hud_from_tray<R: tauri::Runtime>(app: &AppHandle<R>) {
 
 #[cfg(test)]
 mod tests {
-    use super::clamp_to_work_area;
+    use super::{HudMode, clamp_to_work_area, effective_hud_dimensions};
 
     const COMMANDS: &[&str] = &[
         "status",
@@ -530,6 +652,9 @@ mod tests {
         "set_barge_in",
         "set_phrases",
         "open_soul_folder",
+        "respond_tool_confirm",
+        "set_tools_settings",
+        "set_hud_confirm_expanded",
     ];
 
     const PERMISSIONS: &[&str] = &[
@@ -557,12 +682,17 @@ mod tests {
         "allow-set-barge-in",
         "allow-set-phrases",
         "allow-open-soul-folder",
+        "allow-respond-tool-confirm",
+        "allow-set-tools-settings",
+        "allow-set-hud-confirm-expanded",
     ];
 
     #[test]
     fn capability_allows_phase1_commands() {
         let permissions = include_str!("../permissions/commands.toml");
         let capability = include_str!("../capabilities/default.json");
+        assert_eq!(COMMANDS.len(), 27);
+        assert_eq!(PERMISSIONS.len(), 27);
         for command in COMMANDS {
             let needle = format!("\"{command}\"");
             assert!(
@@ -580,6 +710,26 @@ mod tests {
         assert!(
             capability.contains("\"hud\""),
             "capability missing hud window"
+        );
+    }
+
+    #[test]
+    fn effective_dimensions_expand_mini_only() {
+        assert_eq!(
+            effective_hud_dimensions(HudMode::Mini, false),
+            (440.0, 64.0)
+        );
+        assert_eq!(
+            effective_hud_dimensions(HudMode::Mini, true),
+            (440.0, 124.0)
+        );
+        assert_eq!(
+            effective_hud_dimensions(HudMode::Full, false),
+            (360.0, 460.0)
+        );
+        assert_eq!(
+            effective_hud_dimensions(HudMode::Full, true),
+            (360.0, 460.0)
         );
     }
 

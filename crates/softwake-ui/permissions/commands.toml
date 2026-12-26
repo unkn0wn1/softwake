@@ -117,3 +117,18 @@ commands.allow = ["set_phrases"]
 identifier = "allow-open-soul-folder"
 description = "Open Softwake's resolved soul directory in the OS file manager."
 commands.allow = ["open_soul_folder"]
+
+[[permission]]
+identifier = "allow-respond-tool-confirm"
+description = "Approve or cancel a pending Tier 2 tool confirmation prompt."
+commands.allow = ["respond_tool_confirm"]
+
+[[permission]]
+identifier = "allow-set-tools-settings"
+description = "Update guarded tools, screen vision, Orca bridge, and MCP toggle settings."
+commands.allow = ["set_tools_settings"]
+
+[[permission]]
+identifier = "allow-set-hud-confirm-expanded"
+description = "Temporarily expand or collapse the Mini-Bar HUD height for Tier 2 tool confirmations."
+commands.allow = ["set_hud_confirm_expanded"]

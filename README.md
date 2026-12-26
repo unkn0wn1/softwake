@@ -12,7 +12,8 @@ Softwake always boots strictly in **`Sleep`** with zero network calls. While asl
 | `softwake-soul` | Four-file context pack (`soul.md`, `user.md`, `rules.md`, `glossary.md`) rendered into awake instructions |
 | `softwake-audio` | Cross-platform full-duplex `cpal` I/O (WASAPI / CoreAudio / ALSA), lock-free `ringbuf`, pure-Rust WebRTC `aec3`, stateful streaming resampler, procedural earcons |
 | `softwake-wake` | Always-on local Sleep Gate: `Silero VAD v5` + 300 ms pre-roll + tightened `sherpa-onnx` Zipformer KWS |
-| `softwake-voice` | Swappable awake engines: 100% local (`Smart Turn v3.2` + `Moonshine`/`Parakeet` STT + managed `llama-server` LLM + streaming `Kokoro-82M` TTS) or xAI SuperGrok Device-Code OAuth + `grok-voice-latest` realtime S2S WebSocket |
+| `softwake-voice` | Swappable awake engines: 100% local (`Smart Turn v3.2` + `Moonshine`/`Parakeet` STT + managed `llama-server` LLM + streaming `Kokoro-82M` TTS) or xAI SuperGrok Device-Code OAuth + `grok-voice-latest` realtime S2S WebSocket, plus multimodal `OpenAiVisionClient` |
+| `softwake-tools` | Two-tier guarded tool engine (`ReadOnly` / `ConfirmRequired`), MCP client (`stdio` + Streamable HTTP), built-in tools (`orca_bridge`, `clipboard_helper`, `open_app_or_url`), and opt-in on-demand `capture_screen` |
 | `softwake-ipc` | Newline-delimited JSON push-event IPC over Unix domain sockets (Linux/macOS) and localhost TCP port files (Windows) |
 | `softwake-daemon` | Three-thread event-driven actor daemon (`audio_loop`, `supervisor`, `worker`) + `softwaked setup`, `doctor`, `login`/`logout`/`auth`, and `ctl` |
 | `softwake-ui` | Tauri 2 system tray, frameless Glass Mini-Bar / Full HUD, and Controls window driven by `softwake://event` push notifications (zero polling) |
@@ -142,16 +143,105 @@ Barge-in and phrase settings persist atomically in `$XDG_CONFIG_HOME/softwake/co
 
 ---
 
+## Guarded Voice Tools, MCP & On-Demand Screen Vision (Phase 2a + 2b)
+
+While **`Awake`**, both the local LLM pipeline and xAI `grok-voice-latest` S2S support guarded voice tool calling, external MCP servers, and opt-in on-demand screen vision — with **strictly zero tool execution, zero MCP child processes, and zero network or screen access in `Sleep`**.
+
+### Two-Tier Safety Model (Fail-Closed)
+
+- **Tier 1 (`read_only`)**: Executes automatically while `Awake` (e.g., `orca_status`, `clipboard_read`, `media_control`).
+- **Tier 2 (`confirm_required`)**: Pauses and asks for explicit approval before running. Approve or cancel either via the inline **Confirm / Cancel** banner in the Glass Mini-Bar / Full HUD or by speaking **`"confirm"`** / **`"cancel"`**.
+- **Fail-closed teardown:** Tier 2 calls deny automatically on timeout (default `20 s`, configurable `5..=120 s`), user denial, barge-in cancellation, or transition to `Sleep` / `Hibernate`. Stdio MCP subprocesses lazy-start only while `Awake` and shut down cleanly on `Sleep`.
+
+### Built-In Tools
+
+| Tool Group | Tools & Default Tier | Notes |
+|------------|----------------------|-------|
+| **`orca_bridge`** | `orca_status` (Tier 1), `orca_send_message` (Tier 2) | Runs `orca` CLI directly (no shell wrappers; message bodies piped via stdin). Supports local `orca` or a paired Orca server via `tools.orca.environment`. |
+| **`clipboard_helper`** | `clipboard_read` (Tier 1), `clipboard_write` (Tier 2) | Cross-platform OS clipboard utilities (`wl-paste`/`wl-copy`, `xclip`/`xsel`, `pbpaste`/`pbcopy`, PowerShell on Windows), capped at 64 KiB. |
+| **`open_app_or_url`** | `media_control` (Tier 1), `open_url` (Tier 2), `launch_app` (Tier 2) | `open_url` strictly allows `http://`/`https://` URLs; `launch_app` spawns only binaries explicitly allowlisted under `tools.allowed_apps` (zero shell execution). |
+| **`capture_screen`** (Phase 2b) | `capture_screen` (Tier 2, opt-in) | **Disabled by default (`screen_capture_enabled: false`).** Captures a single frame on explicit request only while `Awake`, never records continuously, cleans up temp files via RAII, and flashes the Mini-Bar/HUD with a cyan shutter border + `SCREEN` badge (minimum 1.4 s) on every capture. |
+
+### Example `config.json` (Orca Bridge, Allowlisted Apps, MCP & Screen Vision)
+
+Place or edit `$XDG_CONFIG_HOME/softwake/config.json` (Linux/macOS: `~/.config/softwake/config.json`; Windows: `%APPDATA%\softwake\config.json`):
+
+```json
+{
+  "version": 1,
+  "tools": {
+    "enabled": true,
+    "confirm_timeout_secs": 20,
+    "max_tool_steps": 4,
+    "screen_capture_enabled": true,
+    "orca": {
+      "enabled": true,
+      "environment": "orca-bots"
+    },
+    "allowed_apps": [
+      { "alias": "firefox", "binary": "firefox", "args": [] },
+      { "alias": "terminal", "binary": "wt.exe", "args": [] }
+    ],
+    "mcp_servers": [
+      {
+        "id": "filesystem",
+        "enabled": true,
+        "transport": {
+          "type": "stdio",
+          "command": "npx",
+          "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/workspace"],
+          "env": {}
+        },
+        "default_tier": "confirm_required",
+        "tool_tiers": {
+          "read_file": "read_only"
+        }
+      },
+      {
+        "id": "skewstone",
+        "enabled": true,
+        "transport": {
+          "type": "http",
+          "url": "http://127.0.0.1:8787/mcp",
+          "headers": {
+            "Authorization": "Bearer YOUR_TOKEN"
+          }
+        },
+        "default_tier": "confirm_required",
+        "tool_tiers": {}
+      }
+    ],
+    "vision": {
+      "provider": "auto",
+      "xai_model": "grok-2-vision-latest",
+      "local_endpoint": "http://127.0.0.1:8080/v1/chat/completions",
+      "local_model": "qwen2.5-vl",
+      "max_dimension": 1280,
+      "jpeg_quality": 80
+    }
+  }
+}
+```
+
+- **Local vs paired Orca:** Omit `"environment"` (or leave blank in Controls) to target your local `orca` instance; set `"environment": "orca-bots"` to route `orca_bridge` calls to a paired Orca server.
+- **External MCP servers:** Add `stdio` or Streamable `http` servers (such as Skewstone's MCP server) under `tools.mcp_servers`. All discovered tools default to `confirm_required` unless overridden per-tool in `tool_tiers`, and secrets/headers stay on disk in `config.json` (never sent to the UI webview).
+- **Testing Screen Vision:** Enable `"Allow on-demand screen capture (capture_screen)"` in Controls (or set `"screen_capture_enabled": true` above), wake Softwake, and ask **`"What is this error on my screen?"`**. Confirm via the Mini-Bar banner or by saying `"confirm"`:
+  - With `"provider": "auto"` (or `"xai"`), Softwake uses xAI Vision (`grok-2-vision-latest`) when signed in.
+  - With `"provider": "local"` (or `"auto"` when offline, e.g. on `spencenb`), Softwake sends the downscaled JPEG frame to `vision.local_endpoint` (`llama-server` / Ollama multimodal model such as `qwen2.5-vl`).
+
+---
+
 ## Sleek Glass Mini-Bar UI (`softwake-ui`)
 
 Launch `softwaked serve` and `softwake-ui`:
 
 - **Two seamlessly switchable modes:** Starts in a compact, frameless frosted-glass **Mini-Bar** pill (`440×64`, always-on-top, transparent) and expands on demand to the **Full HUD** drawer (`360×460`) with transcript feed, audio level meter, and setup banner.
+- **Inline Tier 2 Confirm/Cancel & Screen Capture flash:** When a Tier 2 tool awaits approval, the Mini-Bar temporarily expands (`440×124`, bottom-right anchored without overwriting `hud-position.json`) to show a frosted amber confirmation pill with tool badge, summary, live countdown bar, and **Confirm** / **Cancel** buttons (surfacing the HUD if hidden to the tray). Every `capture_screen` invocation flashes a high-contrast cyan shutter border + `SCREEN` badge for at least `1.4 s`.
 - **Live speech-to-input bar + Enter:** Spoken transcripts stream directly into the Mini-Bar input field while you talk; click or focus the field to type any prompt and press `Enter` to submit immediately (waking from `Sleep` automatically if needed).
 - **Status & quick actions:** Left status toggle switches `Sleep <-> Awake` (or `Resume` from `Hibernate`) with expressive state colors and animated pulse rings (`Listening`, `Thinking`, `Speaking`); right icons toggle mic mute, expand to Full HUD, or hide to the system tray.
 - **Drag persistence (Windows/X11 vs Wayland):** Drag the pill or HUD header anywhere on screen. On Windows and Linux X11, coordinates and mode persist atomically to `$XDG_CONFIG_HOME/softwake/hud-position.json` (clamped to monitor bounds, bottom-right anchored across mode toggles). On Linux Wayland, compositor-managed placement is respected gracefully without errors while persisting your chosen mode (`mini` / `full`).
 - **System tray:** Left-click the tray icon to hide/restore the bar in its current mode; right-click for `Show Mini-Bar`, `Show Full HUD`, `Hide Bar`, `Wake`, `Sleep`, `Controls…`, and `Quit`.
-- **Controls window:** Switch awake backends (`local` / `xai-s2s`) and xAI voice (`eve`, `ara`, `rex`, `sal`, `leo`), toggle HUD view, view the resolved soul directory with **Open Soul Folder** and **Reload Soul**, tune playback **Barge-In** sliders (`min_rms`, `hold_ms`, `vad_threshold`), edit and live-reload **Wake, Sleep & Hibernate Phrases**, and run xAI Device-Code OAuth sign-in / sign-out directly from the desktop UI.
+- **Controls window:** Switch awake backends (`local` / `xai-s2s`) and xAI voice (`eve`, `ara`, `rex`, `sal`, `leo`), toggle HUD view, view the resolved soul directory with **Open Soul Folder** and **Reload Soul**, tune playback **Barge-In** sliders (`min_rms`, `hold_ms`, `vad_threshold`), edit and live-reload **Wake, Sleep & Hibernate Phrases**, configure **Tools & Screen Vision** (master toggle, confirmation timeout, `capture_screen` opt-in, Vision provider/models, Orca bridge, and MCP server toggles), and run xAI Device-Code OAuth sign-in / sign-out directly from the desktop UI.
 
 ### CLI Controls
 
