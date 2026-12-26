@@ -55,9 +55,12 @@ const phrasesError = document.getElementById("phrases-error");
 const btnApplyPhrases = document.getElementById("btn-apply-phrases");
 const btnResetPhrases = document.getElementById("btn-reset-phrases");
 
+const cardShell = document.getElementById("card-shell");
 const toolsEnabled = document.getElementById("tools-enabled");
 const toolsConfirmTimeout = document.getElementById("tools-confirm-timeout");
 const toolsConfirmTimeoutVal = document.getElementById("tools-confirm-timeout-val");
+const toolsAllowAll = document.getElementById("tools-allow-all");
+const toolsPolicyList = document.getElementById("tools-policy-list");
 const toolsScreenCapture = document.getElementById("tools-screen-capture");
 const toolsVisionProvider = document.getElementById("tools-vision-provider");
 const toolsVisionXaiModel = document.getElementById("tools-vision-xai-model");
@@ -67,10 +70,22 @@ const toolsVisionLocalModel = document.getElementById("tools-vision-local-model"
 const toolsOrcaEnabled = document.getElementById("tools-orca-enabled");
 const toolsOrcaEnv = document.getElementById("tools-orca-env");
 const toolsMcpList = document.getElementById("tools-mcp-list");
+const toolsShellEnabled = document.getElementById("tools-shell-enabled");
+const btnShellModeAsk = document.getElementById("btn-shell-mode-ask");
+const btnShellModeTaint = document.getElementById("btn-shell-mode-taint");
+const btnShellModeFull = document.getElementById("btn-shell-mode-full");
+const toolsShellModeDesc = document.getElementById("tools-shell-mode-desc");
+const toolsResetYoloRow = document.getElementById("tools-reset-yolo-row");
+const toolsResetYoloOnSleep = document.getElementById("tools-reset-yolo-on-sleep");
+const toolsShellTimeoutRow = document.getElementById("tools-shell-timeout-row");
+const toolsShellTimeout = document.getElementById("tools-shell-timeout");
 const toolsOk = document.getElementById("tools-ok");
 const toolsError = document.getElementById("tools-error");
 const btnToolsApply = document.getElementById("btn-tools-apply");
 const btnToolsReset = document.getElementById("btn-tools-reset");
+const yoloConfirmDialog = document.getElementById("yolo-confirm-dialog");
+const btnYoloConfirmCancel = document.getElementById("btn-yolo-confirm-cancel");
+const btnYoloConfirmArm = document.getElementById("btn-yolo-confirm-arm");
 
 const xaiAuthBadge = document.getElementById("xai-auth-badge");
 const xaiAuthDetail = document.getElementById("xai-auth-detail");
@@ -94,6 +109,25 @@ const DEFAULT_PHRASES = {
   hibernate: ["softwake hibernate"],
 };
 
+const BUILTIN_TOOL_POLICIES = [
+  { name: "open_url", defaultTier: "confirm_required" },
+  { name: "launch_app", defaultTier: "confirm_required" },
+  { name: "clipboard_read", defaultTier: "read_only" },
+  { name: "clipboard_write", defaultTier: "confirm_required" },
+  { name: "media_control", defaultTier: "read_only" },
+  { name: "capture_screen", defaultTier: "confirm_required" },
+  { name: "orca_status", defaultTier: "read_only" },
+  { name: "orca_send_message", defaultTier: "confirm_required" },
+];
+
+const SHELL_MODE_DESCRIPTIONS = {
+  ask: "Always ask before running any command.",
+  taint_aware_yolo:
+    "Runs commands on clean sessions. Once external data (screen, clipboard, inbox, MCP, or shell output) is read, asks first until Softwake sleeps.",
+  full_yolo:
+    "Commands run straight away. Anything you can do in a terminal, it can do.",
+};
+
 const DEFAULT_TOOLS = {
   enabled: true,
   confirm_timeout_secs: 20,
@@ -104,6 +138,12 @@ const DEFAULT_TOOLS = {
   vision_local_model: null,
   orca_enabled: true,
   orca_environment: null,
+  per_tool_overrides: {},
+  allow_all_standard_tools: false,
+  shell_enabled: false,
+  shell_mode: "ask",
+  reset_yolo_on_sleep: true,
+  shell_timeout_secs: 30,
 };
 
 let lastStatus = null;
@@ -112,6 +152,9 @@ let bargeInDirty = false;
 let phrasesDirty = false;
 let toolsDirty = false;
 let currentMcpServers = [];
+let currentPerToolOverrides = {};
+let selectedShellMode = "ask";
+let persistedShellMode = "ask";
 let currentAecDelayMs = null;
 let currentVerificationUrl = null;
 let oauthPollTimer = null;
@@ -230,11 +273,123 @@ function parsePhraseLines(raw) {
     .filter((line) => line.length > 0);
 }
 
+function normalizeShellMode(value) {
+  if (value === "taint_aware_yolo" || value === "full_yolo") {
+    return value;
+  }
+  return "ask";
+}
+
+function effectivePolicyValueForTool(toolName, defaultTier) {
+  const overrideVal = currentPerToolOverrides[toolName];
+  if (
+    overrideVal === "confirm_required" ||
+    overrideVal === "read_only" ||
+    overrideVal === "disabled"
+  ) {
+    return overrideVal;
+  }
+  if (toolsAllowAll.checked) {
+    return "read_only";
+  }
+  return defaultTier;
+}
+
+function renderPerToolPolicyRows() {
+  toolsPolicyList.textContent = "";
+  const seen = new Set();
+  const rows = [];
+
+  for (const item of BUILTIN_TOOL_POLICIES) {
+    seen.add(item.name);
+    rows.push({ name: item.name, defaultTier: item.defaultTier });
+  }
+
+  const extraKeys = Object.keys(currentPerToolOverrides)
+    .filter((key) => key !== "run_shell" && !seen.has(key) && key.startsWith("mcp__"))
+    .sort();
+  for (const key of extraKeys) {
+    rows.push({ name: key, defaultTier: "confirm_required" });
+  }
+
+  for (const item of rows) {
+    const row = document.createElement("div");
+    row.className = "tool-policy-row";
+
+    const label = document.createElement("span");
+    label.className = "tool-policy-name";
+    label.textContent = item.name;
+    label.title = item.name;
+
+    const seg = document.createElement("div");
+    seg.className = "tool-policy-seg";
+    seg.setAttribute("role", "group");
+    seg.setAttribute("aria-label", `Policy for ${item.name}`);
+
+    const activeValue = effectivePolicyValueForTool(item.name, item.defaultTier);
+    const choices = [
+      { value: "confirm_required", text: "Ask", activeClass: "is-active-ask" },
+      { value: "read_only", text: "Always", activeClass: "is-active-always" },
+      { value: "disabled", text: "Off", activeClass: "is-active-off" },
+    ];
+
+    for (const choice of choices) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = choice.text;
+      const isActive = activeValue === choice.value;
+      if (isActive) {
+        btn.className = choice.activeClass;
+      }
+      btn.setAttribute("aria-pressed", String(isActive));
+      btn.addEventListener("click", () => {
+        currentPerToolOverrides[item.name] = choice.value;
+        markToolsDirty();
+      });
+      seg.appendChild(btn);
+    }
+
+    row.appendChild(label);
+    row.appendChild(seg);
+    toolsPolicyList.appendChild(row);
+  }
+}
+
+function updateShellModeControls() {
+  const shellOn = toolsShellEnabled.checked;
+  const activeMode = shellOn ? selectedShellMode : "ask";
+
+  const buttons = [
+    { el: btnShellModeAsk, mode: "ask", activeClass: "is-active-ask" },
+    { el: btnShellModeTaint, mode: "taint_aware_yolo", activeClass: "is-active-taint" },
+    { el: btnShellModeFull, mode: "full_yolo", activeClass: "is-active-full" },
+  ];
+
+  for (const item of buttons) {
+    item.el.disabled = !shellOn;
+    item.el.classList.remove("is-active-ask", "is-active-taint", "is-active-full");
+    const isActive = activeMode === item.mode;
+    if (isActive) {
+      item.el.classList.add(item.activeClass);
+    }
+    item.el.setAttribute("aria-pressed", String(isActive));
+  }
+
+  toolsShellModeDesc.textContent =
+    SHELL_MODE_DESCRIPTIONS[activeMode] || SHELL_MODE_DESCRIPTIONS.ask;
+  toolsResetYoloOnSleep.disabled = !shellOn;
+  toolsResetYoloRow.classList.toggle("is-disabled", !shellOn);
+  toolsShellTimeout.disabled = !shellOn;
+  toolsShellTimeoutRow.classList.toggle("is-disabled", !shellOn);
+}
+
 function updateToolsUiState() {
   const secs = Math.round(Number(toolsConfirmTimeout.value) || DEFAULT_TOOLS.confirm_timeout_secs);
   toolsConfirmTimeoutVal.textContent = `${secs} s`;
   const provider = toolsVisionProvider.value || "auto";
   toolsVisionLocalFields.hidden = provider === "xai";
+  renderPerToolPolicyRows();
+  updateShellModeControls();
 }
 
 function renderMcpServersList() {
@@ -243,7 +398,7 @@ function renderMcpServersList() {
     const empty = document.createElement("p");
     empty.className = "hint";
     empty.textContent =
-      "No external MCP servers configured yet — add entries under tools.mcp_servers in config.json.";
+      "No external MCP servers configured yet. Add entries under tools.mcp_servers in config.json.";
     toolsMcpList.appendChild(empty);
     return;
   }
@@ -299,6 +454,19 @@ function applyToolsToInputs(tools) {
       ? tools.confirm_timeout_secs
       : DEFAULT_TOOLS.confirm_timeout_secs;
   toolsConfirmTimeout.value = String(Math.max(5, Math.min(120, Math.round(timeout))));
+  toolsAllowAll.checked = Boolean(tools.allow_all_standard_tools);
+
+  const nextOverrides = {};
+  if (tools.per_tool_overrides && typeof tools.per_tool_overrides === "object") {
+    for (const [key, val] of Object.entries(tools.per_tool_overrides)) {
+      if (key === "run_shell" && val === "read_only") continue;
+      if (val === "read_only" || val === "confirm_required" || val === "disabled") {
+        nextOverrides[key] = val;
+      }
+    }
+  }
+  currentPerToolOverrides = nextOverrides;
+
   toolsScreenCapture.checked = Boolean(tools.screen_capture_enabled);
 
   const provider = ["auto", "xai", "local"].includes(tools.vision_provider)
@@ -318,6 +486,20 @@ function applyToolsToInputs(tools) {
   toolsOrcaEnv.value =
     typeof tools.orca_environment === "string" ? tools.orca_environment : "";
 
+  toolsShellEnabled.checked = Boolean(tools.shell_enabled);
+  selectedShellMode = toolsShellEnabled.checked
+    ? normalizeShellMode(tools.shell_mode)
+    : "ask";
+  toolsResetYoloOnSleep.checked =
+    typeof tools.reset_yolo_on_sleep === "boolean"
+      ? tools.reset_yolo_on_sleep
+      : DEFAULT_TOOLS.reset_yolo_on_sleep;
+  const shellTimeout =
+    typeof tools.shell_timeout_secs === "number"
+      ? tools.shell_timeout_secs
+      : DEFAULT_TOOLS.shell_timeout_secs;
+  toolsShellTimeout.value = String(Math.max(1, Math.min(300, Math.round(shellTimeout))));
+
   if (Array.isArray(tools.mcp_servers)) {
     currentMcpServers = tools.mcp_servers.map((srv) => ({
       id: String(srv.id || ""),
@@ -332,7 +514,11 @@ function applyToolsToInputs(tools) {
 }
 
 function syncToolsFromDaemon(tools) {
-  if (!tools || toolsDirty) return;
+  if (!tools) return;
+  persistedShellMode = tools.shell_enabled
+    ? normalizeShellMode(tools.shell_mode)
+    : "ask";
+  if (toolsDirty) return;
   applyToolsToInputs(tools);
 }
 
@@ -716,6 +902,7 @@ function markToolsDirty() {
 
 toolsEnabled.addEventListener("change", markToolsDirty);
 toolsConfirmTimeout.addEventListener("input", markToolsDirty);
+toolsAllowAll.addEventListener("change", markToolsDirty);
 toolsScreenCapture.addEventListener("change", markToolsDirty);
 toolsVisionProvider.addEventListener("change", markToolsDirty);
 toolsVisionXaiModel.addEventListener("input", markToolsDirty);
@@ -723,6 +910,45 @@ toolsVisionLocalEndpoint.addEventListener("input", markToolsDirty);
 toolsVisionLocalModel.addEventListener("input", markToolsDirty);
 toolsOrcaEnabled.addEventListener("change", markToolsDirty);
 toolsOrcaEnv.addEventListener("input", markToolsDirty);
+toolsShellEnabled.addEventListener("change", () => {
+  if (!toolsShellEnabled.checked) {
+    selectedShellMode = "ask";
+  }
+  markToolsDirty();
+});
+toolsResetYoloOnSleep.addEventListener("change", markToolsDirty);
+toolsShellTimeout.addEventListener("input", markToolsDirty);
+
+for (const btn of [btnShellModeAsk, btnShellModeTaint, btnShellModeFull]) {
+  btn.addEventListener("click", () => {
+    if (!toolsShellEnabled.checked) return;
+    selectedShellMode = normalizeShellMode(btn.dataset.shellMode);
+    markToolsDirty();
+  });
+}
+
+function openYoloConfirmDialog() {
+  yoloConfirmDialog.hidden = false;
+  requestAnimationFrame(() => {
+    btnYoloConfirmCancel.focus();
+  });
+}
+
+function closeYoloConfirmDialog() {
+  yoloConfirmDialog.hidden = true;
+}
+
+btnYoloConfirmCancel.addEventListener("click", closeYoloConfirmDialog);
+yoloConfirmDialog.addEventListener("click", (e) => {
+  if (e.target === yoloConfirmDialog) {
+    closeYoloConfirmDialog();
+  }
+});
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !yoloConfirmDialog.hidden) {
+    closeYoloConfirmDialog();
+  }
+});
 
 async function submitTools() {
   if (!invoke) return;
@@ -730,6 +956,26 @@ async function submitTools() {
   const localModel = toolsVisionLocalModel.value.trim();
   const orcaEnv = toolsOrcaEnv.value.trim();
   const xaiModel = toolsVisionXaiModel.value.trim() || DEFAULT_TOOLS.vision_xai_model;
+
+  const sanitizedOverrides = {};
+  for (const [toolName, overrideVal] of Object.entries(currentPerToolOverrides)) {
+    if (toolName === "run_shell" && overrideVal === "read_only") continue;
+    if (
+      overrideVal === "read_only" ||
+      overrideVal === "confirm_required" ||
+      overrideVal === "disabled"
+    ) {
+      sanitizedOverrides[toolName] = overrideVal;
+    }
+  }
+
+  const parsedTimeout = Number(toolsShellTimeout.value);
+  const shellTimeoutSecs =
+    toolsShellTimeout.value.trim().length > 0 && Number.isFinite(parsedTimeout)
+      ? Math.round(parsedTimeout)
+      : DEFAULT_TOOLS.shell_timeout_secs;
+  const shellEnabled = toolsShellEnabled.checked;
+  const shellMode = shellEnabled ? normalizeShellMode(selectedShellMode) : "ask";
 
   const payload = {
     enabled: toolsEnabled.checked,
@@ -747,6 +993,12 @@ async function submitTools() {
       transport: srv.transport,
       default_tier: srv.default_tier,
     })),
+    per_tool_overrides: sanitizedOverrides,
+    allow_all_standard_tools: toolsAllowAll.checked,
+    shell_enabled: shellEnabled,
+    shell_mode: shellMode,
+    reset_yolo_on_sleep: toolsResetYoloOnSleep.checked,
+    shell_timeout_secs: shellTimeoutSecs,
   };
 
   btnToolsApply.disabled = true;
@@ -754,6 +1006,7 @@ async function submitTools() {
   try {
     const status = await invoke("set_tools_settings", { tools: payload });
     toolsDirty = false;
+    persistedShellMode = shellMode;
     setError(null);
     renderStatus(status);
     showInlineOk(toolsOk, toolsError, "tools", "Saved");
@@ -765,7 +1018,23 @@ async function submitTools() {
   }
 }
 
-btnToolsApply.addEventListener("click", submitTools);
+btnYoloConfirmArm.addEventListener("click", async () => {
+  closeYoloConfirmDialog();
+  await submitTools();
+});
+
+btnToolsApply.addEventListener("click", () => {
+  const armingFullYolo =
+    toolsShellEnabled.checked &&
+    selectedShellMode === "full_yolo" &&
+    persistedShellMode !== "full_yolo";
+  if (armingFullYolo) {
+    openYoloConfirmDialog();
+    return;
+  }
+  submitTools();
+});
+
 btnToolsReset.addEventListener("click", async () => {
   toolsDirty = true;
   applyToolsToInputs({
@@ -830,6 +1099,14 @@ async function init() {
     await listen("softwake://setup", (e) => renderSetup(e.payload));
     await listen("softwake://hud-mode", (e) => {
       if (typeof e.payload === "string") renderHudModeButtons(e.payload);
+    });
+    await listen("softwake://focus-section", (e) => {
+      if (e.payload === "shell" && cardShell) {
+        cardShell.scrollIntoView({ behavior: "smooth", block: "center" });
+        cardShell.classList.remove("section-focus-highlight");
+        void cardShell.offsetWidth;
+        cardShell.classList.add("section-focus-highlight");
+      }
     });
     await listen("softwake://xai-auth", (e) => renderXaiAuth(e.payload));
     await listen("softwake://disconnected", () => {

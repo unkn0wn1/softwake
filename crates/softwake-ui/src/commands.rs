@@ -179,16 +179,21 @@ pub fn set_phrases(phrases: WakePhrasesSettings) -> Result<Status, String> {
         .map_err(|error| error.to_string())
 }
 
-/// Approve or deny a pending Tier 2 tool confirmation request.
+/// Approve or deny a pending Tier 2 tool confirmation request, optionally
+/// persisting an `"Always allow"` (`read_only`) override for standard tools.
 ///
 /// # Errors
 ///
 /// Returns the daemon rejection or socket error as text.
 #[tauri::command]
-pub fn respond_tool_confirm(call_id: String, approved: bool) -> Result<Status, String> {
+pub fn respond_tool_confirm(
+    call_id: String,
+    approved: bool,
+    always_allow: Option<bool>,
+) -> Result<Status, String> {
     let mut client = connect()?;
     client
-        .respond_tool_confirm(call_id, approved)
+        .respond_tool_confirm_with_options(call_id, approved, always_allow.unwrap_or(false))
         .map_err(|error| error.to_string())
 }
 
@@ -208,6 +213,10 @@ pub fn set_tools_settings(tools: ToolsSettings) -> Result<Status, String> {
 /// Temporarily expand or collapse the Mini-Bar HUD height for an inline Tier 2
 /// confirmation banner without overwriting persisted `hud-position.json`.
 ///
+/// When `tall` is `Some(true)` (for multi-line `run_shell` commands or tainted
+/// confirmation notes), expands to the taller confirm height so commands are
+/// never truncated.
+///
 /// # Errors
 ///
 /// Returns an error if the HUD window is unavailable.
@@ -216,8 +225,12 @@ pub fn set_tools_settings(tools: ToolsSettings) -> Result<Status, String> {
     clippy::needless_pass_by_value,
     reason = "Tauri injects an owned AppHandle into window commands"
 )]
-pub fn set_hud_confirm_expanded(app: tauri::AppHandle, expanded: bool) -> Result<(), String> {
-    crate::set_hud_confirm_expanded(&app, expanded)
+pub fn set_hud_confirm_expanded(
+    app: tauri::AppHandle,
+    expanded: bool,
+    tall: Option<bool>,
+) -> Result<(), String> {
+    crate::set_hud_confirm_expanded(&app, expanded, tall.unwrap_or(false))
 }
 
 fn resolve_soul_folder_path() -> Result<PathBuf, String> {
@@ -297,14 +310,22 @@ pub fn open_soul_folder() -> Result<String, String> {
     Ok(canonical.to_string_lossy().into_owned())
 }
 
-/// Show or focus the main control window.
+/// Show or focus the main control window, optionally focusing a specific section
+/// (for example `"shell"` when clicking the `YOLO` / `TAINT-YOLO` HUD badge).
 #[tauri::command]
 #[allow(
     clippy::needless_pass_by_value,
-    reason = "Tauri injects an owned AppHandle into window commands"
+    reason = "Tauri injects owned AppHandle and Option<String> command arguments"
 )]
-pub fn show_settings(app: tauri::AppHandle) {
+pub fn show_settings(app: tauri::AppHandle, section: Option<String>) {
     crate::tray::show_settings(&app);
+    if let Some(target) = section
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let _ = app.emit("softwake://focus-section", target);
+    }
 }
 
 /// Return the current persisted HUD mode (`"mini"` or `"full"`).

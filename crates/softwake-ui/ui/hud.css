@@ -43,7 +43,7 @@ body[data-mode="full"] .mini-stack {
 }
 
 /* ==========================================================================
-   Compact Frameless Glass Mini-Bar (440x64, expands to 440x124 on confirm)
+   Compact Frameless Glass Mini-Bar (440x64, expands to 440x156 or 440x196 on confirm)
    ========================================================================== */
 
 .mini-stack {
@@ -66,13 +66,13 @@ body[data-mode="full"] .mini-stack {
   gap: 8px;
 }
 
-/* Inline Tier 2 Confirm / Cancel Banner */
+/* Inline 2-Row Tier 2 Confirm / Cancel Banner */
 .mini-confirm-bar {
   position: relative;
   width: 100%;
-  height: 54px;
-  flex-shrink: 0;
-  border-radius: 16px;
+  flex: 1;
+  min-height: 82px;
+  border-radius: 14px;
   border-color: rgba(245, 158, 11, 0.55);
   box-shadow:
     0 8px 22px rgba(0, 0, 0, 0.48),
@@ -88,18 +88,38 @@ body[data-mode="full"] .mini-stack {
   display: none;
 }
 
-.mini-confirm-row {
+.mini-confirm-bar.is-shell-danger,
+.hud-confirm-card.is-shell-danger {
+  border-color: #f43f5e;
+  background:
+    linear-gradient(rgba(244, 63, 94, 0.1), rgba(244, 63, 94, 0.1)),
+    rgba(15, 20, 30, 0.86);
+  box-shadow:
+    0 8px 22px rgba(0, 0, 0, 0.52),
+    0 0 18px rgba(244, 63, 94, 0.24),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.mini-confirm-top {
   flex: 1;
   min-width: 0;
-  padding: 0 8px 0 10px;
+  min-height: 0;
+  padding: 6px 10px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.confirm-header-line {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
+  min-width: 0;
 }
 
 .confirm-tool-badge {
   flex-shrink: 0;
-  max-width: 112px;
+  max-width: 140px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -114,17 +134,87 @@ body[data-mode="full"] .mini-stack {
   letter-spacing: 0.02em;
 }
 
+.is-shell-danger .confirm-tool-badge {
+  background: rgba(244, 63, 94, 0.22);
+  border-color: rgba(244, 63, 94, 0.55);
+  color: #fecdd3;
+}
+
+.confirm-danger-title {
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: #fda4af;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.confirm-danger-title[hidden] {
+  display: none;
+}
+
+.confirm-taint-note {
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.44);
+  color: #fcd34d;
+  font-size: 0.66rem;
+  font-weight: 600;
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.confirm-taint-note[hidden] {
+  display: none;
+}
+
+.hud-confirm-taint {
+  margin: 0 10px 4px;
+  white-space: normal;
+}
+
 .mini-confirm-summary {
-  flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 0.76rem;
+  line-height: 1.3;
   color: #f8fafc;
 }
 
+.mini-confirm-summary.is-shell-command,
+.hud-confirm-summary.is-shell-command {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.73rem;
+  line-height: 1.35;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-x: hidden;
+  overflow-y: auto;
+  text-overflow: clip;
+  user-select: text;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid rgba(244, 63, 94, 0.28);
+  border-radius: 6px;
+  padding: 4px 7px;
+  color: #fff1f2;
+}
+
+.mini-confirm-summary.is-shell-command {
+  max-height: 54px;
+}
+
+.hud-confirm-summary.is-shell-command {
+  margin: 0 10px 6px;
+  max-height: 88px;
+}
+
 .confirm-countdown {
+  margin-left: auto;
   flex-shrink: 0;
   min-width: 28px;
   text-align: right;
@@ -134,21 +224,46 @@ body[data-mode="full"] .mini-stack {
   color: #fbbf24;
 }
 
-.confirm-btn-group {
+.is-shell-danger .confirm-countdown {
+  color: #fb7185;
+}
+
+.confirm-actions-row {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 8px;
+}
+
+.mini-confirm-actions {
+  padding: 2px 10px 7px;
+  flex-shrink: 0;
+}
+
+.confirm-actions-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
   flex-shrink: 0;
 }
 
 .confirm-btn {
-  border-radius: 999px;
-  padding: 4px 10px;
-  font-size: 0.72rem;
-  font-weight: 700;
+  height: 28px;
+  border-radius: 7px;
+  padding: 0 11px;
+  font-size: 0.73rem;
+  font-weight: 600;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   cursor: pointer;
   border: 1px solid transparent;
-  transition: background 130ms ease, border-color 130ms ease, transform 100ms ease;
+  transition: background 130ms ease, border-color 130ms ease, color 130ms ease, transform 100ms ease;
+}
+
+.confirm-btn[hidden] {
+  display: none !important;
 }
 
 .confirm-btn:active:not(:disabled) {
@@ -160,25 +275,54 @@ body[data-mode="full"] .mini-stack {
   cursor: default;
 }
 
-.confirm-btn-approve {
-  background: rgba(16, 185, 129, 0.28);
-  border-color: rgba(52, 211, 153, 0.65);
-  color: #a7f3d0;
+.confirm-btn:focus-visible {
+  outline: 2px solid rgba(255, 255, 255, 0.7);
+  outline-offset: 1px;
 }
 
-.confirm-btn-approve:hover:not(:disabled) {
-  background: rgba(16, 185, 129, 0.44);
+.confirm-btn-always {
+  background: transparent;
+  border-color: rgba(148, 163, 184, 0.32);
+  color: #94a3b8;
+  font-weight: 500;
+}
+
+.confirm-btn-always:hover:not(:disabled) {
+  background: rgba(148, 163, 184, 0.12);
+  border-color: rgba(148, 163, 184, 0.55);
+  color: #e2e8f0;
+}
+
+.confirm-btn-approve {
+  background: #059669;
+  border-color: #10b981;
   color: #ecfdf5;
 }
 
+.confirm-btn-approve:hover:not(:disabled) {
+  background: #10b981;
+  color: #ffffff;
+}
+
+.confirm-btn-approve.is-shell-run {
+  background: #e11d48;
+  border-color: #f43f5e;
+  color: #fff1f2;
+}
+
+.confirm-btn-approve.is-shell-run:hover:not(:disabled) {
+  background: #f43f5e;
+  color: #ffffff;
+}
+
 .confirm-btn-cancel {
-  background: rgba(244, 63, 94, 0.24);
-  border-color: rgba(251, 113, 133, 0.6);
-  color: #fecdd3;
+  background: transparent;
+  border-color: rgba(244, 63, 94, 0.65);
+  color: #fda4af;
 }
 
 .confirm-btn-cancel:hover:not(:disabled) {
-  background: rgba(244, 63, 94, 0.4);
+  background: rgba(244, 63, 94, 0.16);
   color: #fff1f2;
 }
 
@@ -195,6 +339,67 @@ body[data-mode="full"] .mini-stack {
   width: 100%;
   background: linear-gradient(90deg, #f59e0b, #fbbf24);
   transition: width 220ms linear;
+}
+
+.is-shell-danger .confirm-progress-bar {
+  background: linear-gradient(90deg, #e11d48, #f43f5e);
+}
+
+/* Persistent Static TAINT-YOLO / YOLO Warning Badge */
+.yolo-badge {
+  flex-shrink: 0;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-weight: 600;
+  font-size: 10px;
+  line-height: 18px;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: filter 120ms ease, transform 100ms ease;
+}
+
+.yolo-badge[hidden] {
+  display: none !important;
+}
+
+.yolo-badge:hover {
+  filter: brightness(1.18);
+}
+
+.yolo-badge:active {
+  transform: scale(0.96);
+}
+
+.yolo-badge.yolo-full {
+  color: #fb7185;
+  background: rgba(244, 63, 94, 0.16);
+  border: 1px solid rgba(244, 63, 94, 0.5);
+}
+
+.yolo-badge.yolo-taint {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.5);
+}
+
+.yolo-badge.yolo-flash-once {
+  animation: yolo-arm-flash 520ms ease-out 1;
+}
+
+@keyframes yolo-arm-flash {
+  0% {
+    transform: scale(1.16);
+    filter: brightness(1.5);
+  }
+  100% {
+    transform: scale(1);
+    filter: brightness(1);
+  }
 }
 
 /* Unmistakable Phase 2b Screen Capture Flash & Badge */
@@ -755,10 +960,6 @@ body[data-mode="full"] .mini-stack {
 }
 
 .hud-confirm-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
   padding: 8px 10px 4px;
 }
 
@@ -773,15 +974,7 @@ body[data-mode="full"] .mini-stack {
 }
 
 .hud-confirm-actions {
-  display: flex;
-  gap: 8px;
   padding: 0 10px 9px;
-}
-
-.hud-confirm-actions .confirm-btn {
-  flex: 1;
-  padding: 6px 10px;
-  font-size: 0.76rem;
 }
 
 .hud-composer {

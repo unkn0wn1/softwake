@@ -197,8 +197,8 @@
         </div>
       </section>
 
-      <section class="card">
-        <h2 class="section-title">Tools &amp; Screen Vision</h2>
+      <section id="card-tools" class="card">
+        <h2 class="section-title section-title-plain">Tools</h2>
 
         <label class="checkbox-row">
           <input id="tools-enabled" type="checkbox" checked />
@@ -207,7 +207,7 @@
 
         <div class="slider-row" id="tools-confirm-timeout-row">
           <div class="slider-header">
-            <label class="label" for="tools-confirm-timeout">Tier 2 confirmation timeout</label>
+            <label class="label" for="tools-confirm-timeout">Confirmation timeout</label>
             <span id="tools-confirm-timeout-val" class="slider-value">20 s</span>
           </div>
           <input
@@ -220,89 +220,150 @@
           />
         </div>
 
-        <div class="subcard">
-          <div class="subcard-title">On-Demand Screen Vision (Phase 2b)</div>
+        <div class="toggle-group">
           <label class="checkbox-row">
-            <input id="tools-screen-capture" type="checkbox" />
-            <span>Allow on-demand screen capture (<code>capture_screen</code>)</span>
+            <input id="tools-allow-all" type="checkbox" />
+            <span>Run tools without asking</span>
           </label>
-          <p class="hint">
-            Single frame on explicit request only while Awake. Never records continuously; flashes the Mini-Bar on every capture.
-          </p>
-          <div class="field-grid">
-            <label class="field">
-              <span class="label">Vision Provider</span>
-              <select id="tools-vision-provider">
-                <option value="auto">Auto (xAI if signed in, else local)</option>
-                <option value="xai">xAI Vision</option>
-                <option value="local">Local multimodal endpoint</option>
-              </select>
-            </label>
-            <label class="field">
-              <span class="label">xAI Vision Model</span>
-              <input
-                id="tools-vision-xai-model"
-                type="text"
-                spellcheck="false"
-                placeholder="grok-2-vision-latest"
-              />
-            </label>
-          </div>
-          <div id="tools-vision-local-fields" class="field-stack">
-            <label class="field">
-              <span class="label">Local Multimodal Endpoint</span>
-              <input
-                id="tools-vision-local-endpoint"
-                type="text"
-                spellcheck="false"
-                placeholder="http://127.0.0.1:8080/v1/chat/completions"
-              />
-            </label>
-            <label class="field">
-              <span class="label">Local Multimodal Model</span>
-              <input
-                id="tools-vision-local-model"
-                type="text"
-                spellcheck="false"
-                placeholder="qwen2.5-vl"
-              />
-            </label>
-          </div>
+          <p class="hint">Shell commands still ask first.</p>
         </div>
 
         <div class="subcard">
-          <div class="subcard-title">Orca Bridge</div>
+          <div class="subcard-title subcard-title-plain">Per-tool rules</div>
+          <div id="tools-policy-list" class="tool-policy-list"></div>
+        </div>
+
+        <div class="subcard">
+          <div class="subcard-title subcard-title-plain">Orca bridge</div>
           <label class="checkbox-row">
             <input id="tools-orca-enabled" type="checkbox" checked />
             <span>Enable Orca bridge (<code>orca_status</code>, <code>orca_send_message</code>)</span>
           </label>
           <label class="field">
-            <span class="label">Orca Environment (optional)</span>
+            <span class="label">Orca environment (optional)</span>
             <input
               id="tools-orca-env"
               type="text"
               spellcheck="false"
-              placeholder="local or paired server name, e.g. orca-bots"
+              placeholder="orca-bots"
             />
           </label>
         </div>
 
         <div class="subcard">
-          <div class="subcard-title">Configured MCP Servers</div>
+          <div class="subcard-title subcard-title-plain">MCP servers</div>
           <div id="tools-mcp-list" class="mcp-list">
             <p class="hint">
-              No external MCP servers configured yet — add entries under <code>tools.mcp_servers</code> in <code>config.json</code>.
+              No external MCP servers configured yet. Add entries under <code>tools.mcp_servers</code> in <code>config.json</code>.
             </p>
           </div>
         </div>
+      </section>
 
+      <section id="card-vision" class="card">
+        <h2 class="section-title section-title-plain">Screen vision</h2>
+
+        <div class="toggle-group">
+          <label class="checkbox-row">
+            <input id="tools-screen-capture" type="checkbox" />
+            <span>Allow on-demand screen capture</span>
+          </label>
+          <p class="hint">
+            Single frame on request only while Awake. Flashes the Mini-Bar on every capture.
+          </p>
+        </div>
+
+        <div class="field-grid">
+          <label class="field">
+            <span class="label">Vision provider</span>
+            <select id="tools-vision-provider">
+              <option value="auto">Auto (xAI if signed in, else local)</option>
+              <option value="xai">xAI Vision</option>
+              <option value="local">Local multimodal endpoint</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="label">xAI vision model</span>
+            <input
+              id="tools-vision-xai-model"
+              type="text"
+              spellcheck="false"
+              placeholder="grok-2-vision-latest"
+            />
+          </label>
+        </div>
+
+        <div id="tools-vision-local-fields" class="field-stack">
+          <label class="field">
+            <span class="label">Local multimodal endpoint</span>
+            <input
+              id="tools-vision-local-endpoint"
+              type="text"
+              spellcheck="false"
+              placeholder="http://127.0.0.1:8080/v1/chat/completions"
+            />
+          </label>
+          <label class="field">
+            <span class="label">Local multimodal model</span>
+            <input
+              id="tools-vision-local-model"
+              type="text"
+              spellcheck="false"
+              placeholder="qwen2.5-vl"
+            />
+          </label>
+        </div>
+      </section>
+
+      <section id="card-shell" class="card card-shell">
+        <h2 class="section-title section-title-plain">Shell commands</h2>
+
+        <div class="toggle-group">
+          <label class="checkbox-row">
+            <input id="tools-shell-enabled" type="checkbox" />
+            <span>Allow shell commands</span>
+          </label>
+          <p class="hint">The assistant can run terminal commands. Each one asks first.</p>
+        </div>
+
+        <div class="field">
+          <span class="label">Shell confirmation mode</span>
+          <div id="tools-shell-mode-group" class="segmented shell-mode-segmented" role="group" aria-label="Shell confirmation mode">
+            <button id="btn-shell-mode-ask" data-shell-mode="ask" type="button">Ask</button>
+            <button id="btn-shell-mode-taint" data-shell-mode="taint_aware_yolo" type="button">Taint-Aware YOLO</button>
+            <button id="btn-shell-mode-full" data-shell-mode="full_yolo" type="button">Full YOLO</button>
+          </div>
+          <p id="tools-shell-mode-desc" class="hint shell-mode-desc">
+            Always ask before running any command.
+          </p>
+        </div>
+
+        <label class="checkbox-row" id="tools-reset-yolo-row">
+          <input id="tools-reset-yolo-on-sleep" type="checkbox" checked />
+          <span>Reset Full YOLO to Ask when Softwake sleeps</span>
+        </label>
+
+        <label class="field" id="tools-shell-timeout-row">
+          <span class="label">Command timeout (seconds)</span>
+          <input
+            id="tools-shell-timeout"
+            type="number"
+            min="1"
+            max="300"
+            step="1"
+            value="30"
+          />
+        </label>
+      </section>
+
+      <div class="tools-save-bar">
         <p id="tools-ok" class="inline-ok" hidden></p>
         <p id="tools-error" class="inline-error" hidden></p>
         <div class="card-actions">
           <button id="btn-tools-apply" class="btn-primary" type="button">Apply</button>
-          <button id="btn-tools-reset" type="button">Reset Defaults</button>
+          <button id="btn-tools-reset" type="button">Reset defaults</button>
         </div>
-      </section>
+      </div>
 
       <section class="card">
         <div class="row">
@@ -335,6 +396,29 @@
       <p id="error-banner" class="error" hidden></p>
       <footer id="build-stamp" class="footer"></footer>
     </main>
+
+    <div
+      id="yolo-confirm-dialog"
+      class="modal-backdrop"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="yolo-confirm-title"
+      hidden
+    >
+      <div class="modal-card modal-card-danger">
+        <h3 id="yolo-confirm-title" class="modal-title">
+          Turn on unattended shell (Full YOLO)?
+        </h3>
+        <p class="modal-body">
+          Commands will run without asking. Anything you can do in a terminal, the assistant can do.
+        </p>
+        <div class="modal-actions">
+          <button id="btn-yolo-confirm-cancel" type="button">Cancel</button>
+          <button id="btn-yolo-confirm-arm" class="btn-danger" type="button">Turn on</button>
+        </div>
+      </div>
+    </div>
+
     <script src="app.js"></script>
   </body>
 </html>

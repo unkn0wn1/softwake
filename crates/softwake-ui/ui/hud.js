@@ -5,12 +5,16 @@ const listen = window.__TAURI__?.event?.listen;
 const miniBar = document.getElementById("mini-bar");
 const miniConfirmBar = document.getElementById("mini-confirm-bar");
 const miniConfirmTool = document.getElementById("mini-confirm-tool");
+const miniConfirmTitle = document.getElementById("mini-confirm-title");
+const miniConfirmTaint = document.getElementById("mini-confirm-taint");
 const miniConfirmSummary = document.getElementById("mini-confirm-summary");
 const miniConfirmCountdown = document.getElementById("mini-confirm-countdown");
 const miniConfirmProgress = document.getElementById("mini-confirm-progress");
+const miniConfirmAlways = document.getElementById("mini-confirm-always");
 const miniConfirmApprove = document.getElementById("mini-confirm-approve");
 const miniConfirmCancel = document.getElementById("mini-confirm-cancel");
 const miniCaptureBadge = document.getElementById("mini-capture-badge");
+const miniYoloBadge = document.getElementById("mini-yolo-badge");
 const miniStateBtn = document.getElementById("mini-state-btn");
 const miniStateGlyph = document.getElementById("mini-state-glyph");
 const miniForm = document.getElementById("mini-form");
@@ -28,6 +32,7 @@ const hudState = document.getElementById("hud-state");
 const hudPhase = document.getElementById("hud-phase");
 const hudBackend = document.getElementById("hud-backend");
 const hudCaptureBadge = document.getElementById("hud-capture-badge");
+const hudYoloBadge = document.getElementById("hud-yolo-badge");
 const hudDetail = document.getElementById("hud-detail");
 const hudLevelBar = document.getElementById("hud-level-bar");
 const hudSetupBanner = document.getElementById("hud-setup-banner");
@@ -36,9 +41,12 @@ const hudSetupDetail = document.getElementById("hud-setup-detail");
 const hudFeed = document.getElementById("hud-feed");
 const hudConfirmCard = document.getElementById("hud-confirm-card");
 const hudConfirmTool = document.getElementById("hud-confirm-tool");
+const hudConfirmTitle = document.getElementById("hud-confirm-title");
+const hudConfirmTaint = document.getElementById("hud-confirm-taint");
 const hudConfirmCountdown = document.getElementById("hud-confirm-countdown");
 const hudConfirmSummary = document.getElementById("hud-confirm-summary");
 const hudConfirmProgress = document.getElementById("hud-confirm-progress");
+const hudConfirmAlways = document.getElementById("hud-confirm-always");
 const hudConfirmApprove = document.getElementById("hud-confirm-approve");
 const hudConfirmCancel = document.getElementById("hud-confirm-cancel");
 const hudTextForm = document.getElementById("hud-text-form");
@@ -128,17 +136,23 @@ let lastTurnCompleted = false;
 let activeConfirm = null;
 let confirmTimer = null;
 let confirmSubmitting = false;
+let confirmHovered = false;
+
+// Phase 2.5 YOLO warning badge state
+let currentTools = null;
+let lastYoloBadgeMode = "off";
 
 // Phase 2b on-demand screen capture flash state
 let captureFlashUntil = 0;
 let captureFlashTimer = null;
 let captureFlashSafetyTimer = null;
 
-function syncMiniConfirmExpansion(expanded) {
+function syncMiniConfirmExpansion(expanded, tall = false) {
   if (!invoke || currentMode !== "mini") return;
-  invoke("set_hud_confirm_expanded", { expanded: Boolean(expanded) }).catch(
-    () => {},
-  );
+  invoke("set_hud_confirm_expanded", {
+    expanded: Boolean(expanded),
+    tall: Boolean(tall),
+  }).catch(() => {});
 }
 
 function setMode(mode) {
@@ -146,19 +160,21 @@ function setMode(mode) {
   currentMode = normalized;
   document.body.dataset.mode = normalized;
   if (normalized === "mini" && activeConfirm) {
-    syncMiniConfirmExpansion(true);
+    syncMiniConfirmExpansion(true, activeConfirm.tall);
   }
 }
 
 function setConfirmButtonsDisabled(disabled) {
+  miniConfirmAlways.disabled = disabled;
   miniConfirmApprove.disabled = disabled;
   miniConfirmCancel.disabled = disabled;
+  hudConfirmAlways.disabled = disabled;
   hudConfirmApprove.disabled = disabled;
   hudConfirmCancel.disabled = disabled;
 }
 
 function updateConfirmCountdown() {
-  if (!activeConfirm) return;
+  if (!activeConfirm || confirmHovered) return;
   const remainingMs = Math.max(0, activeConfirm.deadlineMs - Date.now());
   const remainingSecs = Math.ceil(remainingMs / 1000);
   const pct =
@@ -180,42 +196,94 @@ function stopConfirmTimer() {
   }
 }
 
+function focusSafeCancelIfShell() {
+  if (!activeConfirm || !activeConfirm.isShell) return;
+  requestAnimationFrame(() => {
+    const cancelBtn = currentMode === "mini" ? miniConfirmCancel : hudConfirmCancel;
+    if (cancelBtn && !cancelBtn.disabled && !cancelBtn.hidden) {
+      cancelBtn.focus();
+    }
+  });
+}
+
 function showPendingConfirm(req) {
   if (!req || !req.call_id) return;
   if (activeConfirm && activeConfirm.callId === req.call_id) {
     miniConfirmBar.hidden = false;
     hudConfirmCard.hidden = false;
     if (currentMode === "mini") {
-      syncMiniConfirmExpansion(true);
+      syncMiniConfirmExpansion(true, activeConfirm.tall);
     }
     return;
   }
 
   stopConfirmTimer();
   const timeoutMs = Math.max(1000, Number(req.timeout_ms) || 20000);
+  const toolName = String(req.tool_name || "tool");
+  const isShell = toolName === "run_shell";
+  const taintReason =
+    typeof req.taint_reason === "string" && req.taint_reason.trim().length > 0
+      ? req.taint_reason.trim()
+      : null;
+  const canAlwaysAllow =
+    Boolean(req.allow_always_allowed) && !isShell && !Boolean(taintReason);
+  const tall = isShell || Boolean(taintReason);
+
   activeConfirm = {
     callId: String(req.call_id),
-    toolName: String(req.tool_name || "tool"),
+    toolName,
     summary: String(req.summary || "Confirm tool action"),
+    isShell,
+    taintReason,
+    canAlwaysAllow,
+    tall,
     timeoutMs,
     deadlineMs: Date.now() + timeoutMs,
   };
   confirmSubmitting = false;
+  confirmHovered = false;
 
-  miniConfirmTool.textContent = activeConfirm.toolName;
-  miniConfirmTool.title = activeConfirm.toolName;
+  miniConfirmBar.classList.toggle("is-shell-danger", isShell);
+  hudConfirmCard.classList.toggle("is-shell-danger", isShell);
+
+  miniConfirmTool.textContent = toolName;
+  miniConfirmTool.title = toolName;
+  miniConfirmTitle.hidden = !isShell;
+  miniConfirmTaint.textContent = taintReason || "";
+  miniConfirmTaint.title = taintReason || "";
+  miniConfirmTaint.hidden = !taintReason;
   miniConfirmSummary.textContent = activeConfirm.summary;
   miniConfirmSummary.title = activeConfirm.summary;
+  miniConfirmSummary.classList.toggle("is-shell-command", isShell);
 
-  hudConfirmTool.textContent = activeConfirm.toolName;
+  hudConfirmTool.textContent = toolName;
+  hudConfirmTool.title = toolName;
+  hudConfirmTitle.hidden = !isShell;
+  hudConfirmTaint.textContent = taintReason || "";
+  hudConfirmTaint.title = taintReason || "";
+  hudConfirmTaint.hidden = !taintReason;
   hudConfirmSummary.textContent = activeConfirm.summary;
+  hudConfirmSummary.classList.toggle("is-shell-command", isShell);
+
+  const alwaysTooltip = `Don't ask again for ${toolName}. Change this in Controls.`;
+  miniConfirmAlways.hidden = !canAlwaysAllow;
+  miniConfirmAlways.title = alwaysTooltip;
+  hudConfirmAlways.hidden = !canAlwaysAllow;
+  hudConfirmAlways.title = alwaysTooltip;
+
+  const approveLabel = isShell ? "Run" : "Confirm";
+  miniConfirmApprove.textContent = approveLabel;
+  miniConfirmApprove.classList.toggle("is-shell-run", isShell);
+  hudConfirmApprove.textContent = approveLabel;
+  hudConfirmApprove.classList.toggle("is-shell-run", isShell);
 
   setConfirmButtonsDisabled(false);
   updateConfirmCountdown();
 
   miniConfirmBar.hidden = false;
   hudConfirmCard.hidden = false;
-  syncMiniConfirmExpansion(true);
+  syncMiniConfirmExpansion(true, tall);
+  focusSafeCancelIfShell();
 
   confirmTimer = setInterval(updateConfirmCountdown, CONFIRM_TICK_MS);
 }
@@ -228,23 +296,47 @@ function clearPendingConfirm(expectedCallId = null) {
   stopConfirmTimer();
   activeConfirm = null;
   confirmSubmitting = false;
+  confirmHovered = false;
   setConfirmButtonsDisabled(false);
   miniConfirmBar.hidden = true;
+  miniConfirmBar.classList.remove("is-shell-danger");
+  miniConfirmTitle.hidden = true;
+  miniConfirmTaint.hidden = true;
+  miniConfirmTaint.textContent = "";
+  miniConfirmSummary.classList.remove("is-shell-command");
+  miniConfirmAlways.hidden = true;
+  miniConfirmApprove.textContent = "Confirm";
+  miniConfirmApprove.classList.remove("is-shell-run");
+
   hudConfirmCard.hidden = true;
+  hudConfirmCard.classList.remove("is-shell-danger");
+  hudConfirmTitle.hidden = true;
+  hudConfirmTaint.hidden = true;
+  hudConfirmTaint.textContent = "";
+  hudConfirmSummary.classList.remove("is-shell-command");
+  hudConfirmAlways.hidden = true;
+  hudConfirmApprove.textContent = "Confirm";
+  hudConfirmApprove.classList.remove("is-shell-run");
+
   miniConfirmProgress.style.width = "100%";
   hudConfirmProgress.style.width = "100%";
   if (hadConfirm) {
-    syncMiniConfirmExpansion(false);
+    syncMiniConfirmExpansion(false, false);
   }
 }
 
-async function respondToConfirm(approved) {
+async function respondToConfirm(approved, alwaysAllow = false) {
   if (!activeConfirm || confirmSubmitting || !invoke) return;
   const callId = activeConfirm.callId;
+  const allowPersist = Boolean(approved && alwaysAllow && activeConfirm.canAlwaysAllow);
   confirmSubmitting = true;
   setConfirmButtonsDisabled(true);
   try {
-    const status = await invoke("respond_tool_confirm", { callId, approved });
+    const status = await invoke("respond_tool_confirm", {
+      callId,
+      approved,
+      alwaysAllow: allowPersist,
+    });
     applyStatus(status);
   } catch (err) {
     const message = String(err);
@@ -255,6 +347,59 @@ async function respondToConfirm(approved) {
       setConfirmButtonsDisabled(false);
     }
   }
+}
+
+function triggerYoloBadgeFlashOnce(el) {
+  el.classList.remove("yolo-flash-once");
+  void el.offsetWidth;
+  el.classList.add("yolo-flash-once");
+}
+
+function resolveYoloBadgeMode() {
+  if (!connected || !currentTools || !currentTools.enabled || !currentTools.shell_enabled) {
+    return "off";
+  }
+  if (currentTools.shell_mode === "full_yolo") {
+    return "full_yolo";
+  }
+  if (currentTools.shell_mode === "taint_aware_yolo") {
+    return "taint_aware_yolo";
+  }
+  return "off";
+}
+
+function updateYoloBadges() {
+  const mode = resolveYoloBadgeMode();
+  const badges = [miniYoloBadge, hudYoloBadge];
+
+  if (mode === "off") {
+    for (const badge of badges) {
+      badge.hidden = true;
+      badge.classList.remove("yolo-full", "yolo-taint", "yolo-flash-once");
+    }
+    lastYoloBadgeMode = "off";
+    return;
+  }
+
+  const isFull = mode === "full_yolo";
+  const label = isFull ? "YOLO" : "TAINT-YOLO";
+  const tooltip = isFull
+    ? "Shell commands run without asking. Click to change."
+    : "Shell commands run on clean sessions; tainted sessions ask first. Click to change.";
+  const justArmed = mode !== lastYoloBadgeMode;
+
+  for (const badge of badges) {
+    badge.textContent = label;
+    badge.title = tooltip;
+    badge.setAttribute("aria-label", `${label}: ${tooltip}`);
+    badge.classList.toggle("yolo-full", isFull);
+    badge.classList.toggle("yolo-taint", !isFull);
+    badge.hidden = false;
+    if (justArmed) {
+      triggerYoloBadgeFlashOnce(badge);
+    }
+  }
+  lastYoloBadgeMode = mode;
 }
 
 function clearScreenCaptureFlashNow() {
@@ -474,6 +619,7 @@ function updateControls() {
     : "Wake Softwake to type a turn…";
 
   updateMiniBarVisuals();
+  updateYoloBadges();
   renderSetupBanner();
 }
 
@@ -485,6 +631,9 @@ function applyStatus(status) {
   currentBackend = status.backend || currentBackend;
   if (typeof status.xai_signed_in === "boolean") {
     xaiSignedIn = status.xai_signed_in;
+  }
+  if (status.tools) {
+    currentTools = status.tools;
   }
   micMuted = Boolean(status.mic_muted);
   hudDetail.textContent =
@@ -657,6 +806,13 @@ function handleDaemonEvent(ev) {
       }
       break;
 
+    case "tools_settings_changed":
+      if (ev.tools) {
+        currentTools = ev.tools;
+        updateYoloBadges();
+      }
+      break;
+
     case "error":
       activeAssistantBubble = null;
       hudDetail.textContent = ev.message || "Daemon error";
@@ -754,10 +910,37 @@ miniHideBtn.addEventListener("click", () => {
   if (invoke) invoke("hide_hud").catch(() => {});
 });
 
-miniConfirmApprove.addEventListener("click", () => respondToConfirm(true));
-miniConfirmCancel.addEventListener("click", () => respondToConfirm(false));
-hudConfirmApprove.addEventListener("click", () => respondToConfirm(true));
-hudConfirmCancel.addEventListener("click", () => respondToConfirm(false));
+miniConfirmAlways.addEventListener("click", () => respondToConfirm(true, true));
+miniConfirmApprove.addEventListener("click", () => respondToConfirm(true, false));
+miniConfirmCancel.addEventListener("click", () => respondToConfirm(false, false));
+hudConfirmAlways.addEventListener("click", () => respondToConfirm(true, true));
+hudConfirmApprove.addEventListener("click", () => respondToConfirm(true, false));
+hudConfirmCancel.addEventListener("click", () => respondToConfirm(false, false));
+
+for (const container of [miniConfirmBar, hudConfirmCard]) {
+  container.addEventListener("mouseenter", () => {
+    confirmHovered = true;
+  });
+  container.addEventListener("mouseleave", () => {
+    confirmHovered = false;
+    updateConfirmCountdown();
+  });
+}
+
+function openShellControls() {
+  if (invoke) {
+    invoke("show_settings", { section: "shell" }).catch(() => {});
+  }
+}
+
+miniYoloBadge.addEventListener("click", openShellControls);
+hudYoloBadge.addEventListener("click", openShellControls);
+miniYoloBadge.addEventListener("animationend", () => {
+  miniYoloBadge.classList.remove("yolo-flash-once");
+});
+hudYoloBadge.addEventListener("animationend", () => {
+  hudYoloBadge.classList.remove("yolo-flash-once");
+});
 
 window.addEventListener("beforeunload", () => {
   stopConfirmTimer();
