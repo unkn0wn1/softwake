@@ -5,8 +5,14 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::policy::allow_always_allowed;
+
 /// Poll granularity for checking cancellation and deadlines inside [`ConfirmationHub`].
 const CONFIRM_POLL_SLICE: Duration = Duration::from_millis(50);
+
+const fn default_true() -> bool {
+    true
+}
 
 /// Resolution outcome for a Tier 2 tool confirmation request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +39,13 @@ pub struct PendingConfirmInfo {
     pub summary: String,
     /// Maximum confirmation window in milliseconds.
     pub timeout_ms: u64,
+    /// Whether the UI may offer an "Always allow" action for this confirmation
+    /// (`false` for `run_shell` and whenever a turn is tainted).
+    #[serde(default = "default_true")]
+    pub allow_always_allowed: bool,
+    /// Optional banner note when untrusted external tool output tainted the current turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taint_reason: Option<String>,
 }
 
 /// Callback interface notified whenever a confirmation is requested or resolved.
@@ -132,6 +145,30 @@ impl ConfirmationHub {
 
     /// Block waiting for explicit approval of a Tier 2 tool call.
     ///
+    /// Delegates to [`Self::request_confirmation_with_policy`] with
+    /// `allow_always_allowed = !is_shell_tool(tool_name)` and `taint_reason = None`.
+    pub fn request_confirmation(
+        &self,
+        call_id: &str,
+        tool_name: &str,
+        summary: &str,
+        timeout: Duration,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> ConfirmOutcome {
+        self.request_confirmation_with_policy(
+            call_id,
+            tool_name,
+            summary,
+            timeout,
+            allow_always_allowed(tool_name),
+            None,
+            is_cancelled,
+        )
+    }
+
+    /// Block waiting for explicit approval of a Tier 2 tool call with explicit
+    /// policy metadata (`allow_always_allowed` and optional `taint_reason`).
+    ///
     /// Waits in a `50 ms` `Condvar::wait_timeout` poll loop until one of:
     /// 1. [`Self::resolve`] or [`Self::resolve_current`] sets `Approved` or `Denied`.
     /// 2. `is_cancelled()` returns `true` or [`Self::cancel_all`] is called -> [`ConfirmOutcome::Cancelled`].
@@ -139,12 +176,15 @@ impl ConfirmationHub {
     ///
     /// Always clears the pending confirmation slot before returning and notifies
     /// the configured [`ConfirmNotifier`].
-    pub fn request_confirmation(
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_confirmation_with_policy(
         &self,
         call_id: &str,
         tool_name: &str,
         summary: &str,
         timeout: Duration,
+        allow_always_allowed: bool,
+        taint_reason: Option<String>,
         is_cancelled: &dyn Fn() -> bool,
     ) -> ConfirmOutcome {
         if is_cancelled() {
@@ -158,6 +198,8 @@ impl ConfirmationHub {
             tool_name: tool_name.to_owned(),
             summary: summary.to_owned(),
             timeout_ms,
+            allow_always_allowed,
+            taint_reason,
         };
 
         // Wait until any previous pending confirmation drains, respecting cancellation and deadline.
@@ -312,6 +354,16 @@ impl ConfirmationHub {
         guard
             .as_ref()
             .filter(|p| p.resolution.is_none())
+            .map(|p| p.info.clone())
+    }
+
+    /// Return a cloned snapshot of the pending confirmation matching `call_id`, if any.
+    #[must_use]
+    pub fn pending_info_for(&self, call_id: &str) -> Option<PendingConfirmInfo> {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .as_ref()
+            .filter(|p| p.resolution.is_none() && p.info.call_id == call_id)
             .map(|p| p.info.clone())
     }
 }
@@ -473,6 +525,10 @@ mod tests {
             let snap = hub_bg.pending_snapshot().expect("snapshot");
             assert_eq!(snap.call_id, "call-1");
             assert_eq!(snap.tool_name, "open_url");
+            assert!(snap.allow_always_allowed);
+            assert_eq!(snap.taint_reason, None);
+            assert_eq!(hub_bg.pending_info_for("call-1"), Some(snap));
+            assert_eq!(hub_bg.pending_info_for("other-call"), None);
             assert!(hub_bg.resolve("call-1", true));
         });
 

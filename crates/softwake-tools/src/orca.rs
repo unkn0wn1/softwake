@@ -4,6 +4,7 @@
 //! with message bodies piped via `--body-file -` on stdin — zero shell execution.
 
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::thread;
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::bin_resolve::{apply_linux_session_env, resolve_binary};
 use crate::policy::{ToolError, ToolOutput, ToolSpec, ToolTier, sanitize_preview, truncate_utf8};
 use crate::registry::{ExecutionContext, ToolHandler, ToolRegistry};
 
@@ -115,7 +117,10 @@ impl OrcaCommandRunner for OsOrcaRunner {
         stdin_data: Option<&[u8]>,
         timeout: Duration,
     ) -> Result<OrcaCommandOutput, ToolError> {
-        let mut child = Command::new(binary)
+        let resolved = resolve_binary(binary).unwrap_or_else(|| PathBuf::from(binary));
+        let mut cmd = Command::new(&resolved);
+        apply_linux_session_env(&mut cmd);
+        let mut child = cmd
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

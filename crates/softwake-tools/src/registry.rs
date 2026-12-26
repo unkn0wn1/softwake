@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use crate::confirm::{ConfirmOutcome, ConfirmationHub};
 use crate::policy::{
-    DEFAULT_CONFIRM_TIMEOUT, ToolError, ToolOutput, ToolPolicy, ToolSpec, ToolTier,
+    DEFAULT_CONFIRM_TIMEOUT, ToolError, ToolOutput, ToolPolicy, ToolSpec, ToolTier, TurnTaint,
+    allow_always_allowed, is_taint_source,
 };
 
 /// Runtime execution context passed into [`ToolRegistry::execute`] and [`ToolHandler::execute`].
@@ -17,6 +18,7 @@ pub struct ExecutionContext<'a> {
     confirm_hub: &'a ConfirmationHub,
     confirm_timeout: Duration,
     on_screen_capture: Option<&'a dyn Fn()>,
+    turn_taint: Option<Arc<TurnTaint>>,
 }
 
 impl<'a> ExecutionContext<'a> {
@@ -33,6 +35,7 @@ impl<'a> ExecutionContext<'a> {
             confirm_hub,
             confirm_timeout: DEFAULT_CONFIRM_TIMEOUT,
             on_screen_capture: None,
+            turn_taint: None,
         }
     }
 
@@ -48,6 +51,14 @@ impl<'a> ExecutionContext<'a> {
     #[must_use]
     pub fn with_screen_capture_hook(mut self, hook: &'a dyn Fn()) -> Self {
         self.on_screen_capture = Some(hook);
+        self
+    }
+
+    /// Attach a per-turn [`TurnTaint`] tracker for deterministic taint-aware
+    /// confirmation downgrades.
+    #[must_use]
+    pub fn with_turn_taint(mut self, turn_taint: Arc<TurnTaint>) -> Self {
+        self.turn_taint = Some(turn_taint);
         self
     }
 
@@ -73,6 +84,12 @@ impl<'a> ExecutionContext<'a> {
     #[must_use]
     pub const fn confirm_timeout(&self) -> Duration {
         self.confirm_timeout
+    }
+
+    /// Access the optional per-turn [`TurnTaint`] tracker.
+    #[must_use]
+    pub fn turn_taint(&self) -> Option<&Arc<TurnTaint>> {
+        self.turn_taint.as_ref()
     }
 
     /// Trigger the optional screen-capture indicator callback.
@@ -243,7 +260,11 @@ impl ToolRegistry {
         }
 
         let spec = handler.spec();
-        let effective_tier = self.policy.effective_tier(name, spec.tier);
+        let taint_note = ctx.turn_taint().and_then(|t| t.taint_banner_note());
+        let is_tainted = taint_note.is_some();
+        let effective_tier = self
+            .policy
+            .effective_tier_for_turn(name, spec.tier, is_tainted);
 
         // 4. Parse JSON arguments and validate/summarize BEFORE requesting confirmation.
         let args = parse_arguments_object(arguments_json)?;
@@ -251,12 +272,20 @@ impl ToolRegistry {
 
         // 5. Tier 2 confirmation gate (fail-closed).
         if effective_tier == ToolTier::ConfirmRequired {
-            tracing::debug!(call_id, tool = name, "awaiting Tier 2 confirmation");
-            let outcome = ctx.confirm_hub().request_confirmation(
+            tracing::debug!(
+                call_id,
+                tool = name,
+                is_tainted,
+                "awaiting Tier 2 confirmation"
+            );
+            let allow_always = allow_always_allowed(name) && !is_tainted;
+            let outcome = ctx.confirm_hub().request_confirmation_with_policy(
                 call_id,
                 name,
                 &summary,
                 ctx.confirm_timeout(),
+                allow_always,
+                taint_note,
                 &|| !ctx.is_awake() || ctx.is_cancelled(),
             );
             match outcome {
@@ -280,7 +309,20 @@ impl ToolRegistry {
             return Err(ToolError::Cancelled);
         }
 
-        handler.execute(&args, ctx)
+        let result = handler.execute(&args, ctx);
+
+        // 7. Deterministically mark turn taint after a taint-source tool runs.
+        if is_taint_source(name)
+            && matches!(
+                result,
+                Ok(_) | Err(ToolError::ExecutionFailed(_) | ToolError::McpError(_))
+            )
+            && let Some(taint) = ctx.turn_taint()
+        {
+            taint.mark_tainted(name);
+        }
+
+        result
     }
 }
 
@@ -525,5 +567,254 @@ mod tests {
         assert!(matches!(err, ToolError::InvalidArguments(_)));
         assert!(!hub.has_pending());
         assert_eq!(c2.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn allow_all_standard_tools_and_overrides_still_require_confirm_for_run_shell() {
+        use crate::policy::{SHELL_TOOL_NAME, ShellMode, ToolPolicyOverride};
+
+        let mut policy = ToolPolicy {
+            allow_all_standard_tools: true,
+            shell_enabled: true,
+            shell_mode: ShellMode::Ask,
+            ..ToolPolicy::default()
+        };
+        policy
+            .per_tool_overrides
+            .insert(SHELL_TOOL_NAME.to_owned(), ToolPolicyOverride::ReadOnly);
+        policy
+            .per_tool_overrides
+            .insert("open_url".to_owned(), ToolPolicyOverride::ConfirmRequired);
+        policy
+            .per_tool_overrides
+            .insert("launch_app".to_owned(), ToolPolicyOverride::Disabled);
+
+        let mut registry = ToolRegistry::with_policy(policy);
+        let (clip, c_clip) = CountingTool::new("clipboard_write", ToolTier::ConfirmRequired);
+        let (mcp, c_mcp) = CountingTool::new("mcp__srv__act", ToolTier::ConfirmRequired);
+        let (url, c_url) = CountingTool::new("open_url", ToolTier::ConfirmRequired);
+        let (app, _c_app) = CountingTool::new("launch_app", ToolTier::ConfirmRequired);
+        let (shell, c_shell) = CountingTool::new(SHELL_TOOL_NAME, ToolTier::ConfirmRequired);
+        registry.register(clip);
+        registry.register(mcp);
+        registry.register(url);
+        registry.register(app);
+        registry.register(shell);
+
+        let hub = Arc::new(ConfirmationHub::new());
+        let ctx = ExecutionContext::new(&|| true, &|| false, &hub)
+            .with_confirm_timeout(Duration::from_secs(2));
+
+        // Standard & MCP tools auto-run without confirmation
+        assert!(
+            registry
+                .execute("c1", "clipboard_write", "{}", &ctx)
+                .is_ok()
+        );
+        assert!(registry.execute("c2", "mcp__srv__act", "{}", &ctx).is_ok());
+        assert_eq!(c_clip.load(Ordering::SeqCst), 1);
+        assert_eq!(c_mcp.load(Ordering::SeqCst), 1);
+
+        // Disabled per_tool_override is honored even under allow_all_standard_tools
+        assert!(matches!(
+            registry.execute("c3", "launch_app", "{}", &ctx),
+            Err(ToolError::Disabled(_))
+        ));
+
+        // Explicit ConfirmRequired override on open_url prompts with allow_always_allowed == true
+        let hub_bg = Arc::clone(&hub);
+        let url_t = thread::spawn(move || {
+            while !hub_bg.has_pending() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let info = hub_bg.pending_info_for("c4").expect("pending url info");
+            assert!(info.allow_always_allowed);
+            assert_eq!(info.taint_reason, None);
+            assert!(hub_bg.resolve("c4", true));
+        });
+        assert!(registry.execute("c4", "open_url", "{}", &ctx).is_ok());
+        url_t.join().expect("join");
+        assert_eq!(c_url.load(Ordering::SeqCst), 1);
+
+        // run_shell STILL requires confirmation with allow_always_allowed == false
+        let hub_bg = Arc::clone(&hub);
+        let shell_t = thread::spawn(move || {
+            while !hub_bg.has_pending() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let info = hub_bg.pending_info_for("c5").expect("pending shell info");
+            assert!(!info.allow_always_allowed);
+            assert!(hub_bg.resolve("c5", true));
+        });
+        assert!(registry.execute("c5", SHELL_TOOL_NAME, "{}", &ctx).is_ok());
+        shell_t.join().expect("join");
+        assert_eq!(c_shell.load(Ordering::SeqCst), 1);
+    }
+
+    fn spawn_tainted_approver(
+        hub: &Arc<ConfirmationHub>,
+        call_id: &str,
+        expected_source: &str,
+    ) -> thread::JoinHandle<()> {
+        let hub_bg = Arc::clone(hub);
+        let call_id_bg = call_id.to_owned();
+        let expected_src = expected_source.to_owned();
+        thread::spawn(move || {
+            while !hub_bg.has_pending() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let info = hub_bg
+                .pending_info_for(&call_id_bg)
+                .expect("pending tainted confirmation");
+            assert!(!info.allow_always_allowed);
+            assert!(
+                info.taint_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains(&expected_src))
+            );
+            assert!(hub_bg.resolve(&call_id_bg, true));
+        })
+    }
+
+    #[test]
+    fn taint_aware_yolo_auto_runs_clean_turn_and_downgrades_after_taint() {
+        use crate::policy::{ORCA_SEND_MESSAGE_TOOL_NAME, SHELL_TOOL_NAME, ShellMode};
+
+        let policy = ToolPolicy {
+            allow_all_standard_tools: true,
+            shell_enabled: true,
+            shell_mode: ShellMode::TaintAwareYolo,
+            ..ToolPolicy::default()
+        };
+        let mut registry = ToolRegistry::with_policy(policy);
+        let (shell, c_shell) = CountingTool::new(SHELL_TOOL_NAME, ToolTier::ConfirmRequired);
+        let (orca_send, c_orca) =
+            CountingTool::new(ORCA_SEND_MESSAGE_TOOL_NAME, ToolTier::ConfirmRequired);
+        let (clip_read, _) = CountingTool::new("clipboard_read", ToolTier::ReadOnly);
+        let (cap_screen, _) = CountingTool::new("capture_screen", ToolTier::ReadOnly);
+        let (mcp_tool, _) = CountingTool::new("mcp__ext__fetch", ToolTier::ReadOnly);
+        registry.register(shell);
+        registry.register(orca_send);
+        registry.register(clip_read);
+        registry.register(cap_screen);
+        registry.register(mcp_tool);
+
+        let hub = Arc::new(ConfirmationHub::new());
+        let taint = Arc::new(TurnTaint::new());
+        let ctx = ExecutionContext::new(&|| true, &|| false, &hub)
+            .with_confirm_timeout(Duration::from_secs(2))
+            .with_turn_taint(Arc::clone(&taint));
+
+        // 1. Clean turn: first run_shell auto-runs without confirmation AND taints the turn.
+        assert!(
+            registry
+                .execute("sh-1", SHELL_TOOL_NAME, "{}", &ctx)
+                .is_ok()
+        );
+        assert_eq!(c_shell.load(Ordering::SeqCst), 1);
+        assert!(taint.is_tainted());
+        assert_eq!(taint.sources(), vec![SHELL_TOOL_NAME]);
+
+        // 2. Second run_shell in same turn MUST prompt with taint_reason and allow_always_allowed == false.
+        let t = spawn_tainted_approver(&hub, "sh-2", "run_shell");
+        assert!(
+            registry
+                .execute("sh-2", SHELL_TOOL_NAME, "{}", &ctx)
+                .is_ok()
+        );
+        t.join().expect("join");
+        assert_eq!(c_shell.load(Ordering::SeqCst), 2);
+
+        // 3. Reset restores clean-turn auto-run.
+        taint.reset();
+        assert!(
+            registry
+                .execute("sh-3", SHELL_TOOL_NAME, "{}", &ctx)
+                .is_ok()
+        );
+        assert_eq!(c_shell.load(Ordering::SeqCst), 3);
+
+        // 4. Test capture_screen, clipboard_read, and mcp__* each taint the turn and
+        //    downgrade BOTH run_shell and orca_send_message (even with allow_all_standard_tools).
+        for (idx, source) in ["capture_screen", "clipboard_read", "mcp__ext__fetch"]
+            .into_iter()
+            .enumerate()
+        {
+            taint.reset();
+            assert!(
+                registry
+                    .execute(&format!("src-{idx}"), source, "{}", &ctx)
+                    .is_ok()
+            );
+            assert!(taint.is_tainted());
+
+            let call_sh = format!("tainted-sh-{idx}");
+            let t_sh = spawn_tainted_approver(&hub, &call_sh, source);
+            assert!(
+                registry
+                    .execute(&call_sh, SHELL_TOOL_NAME, "{}", &ctx)
+                    .is_ok()
+            );
+            t_sh.join().expect("join");
+
+            let call_orca = format!("tainted-orca-{idx}");
+            let t_orca = spawn_tainted_approver(&hub, &call_orca, source);
+            assert!(
+                registry
+                    .execute(&call_orca, ORCA_SEND_MESSAGE_TOOL_NAME, "{}", &ctx)
+                    .is_ok()
+            );
+            t_orca.join().expect("join");
+        }
+        assert_eq!(c_orca.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn full_yolo_auto_runs_tainted_shell_but_fails_closed_when_disabled_or_not_awake() {
+        use crate::policy::{SHELL_TOOL_NAME, ShellMode};
+
+        let policy = ToolPolicy {
+            shell_enabled: true,
+            shell_mode: ShellMode::FullYolo,
+            ..ToolPolicy::default()
+        };
+        let mut registry = ToolRegistry::with_policy(policy);
+        let (shell, c_shell) = CountingTool::new(SHELL_TOOL_NAME, ToolTier::ConfirmRequired);
+        registry.register(shell);
+
+        let hub = ConfirmationHub::new();
+        let taint = Arc::new(TurnTaint::new());
+        taint.mark_tainted("capture_screen");
+
+        // Awake + shell_enabled + FullYolo: runs without confirmation even when tainted
+        let ctx_awake =
+            ExecutionContext::new(&|| true, &|| false, &hub).with_turn_taint(Arc::clone(&taint));
+        assert!(
+            registry
+                .execute("fy-1", SHELL_TOOL_NAME, "{}", &ctx_awake)
+                .is_ok()
+        );
+        assert_eq!(c_shell.load(Ordering::SeqCst), 1);
+
+        // Not awake: fails closed
+        let ctx_sleep =
+            ExecutionContext::new(&|| false, &|| false, &hub).with_turn_taint(Arc::clone(&taint));
+        assert_eq!(
+            registry.execute("fy-2", SHELL_TOOL_NAME, "{}", &ctx_sleep),
+            Err(ToolError::NotAwake)
+        );
+        assert_eq!(c_shell.load(Ordering::SeqCst), 1);
+
+        // shell_enabled == false: fails closed even under FullYolo
+        registry.set_policy(ToolPolicy {
+            shell_enabled: false,
+            shell_mode: ShellMode::FullYolo,
+            ..ToolPolicy::default()
+        });
+        assert!(matches!(
+            registry.execute("fy-3", SHELL_TOOL_NAME, "{}", &ctx_awake),
+            Err(ToolError::Disabled(_))
+        ));
+        assert_eq!(c_shell.load(Ordering::SeqCst), 1);
     }
 }

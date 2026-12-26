@@ -1,7 +1,8 @@
 [Unit]
 Description=Softwake local daemon (softwaked serve)
 Documentation=https://github.com/unkn0wn1/softwake
-After=default.target
+After=graphical-session.target default.target
+Wants=graphical-session.target
 
 [Service]
 Type=simple
