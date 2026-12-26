@@ -1060,6 +1060,11 @@ impl SupervisorActor {
                 let _ = reply.send(result);
             }
             SupervisorMsg::ToolConfirmRequested(info) => {
+                if self.machine.state() != VoiceState::Awake
+                    || !self.tools_awake.load(Ordering::Acquire)
+                {
+                    return true;
+                }
                 let req = ToolConfirmRequest {
                     call_id: info.call_id.clone(),
                     tool_name: info.tool_name.clone(),
@@ -1826,6 +1831,12 @@ impl SupervisorActor {
     }
 
     fn teardown_awake_backend_with_chime(&mut self, chime: Option<Earcon>) {
+        self.tools_runtime.confirmation_hub().cancel_all();
+        self.pending_confirm = None;
+        let _ = self
+            .audio_tx
+            .send(AudioControl::SetAwaitingConfirmation(false));
+
         self.active_cancel.cancel_current();
         self.turn_seq = self.turn_seq.wrapping_add(1);
         self.s2s_session_seq = self.s2s_session_seq.wrapping_add(1);

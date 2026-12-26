@@ -12,7 +12,7 @@
 //! - Tears down synchronously on `Sleep` / `Hibernate` (`response.cancel`, WS close,
 //!   and thread join before returning control to the Supervisor).
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +34,42 @@ use crate::tools_runtime::ToolsRuntime;
 
 const S2S_CONTROL_CAP: usize = 64;
 const MAX_MIC_CHUNKS_PER_TICK: usize = 16;
+const MAX_SEEN_CALL_IDS: usize = 256;
+
+/// Fixed-capacity FIFO-evicting set for deduplicating xAI S2S `FunctionCall` IDs
+/// without unbounded memory growth over long awake sessions.
+struct BoundedIdSet {
+    capacity: usize,
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl BoundedIdSet {
+    fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            set: HashSet::with_capacity(cap),
+            order: VecDeque::with_capacity(cap),
+        }
+    }
+
+    /// Insert `id`, returning `true` if newly seen or `false` if already present.
+    /// Evicts the oldest tracked ID (FIFO) once capacity is reached.
+    fn insert(&mut self, id: String) -> bool {
+        if self.set.contains(&id) {
+            return false;
+        }
+        if self.order.len() >= self.capacity
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.set.remove(&oldest);
+        }
+        self.order.push_back(id.clone());
+        self.set.insert(id);
+        true
+    }
+}
 
 /// Abstraction supplying xAI credentials and WebSocket connections.
 ///
@@ -369,7 +405,7 @@ fn run_s2s_thread(
     let mut suppressing_cancelled = false;
     let mut reply_buf = String::new();
     let mut mic_disconnected = false;
-    let mut seen_call_ids: HashSet<String> = HashSet::new();
+    let mut seen_call_ids = BoundedIdSet::new(MAX_SEEN_CALL_IDS);
     let session_cancel = CancelToken::new();
     let mut tool_threads: Vec<JoinHandle<()>> = Vec::new();
 
@@ -637,8 +673,8 @@ fn run_s2s_thread(
                         .spawn(move || {
                             let out =
                                 rt.execute_for_model(&worker_call_id, &name, &arguments, &cancel);
-                            if !stop.load(Ordering::Acquire) {
-                                let _ = tx.send(S2sControl::ToolResult {
+                            if !stop.load(Ordering::Acquire) && !cancel.is_cancelled() {
+                                let _ = tx.try_send(S2sControl::ToolResult {
                                     call_id: worker_call_id,
                                     output: out.content,
                                 });
@@ -684,4 +720,46 @@ fn run_s2s_thread(
         cfg.tools_runtime.as_ref(),
         &mut tool_threads,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BoundedIdSet, MAX_SEEN_CALL_IDS};
+
+    #[test]
+    fn bounded_id_set_deduplicates_and_evicts_fifo_at_capacity() {
+        let mut ids = BoundedIdSet::new(3);
+        assert!(ids.insert("c1".to_owned()));
+        assert!(ids.insert("c2".to_owned()));
+        assert!(ids.insert("c3".to_owned()));
+
+        // Duplicates are rejected without evicting existing entries.
+        assert!(!ids.insert("c1".to_owned()));
+        assert!(!ids.insert("c2".to_owned()));
+        assert!(!ids.insert("c3".to_owned()));
+        assert_eq!(ids.set.len(), 3);
+        assert_eq!(ids.order.len(), 3);
+
+        // Inserting a 4th distinct ID evicts the oldest ("c1") FIFO.
+        assert!(ids.insert("c4".to_owned()));
+        assert_eq!(ids.set.len(), 3);
+        assert_eq!(ids.order.len(), 3);
+        assert!(!ids.insert("c2".to_owned()));
+        assert!(!ids.insert("c3".to_owned()));
+        assert!(!ids.insert("c4".to_owned()));
+        // "c1" was evicted, so re-inserting it succeeds and evicts "c2".
+        assert!(ids.insert("c1".to_owned()));
+        assert!(ids.insert("c2".to_owned()));
+
+        // Verify configured MAX_SEEN_CALL_IDS cap stays strictly bounded.
+        let mut full = BoundedIdSet::new(MAX_SEEN_CALL_IDS);
+        for i in 0..(MAX_SEEN_CALL_IDS + 32) {
+            assert!(full.insert(format!("call-{i}")));
+        }
+        assert_eq!(full.set.len(), MAX_SEEN_CALL_IDS);
+        assert_eq!(full.order.len(), MAX_SEEN_CALL_IDS);
+        // Oldest 32 were evicted; newest MAX_SEEN_CALL_IDS remain deduplicated.
+        assert!(!full.insert(format!("call-{}", MAX_SEEN_CALL_IDS + 31)));
+        assert!(full.insert("call-0".to_owned()));
+    }
 }
