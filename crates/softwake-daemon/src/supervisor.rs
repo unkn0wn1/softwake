@@ -1715,7 +1715,11 @@ impl SupervisorActor {
             Vec::new()
         };
         let live_policy = policy.render_runtime_prompt(&taint_sources, &enabled_tools);
-        compose_instructions(base, &live_policy, XAI_S2S_INSTRUCTIONS_MAX_CHARS)
+        let max_chars = match self.backend {
+            VoiceBackend::XaiS2s => XAI_S2S_INSTRUCTIONS_MAX_CHARS,
+            VoiceBackend::Local => usize::MAX,
+        };
+        compose_instructions(base, &live_policy, max_chars)
     }
 
     fn sync_s2s_session_if_awake(&mut self) {

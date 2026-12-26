@@ -61,7 +61,8 @@ pub use screen::{
     CaptureScreenTool, DEFAULT_JPEG_QUALITY, DEFAULT_MAX_DIMENSION, DEFAULT_MAX_ENCODED_BYTES,
     LinuxCaptureBackend, OsScreenCapturer, PortalResponse, ScreenCaptureConfig, ScreenCapturer,
     TempFileGuard, VisionAnalyzer, build_portal_request_path, encode_capture_jpeg,
-    extract_file_uri_path, parse_portal_response, select_linux_capture_backends,
+    extract_file_uri_path, match_buffered_portal_response, parse_portal_response,
+    portal_response_path_matches, select_linux_capture_backends, select_portal_request_path,
 };
 pub use shell::{
     DEFAULT_SHELL_TIMEOUT_SECS, MAX_SHELL_OUTPUT_BYTES, MAX_SHELL_TIMEOUT_SECS, OsShellRunner,

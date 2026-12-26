@@ -14,9 +14,13 @@ use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::mpsc::{self, RecvTimeoutError};
+#[cfg(target_os = "linux")]
+use std::sync::{Mutex, PoisonError};
 #[cfg(target_os = "linux")]
 use std::thread;
 #[cfg(target_os = "linux")]
@@ -51,6 +55,12 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(target_os = "linux")]
 static PORTAL_TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(target_os = "linux")]
+const PORTAL_DBUS_METHOD_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "linux")]
+const PORTAL_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[cfg(target_os = "linux")]
 const PORTAL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(45);
@@ -327,6 +337,42 @@ pub fn build_portal_request_path(
     ))
 }
 
+/// Select the authoritative portal request object path to match against:
+/// prefers the actual path returned by `Screenshot`, falling back to
+/// `predicted_path` only when `returned_path` is missing or empty.
+#[must_use]
+pub fn select_portal_request_path<'a>(
+    returned_path: Option<&'a str>,
+    predicted_path: &'a str,
+) -> &'a str {
+    returned_path
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .unwrap_or(predicted_path)
+}
+
+/// Return `true` iff a `org.freedesktop.portal.Request.Response` signal emitted
+/// on `signal_path` matches `expected_req_path`.
+#[must_use]
+pub fn portal_response_path_matches(signal_path: Option<&str>, expected_req_path: &str) -> bool {
+    signal_path.is_some_and(|path| path == expected_req_path)
+}
+
+/// Match the first buffered `(signal_path, response)` signal whose object path
+/// matches the resolved request path (`returned_path` if non-empty, else `predicted_path`).
+#[must_use]
+pub fn match_buffered_portal_response(
+    buffered: &[(Option<&str>, PortalResponse)],
+    returned_path: Option<&str>,
+    predicted_path: &str,
+) -> Option<PortalResponse> {
+    let target = select_portal_request_path(returned_path, predicted_path);
+    buffered
+        .iter()
+        .find(|(path, _)| portal_response_path_matches(*path, target))
+        .map(|(_, response)| response.clone())
+}
+
 /// Convert a decoded `org.freedesktop.portal.Request.Response` code and optional
 /// `"uri"` result string into a [`PortalResponse`].
 ///
@@ -495,21 +541,62 @@ fn run_capture_to_file(
 }
 
 #[cfg(target_os = "linux")]
+struct PortalCancelState {
+    cancelled: AtomicBool,
+    conn: Mutex<Option<zbus::blocking::Connection>>,
+    active_req_path: Mutex<Option<String>>,
+}
+
+#[cfg(target_os = "linux")]
+impl PortalCancelState {
+    fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            conn: Mutex::new(None),
+            active_req_path: Mutex::new(None),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn mark_cancelled(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    fn set_connection(&self, conn: zbus::blocking::Connection) {
+        *self.conn.lock().unwrap_or_else(PoisonError::into_inner) = Some(conn);
+    }
+
+    fn set_active_req_path(&self, path: String) {
+        *self
+            .active_req_path
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(path);
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn open_linux_session_dbus() -> Result<zbus::blocking::Connection, String> {
     if let Some(addr) = crate::bin_resolve::resolve_linux_dbus_address() {
         match zbus::blocking::connection::Builder::address(addr.as_str())
+            .map(|b| b.method_timeout(PORTAL_DBUS_METHOD_TIMEOUT))
             .and_then(zbus::blocking::connection::Builder::build)
         {
             Ok(conn) => return Ok(conn),
             Err(addr_err) => {
                 tracing::debug!(
                     error = %addr_err,
-                    "zbus Builder::address failed; falling back to Connection::session()"
+                    "zbus Builder::address failed; falling back to Builder::session()"
                 );
             }
         }
     }
-    zbus::blocking::Connection::session()
+    zbus::blocking::connection::Builder::session()
+        .map_err(|err| format!("failed to create Linux session D-Bus builder: {err}"))?
+        .method_timeout(PORTAL_DBUS_METHOD_TIMEOUT)
+        .build()
         .map_err(|err| format!("failed to connect to Linux session D-Bus: {err}"))
 }
 
@@ -529,46 +616,66 @@ fn decode_portal_response_signal(msg: &zbus::Message) -> Result<PortalResponse, 
 }
 
 #[cfg(target_os = "linux")]
-fn close_portal_request_and_connection(
-    conn: zbus::blocking::Connection,
-    req_path: &str,
-    signal_thread: thread::JoinHandle<()>,
-) {
-    if let Ok(req_proxy) = zbus::blocking::Proxy::new(
-        &conn,
-        "org.freedesktop.portal.Desktop",
-        req_path,
-        "org.freedesktop.portal.Request",
-    ) {
-        let _: Result<(), _> = req_proxy.call("Close", &());
+fn close_portal_request_bounded(conn: &zbus::blocking::Connection, req_path: String) {
+    let close_conn = conn.clone();
+    let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+    let _ = thread::Builder::new()
+        .name("softwake-portal-close".to_owned())
+        .spawn(move || {
+            if let Ok(req_proxy) = zbus::blocking::Proxy::new(
+                &close_conn,
+                "org.freedesktop.portal.Desktop",
+                req_path,
+                "org.freedesktop.portal.Request",
+            ) {
+                let _: Result<(), _> = req_proxy.call("Close", &());
+            }
+            let _ = done_tx.send(());
+        });
+    let _ = done_rx.recv_timeout(PORTAL_CLOSE_TIMEOUT);
+}
+
+#[cfg(target_os = "linux")]
+fn teardown_portal_connection(cancel_state: &PortalCancelState, close_request: bool) {
+    let conn = cancel_state
+        .conn
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    let req_path = cancel_state
+        .active_req_path
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    let Some(conn) = conn else {
+        return;
+    };
+    if close_request && let Some(path) = req_path {
+        close_portal_request_bounded(&conn, path);
     }
     let _ = conn.close();
-    let _ = signal_thread.join();
 }
 
 #[cfg(target_os = "linux")]
-fn subscribe_portal_response(
+fn subscribe_all_portal_responses(
     conn: &zbus::blocking::Connection,
-    req_path: String,
-) -> Result<zbus::blocking::proxy::SignalIterator<'static>, String> {
-    let req_proxy = zbus::blocking::Proxy::new(
-        conn,
-        "org.freedesktop.portal.Desktop",
-        req_path,
-        "org.freedesktop.portal.Request",
-    )
-    .map_err(|err| format!("failed to create portal Request proxy: {err}"))?;
-    req_proxy
-        .receive_signal("Response")
-        .map_err(|err| format!("failed to subscribe to xdg-desktop-portal Response signal: {err}"))
+) -> Result<zbus::blocking::MessageIterator, String> {
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface("org.freedesktop.portal.Request")
+        .and_then(|b| b.member("Response"))
+        .map(zbus::match_rule::Builder::build)
+        .map_err(|err| format!("failed to build portal Response match rule: {err}"))?;
+    zbus::blocking::MessageIterator::for_match_rule(rule, conn, Some(64))
+        .map_err(|err| format!("failed to subscribe to xdg-desktop-portal Response signals: {err}"))
 }
 
 #[cfg(target_os = "linux")]
-fn try_wayland_portal_capture(is_cancelled: &dyn Fn() -> bool) -> CaptureAttempt {
+fn run_portal_capture_worker(cancel_state: &PortalCancelState) -> CaptureAttempt {
     use std::collections::HashMap;
     use zbus::zvariant::{OwnedObjectPath, Value as ZValue};
 
-    if is_cancelled() {
+    if cancel_state.is_cancelled() {
         return CaptureAttempt::Cancelled;
     }
 
@@ -576,9 +683,15 @@ fn try_wayland_portal_capture(is_cancelled: &dyn Fn() -> bool) -> CaptureAttempt
         Ok(c) => c,
         Err(err) => return CaptureAttempt::Failed(err),
     };
+    cancel_state.set_connection(conn.clone());
+
+    if cancel_state.is_cancelled() {
+        teardown_portal_connection(cancel_state, false);
+        return CaptureAttempt::Cancelled;
+    }
 
     let Some(unique_name) = conn.unique_name() else {
-        let _ = conn.close();
+        teardown_portal_connection(cancel_state, false);
         return CaptureAttempt::Failed(
             "Linux session D-Bus connection has no unique bus name".to_owned(),
         );
@@ -592,24 +705,25 @@ fn try_wayland_portal_capture(is_cancelled: &dyn Fn() -> bool) -> CaptureAttempt
     let predicted_path = match build_portal_request_path(unique_name.as_str(), &token) {
         Ok(p) => p,
         Err(err) => {
-            let _ = conn.close();
+            teardown_portal_connection(cancel_state, false);
             return CaptureAttempt::Failed(err.to_string());
         }
     };
 
-    // 1. Subscribe to `org.freedesktop.portal.Request.Response` on the predicted
-    //    object path on THIS SAME persistent connection BEFORE calling Screenshot.
-    let mut signals = match subscribe_portal_response(&conn, predicted_path.clone()) {
-        Ok(s) => s,
+    // 1. Register an interface-wide `org.freedesktop.portal.Request.Response`
+    //    signal match rule BEFORE calling Screenshot so signals are buffered
+    //    even if the portal returns an unexpected/overridden request path.
+    let msg_iter = match subscribe_all_portal_responses(&conn) {
+        Ok(iter) => iter,
         Err(err) => {
-            let _ = conn.close();
+            teardown_portal_connection(cancel_state, false);
             return CaptureAttempt::Failed(err);
         }
     };
 
-    if is_cancelled() {
-        drop(signals);
-        let _ = conn.close();
+    if cancel_state.is_cancelled() {
+        drop(msg_iter);
+        teardown_portal_connection(cancel_state, false);
         return CaptureAttempt::Cancelled;
     }
 
@@ -623,8 +737,8 @@ fn try_wayland_portal_capture(is_cancelled: &dyn Fn() -> bool) -> CaptureAttempt
     ) {
         Ok(p) => p,
         Err(err) => {
-            drop(signals);
-            let _ = conn.close();
+            drop(msg_iter);
+            teardown_portal_connection(cancel_state, false);
             return CaptureAttempt::Failed(format!(
                 "failed to create portal Screenshot proxy: {err}"
             ));
@@ -638,106 +752,148 @@ fn try_wayland_portal_capture(is_cancelled: &dyn Fn() -> bool) -> CaptureAttempt
     let returned_path: OwnedObjectPath = match screenshot_proxy.call("Screenshot", &("", options)) {
         Ok(path) => path,
         Err(err) => {
-            drop(signals);
-            let _ = conn.close();
-            return CaptureAttempt::Failed(format!(
-                "xdg-desktop-portal Screenshot call failed: {err}"
-            ));
+            drop(msg_iter);
+            teardown_portal_connection(cancel_state, false);
+            return if cancel_state.is_cancelled() {
+                CaptureAttempt::Cancelled
+            } else {
+                CaptureAttempt::Failed(format!("xdg-desktop-portal Screenshot call failed: {err}"))
+            };
         }
     };
 
-    let active_req_path = if returned_path.as_str() == predicted_path.as_str() {
-        predicted_path
-    } else {
-        // Portal unexpectedly returned a different request path; subscribe on the
-        // same connection without dropping it.
-        drop(signals);
-        let fallback_path = returned_path.as_str().to_owned();
-        signals = match subscribe_portal_response(&conn, fallback_path.clone()) {
-            Ok(s) => s,
-            Err(err) => {
-                let _ = conn.close();
-                return CaptureAttempt::Failed(err);
-            }
-        };
-        fallback_path
-    };
+    let target_req_path =
+        select_portal_request_path(Some(returned_path.as_str()), &predicted_path).to_owned();
+    cancel_state.set_active_req_path(target_req_path.clone());
 
-    // 3. Await `Response(u32, a{sv})` on a helper thread while polling cancellation
-    //    every 50 ms up to PORTAL_RESPONSE_TIMEOUT (45 seconds).
-    let (resp_tx, resp_rx) = mpsc::sync_channel::<Result<PortalResponse, String>>(1);
-    let signal_thread = thread::spawn(move || {
-        if let Some(msg) = signals.next() {
-            let _ = resp_tx.send(decode_portal_response_signal(&msg));
-        }
-    });
+    if cancel_state.is_cancelled() {
+        drop(msg_iter);
+        teardown_portal_connection(cancel_state, true);
+        return CaptureAttempt::Cancelled;
+    }
 
-    await_portal_response(
-        conn,
-        &active_req_path,
-        &resp_rx,
-        signal_thread,
-        is_cancelled,
-    )
+    // 3. Drain buffered and incoming `Request.Response` signals, matching against
+    //    the actual returned object path while ignoring unrelated requests.
+    let outcome = await_matching_portal_signal(msg_iter, &target_req_path, cancel_state);
+    teardown_portal_connection(cancel_state, false);
+    outcome
 }
 
 #[cfg(target_os = "linux")]
-fn await_portal_response(
-    conn: zbus::blocking::Connection,
-    req_path: &str,
-    resp_rx: &mpsc::Receiver<Result<PortalResponse, String>>,
-    signal_thread: thread::JoinHandle<()>,
-    is_cancelled: &dyn Fn() -> bool,
+fn await_matching_portal_signal(
+    msg_iter: zbus::blocking::MessageIterator,
+    target_req_path: &str,
+    cancel_state: &PortalCancelState,
 ) -> CaptureAttempt {
-    let deadline = Instant::now() + PORTAL_RESPONSE_TIMEOUT;
-    loop {
-        if is_cancelled() {
-            close_portal_request_and_connection(conn, req_path, signal_thread);
+    for item in msg_iter {
+        if cancel_state.is_cancelled() {
             return CaptureAttempt::Cancelled;
         }
-        let now = Instant::now();
-        if now >= deadline {
-            close_portal_request_and_connection(conn, req_path, signal_thread);
-            return CaptureAttempt::Failed(
-                "xdg-desktop-portal screenshot timed out waiting for portal response".to_owned(),
-            );
+        let msg = match item {
+            Ok(m) => m,
+            Err(err) => {
+                return if cancel_state.is_cancelled() {
+                    CaptureAttempt::Cancelled
+                } else {
+                    CaptureAttempt::Failed(format!(
+                        "xdg-desktop-portal signal stream failed: {err}"
+                    ))
+                };
+            }
+        };
+        let header = msg.header();
+        let signal_path = header.path().map(zbus::zvariant::ObjectPath::as_str);
+        if !portal_response_path_matches(signal_path, target_req_path) {
+            continue;
         }
-        let slice = PORTAL_POLL_SLICE.min(deadline.saturating_duration_since(now));
-        match resp_rx.recv_timeout(slice) {
-            Ok(Ok(PortalResponse::Success { uri })) => {
-                let _ = conn.close();
-                let _ = signal_thread.join();
+        return match decode_portal_response_signal(&msg) {
+            Ok(PortalResponse::Success { uri }) => {
                 let Some(file_path) = extract_file_uri_path(&uri) else {
                     return CaptureAttempt::Failed(format!(
                         "xdg-desktop-portal returned an invalid screenshot URI: {}",
                         sanitize_preview(&uri, 120)
                     ));
                 };
-                return read_portal_screenshot_file(file_path);
+                read_portal_screenshot_file(file_path)
             }
-            Ok(Ok(PortalResponse::Cancelled)) => {
-                let _ = conn.close();
-                let _ = signal_thread.join();
-                return CaptureAttempt::PortalCancelled;
-            }
-            Ok(Ok(PortalResponse::Failed(code))) => {
-                let _ = conn.close();
-                let _ = signal_thread.join();
-                return CaptureAttempt::Failed(format!(
-                    "xdg-desktop-portal screenshot failed with response code {code}"
-                ));
-            }
-            Ok(Err(err)) => {
-                let _ = conn.close();
-                let _ = signal_thread.join();
-                return CaptureAttempt::Failed(err);
+            Ok(PortalResponse::Cancelled) => CaptureAttempt::PortalCancelled,
+            Ok(PortalResponse::Failed(code)) => CaptureAttempt::Failed(format!(
+                "xdg-desktop-portal screenshot failed with response code {code}"
+            )),
+            Err(err) => CaptureAttempt::Failed(err),
+        };
+    }
+
+    if cancel_state.is_cancelled() {
+        CaptureAttempt::Cancelled
+    } else {
+        CaptureAttempt::Failed(
+            "xdg-desktop-portal signal stream closed before delivering a response".to_owned(),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn try_wayland_portal_capture(is_cancelled: &dyn Fn() -> bool) -> CaptureAttempt {
+    if is_cancelled() {
+        return CaptureAttempt::Cancelled;
+    }
+
+    let cancel_state = Arc::new(PortalCancelState::new());
+    let worker_cancel = Arc::clone(&cancel_state);
+    let (result_tx, result_rx) = mpsc::sync_channel::<CaptureAttempt>(1);
+
+    let worker = match thread::Builder::new()
+        .name("softwake-portal-capture".to_owned())
+        .spawn(move || {
+            let attempt = run_portal_capture_worker(&worker_cancel);
+            let _ = result_tx.send(attempt);
+        }) {
+        Ok(handle) => handle,
+        Err(err) => {
+            return CaptureAttempt::Failed(format!("failed to spawn portal capture thread: {err}"));
+        }
+    };
+
+    let deadline = Instant::now() + PORTAL_RESPONSE_TIMEOUT;
+    loop {
+        if is_cancelled() {
+            cancel_state.mark_cancelled();
+            let teardown_state = Arc::clone(&cancel_state);
+            let _ = thread::Builder::new()
+                .name("softwake-portal-cancel".to_owned())
+                .spawn(move || {
+                    teardown_portal_connection(&teardown_state, true);
+                    let _ = worker.join();
+                });
+            return CaptureAttempt::Cancelled;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            cancel_state.mark_cancelled();
+            teardown_portal_connection(&cancel_state, true);
+            let _ = thread::Builder::new()
+                .name("softwake-portal-reap".to_owned())
+                .spawn(move || {
+                    let _ = worker.join();
+                });
+            return CaptureAttempt::Failed(
+                "xdg-desktop-portal screenshot timed out waiting for portal response".to_owned(),
+            );
+        }
+        let slice = PORTAL_POLL_SLICE.min(deadline.saturating_duration_since(now));
+        match result_rx.recv_timeout(slice) {
+            Ok(attempt) => {
+                let _ = worker.join();
+                return attempt;
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
-                close_portal_request_and_connection(conn, req_path, signal_thread);
+                cancel_state.mark_cancelled();
+                teardown_portal_connection(&cancel_state, true);
+                let _ = worker.join();
                 return CaptureAttempt::Failed(
-                    "xdg-desktop-portal signal stream closed before delivering a response"
-                        .to_owned(),
+                    "xdg-desktop-portal capture worker terminated unexpectedly".to_owned(),
                 );
             }
         }
@@ -1449,5 +1605,88 @@ mod tests {
             Some(PathBuf::from("/tmp/café pic.png"))
         );
         assert_eq!(extract_file_uri_path("no uri here"), None);
+    }
+
+    #[test]
+    fn portal_signal_path_matching_handles_predicted_overridden_and_unrelated_paths() {
+        let predicted = "/org/freedesktop/portal/desktop/request/1_88/softwake_1234_1";
+        let overridden = "/org/freedesktop/portal/desktop/request/1_88/portal_assigned_99";
+        let unrelated = "/org/freedesktop/portal/desktop/request/1_77/other_app_req";
+
+        // select_portal_request_path prefers returned path, falling back to predicted when absent/blank.
+        assert_eq!(
+            select_portal_request_path(Some(overridden), predicted),
+            overridden
+        );
+        assert_eq!(
+            select_portal_request_path(Some(predicted), predicted),
+            predicted
+        );
+        assert_eq!(select_portal_request_path(None, predicted), predicted);
+        assert_eq!(
+            select_portal_request_path(Some("   "), predicted),
+            predicted
+        );
+
+        // portal_response_path_matches checks exact object path equality.
+        assert!(portal_response_path_matches(Some(predicted), predicted));
+        assert!(!portal_response_path_matches(Some(unrelated), predicted));
+        assert!(!portal_response_path_matches(None, predicted));
+
+        // 1. Matches predicted path while ignoring earlier unrelated request signals.
+        let buffered_predicted = vec![
+            (
+                Some(unrelated),
+                PortalResponse::Success {
+                    uri: "file:///tmp/unrelated.png".to_owned(),
+                },
+            ),
+            (None, PortalResponse::Cancelled),
+            (
+                Some(predicted),
+                PortalResponse::Success {
+                    uri: "file:///tmp/predicted.png".to_owned(),
+                },
+            ),
+        ];
+        assert_eq!(
+            match_buffered_portal_response(&buffered_predicted, Some(predicted), predicted),
+            Some(PortalResponse::Success {
+                uri: "file:///tmp/predicted.png".to_owned(),
+            })
+        );
+
+        // 2. Matches overridden returned path even if unrelated and predicted paths appear first.
+        let buffered_overridden = vec![
+            (
+                Some(unrelated),
+                PortalResponse::Success {
+                    uri: "file:///tmp/unrelated.png".to_owned(),
+                },
+            ),
+            (Some(predicted), PortalResponse::Cancelled),
+            (
+                Some(overridden),
+                PortalResponse::Success {
+                    uri: "file:///tmp/overridden.png".to_owned(),
+                },
+            ),
+        ];
+        assert_eq!(
+            match_buffered_portal_response(&buffered_overridden, Some(overridden), predicted),
+            Some(PortalResponse::Success {
+                uri: "file:///tmp/overridden.png".to_owned(),
+            })
+        );
+
+        // 3. Ignores unrelated paths when target never arrived.
+        let only_unrelated = vec![
+            (Some(unrelated), PortalResponse::Failed(2)),
+            (None, PortalResponse::Cancelled),
+        ];
+        assert_eq!(
+            match_buffered_portal_response(&only_unrelated, Some(predicted), predicted),
+            None
+        );
     }
 }

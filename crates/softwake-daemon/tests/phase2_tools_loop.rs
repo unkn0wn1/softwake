@@ -2957,3 +2957,146 @@ fn live_s2s_session_update_syncs_policy_always_allow_taint_empty_tools_and_zero_
 
     daemon.shutdown();
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn long_soul_pack_is_unclipped_for_local_llm_and_clipped_safely_for_xai_s2s() {
+    use softwake_voice::{
+        ChatMessage, LlmBackend, LlmStepOutput, ToolDefinition, XAI_S2S_INSTRUCTIONS_MAX_CHARS,
+    };
+
+    struct CapturingLlm {
+        seen_system_prompts: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl LlmBackend for CapturingLlm {
+        fn stream_chat(
+            &mut self,
+            messages: &[ChatMessage],
+            _cancel: &CancelToken,
+            on_delta: &mut dyn FnMut(&str),
+        ) -> Result<String, VoiceError> {
+            if let Some(sys) = messages.first() {
+                self.seen_system_prompts
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(sys.content.clone());
+            }
+            on_delta("ok");
+            Ok("ok".to_owned())
+        }
+
+        fn stream_chat_with_tools(
+            &mut self,
+            messages: &[ChatMessage],
+            _tools: &[ToolDefinition],
+            cancel: &CancelToken,
+            on_delta: &mut dyn FnMut(&str),
+        ) -> Result<LlmStepOutput, VoiceError> {
+            let content = self.stream_chat(messages, cancel, on_delta)?;
+            Ok(LlmStepOutput {
+                content,
+                tool_calls: Vec::new(),
+            })
+        }
+    }
+
+    let ws = TempWorkspace::new("local-vs-s2s-clip");
+    let tail_marker = "CUSTOM_LONG_SOUL_TAIL_MARKER";
+    let long_soul = format!(
+        "You are Softwake.\n{}\n{tail_marker}\n",
+        "Detailed domain guidance line for local context.\n".repeat(250)
+    );
+    assert!(long_soul.chars().count() > XAI_S2S_INSTRUCTIONS_MAX_CHARS);
+    fs::write(ws.soul.join("soul.md"), &long_soul).expect("write long soul.md");
+
+    let (duplex, playback_ctrl, _spy) = BridgedMockDuplex::new();
+    let sleep_gate = SleepGate::new(ThresholdVad, NullDetector);
+    let s2s_state = Arc::new(MockS2sState::default());
+    let captured_prompts = Arc::new(Mutex::new(Vec::new()));
+
+    let sup_cfg = SupervisorConfig {
+        soul_dir: SoulDir::new(ws.soul.clone()),
+        data_dir: ws.data.clone(),
+        llm_endpoint: "http://127.0.0.1:8080".to_owned(),
+        cooldowns: CooldownConfig {
+            post_wake: Duration::ZERO,
+            post_sleep: Duration::ZERO,
+        },
+        backend: VoiceBackend::Local,
+        xai_voice: XAI_S2S_DEFAULT_VOICE.to_owned(),
+        xai_speed: XAI_S2S_DEFAULT_SPEED,
+        xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
+        barge_in: BargeInConfig::for_unit_tests(),
+        phrases: DefaultPhrases::default(),
+        tools: PersistedToolsConfig::default(),
+        config_path: Some(ws.config_path.clone()),
+    };
+
+    let engine = LocalEngineAdapter::new(
+        MockStt::with_fixed("unused"),
+        CapturingLlm {
+            seen_system_prompts: Arc::clone(&captured_prompts),
+        },
+        MockTts::new(1, 160),
+    );
+
+    let daemon = ActorDaemon::spawn_with_tools(
+        sup_cfg,
+        duplex,
+        playback_ctrl,
+        sleep_gate,
+        VadSilenceTurnDetector::default(),
+        engine,
+        None,
+        Arc::new(MockS2sProvider {
+            state: Arc::clone(&s2s_state),
+        }),
+        Arc::new(|_, _| Ok(None)),
+        ToolsBackends::default(),
+    );
+    let _ipc = TestIpcServer::start(ws.socket.clone(), &daemon);
+
+    let mut sub = Client::connect(&ws.socket).expect("sub connect");
+    sub.subscribe_events().expect("subscribe");
+    let mut ctl = Client::connect(&ws.socket).expect("ctl connect");
+    let mut seen = Vec::new();
+
+    // 1. Local mode: receives FULL unclipped soul (including tail_marker) + `# Live Tool Execution Policy`.
+    ctl.call(Command::WakeFromUi).expect("wake local");
+    ctl.send_text_turn("hello").expect("local text turn");
+    wait_for_event(
+        &mut sub,
+        "TurnCompleted(local long soul)",
+        Duration::from_secs(3),
+        &mut seen,
+        |ev| matches!(ev, DaemonEvent::TurnCompleted { .. }),
+    );
+    let local_prompts = captured_prompts
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(local_prompts.len(), 1);
+    assert!(
+        local_prompts[0].chars().count() > XAI_S2S_INSTRUCTIONS_MAX_CHARS,
+        "Local backend should not clip soul instructions to xAI S2S 8000-char cap"
+    );
+    assert!(local_prompts[0].contains(tail_marker));
+    assert!(local_prompts[0].contains("# Live Tool Execution Policy"));
+    drop(local_prompts);
+
+    // 2. Switch to xAI S2S while Awake: clips base soul to <= 8000 chars while keeping live policy intact.
+    ctl.set_backend(VoiceBackend::XaiS2s, None)
+        .expect("switch to xai-s2s");
+    let s2s_update = s2s_state.wait_for_sent("s2s clipped update", Duration::from_secs(2), |f| {
+        f["type"] == "session.update"
+    });
+    let s2s_instr = s2s_update["session"]["instructions"]
+        .as_str()
+        .expect("s2s instructions");
+    assert!(s2s_instr.chars().count() <= XAI_S2S_INSTRUCTIONS_MAX_CHARS);
+    assert!(!s2s_instr.contains(tail_marker));
+    assert!(s2s_instr.contains("# Live Tool Execution Policy"));
+    assert!(s2s_instr.contains("NEVER verbally ask for permission"));
+
+    daemon.shutdown();
+}
