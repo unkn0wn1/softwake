@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::llm::{
-    ChatMessage, LlmBackend, LocalLlmClient, LocalLlmConfig, normalize_chat_completions_url,
+    ChatMessage, LlmBackend, LlmStepOutput, LocalLlmClient, LocalLlmConfig, ToolDefinition,
+    normalize_chat_completions_url,
 };
 use crate::traits::{CancelToken, VoiceError};
 
@@ -88,6 +89,9 @@ pub struct LlamaServerConfig {
     pub gpu_layers: u32,
     /// Optional CPU thread count passed via `-t`.
     pub threads: Option<u32>,
+    /// Enable Jinja chat templates via `--jinja` (default `true`, required by modern
+    /// `llama-server` for `OpenAI` `tools` / `delta.tool_calls` support).
+    pub jinja: bool,
     /// Maximum time to wait for `/health` to return HTTP 200 (default `90 s` to
     /// accommodate cold Intel Arc Vulkan shader compilation and GGUF loading).
     pub startup_timeout: Duration,
@@ -114,6 +118,7 @@ impl LlamaServerConfig {
             gpu_backend: GpuBackend::Auto,
             gpu_layers: 99,
             threads: None,
+            jinja: true,
             startup_timeout: Duration::from_secs(90),
             health_poll_interval: Duration::from_millis(100),
             extra_args: Vec::new(),
@@ -173,6 +178,10 @@ impl LlamaServerConfig {
         if let Some(threads) = self.threads {
             args.push("-t".to_owned());
             args.push(threads.max(1).to_string());
+        }
+
+        if self.jinja {
+            args.push("--jinja".to_owned());
         }
 
         args.extend(self.extra_args.iter().cloned());
@@ -509,6 +518,20 @@ impl LlmBackend for ManagedLlmBackend {
         self.client.stream_chat(messages, cancel, on_delta)
     }
 
+    fn stream_chat_with_tools(
+        &mut self,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        cancel: &CancelToken,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<LlmStepOutput, VoiceError> {
+        cancel.check()?;
+        let endpoint = self.manager.ensure_started()?;
+        self.client.set_endpoint(endpoint);
+        self.client
+            .stream_chat_with_tools(messages, tools, cancel, on_delta)
+    }
+
     fn shutdown(&mut self) {
         if self.stop_on_shutdown {
             self.manager.shutdown();
@@ -552,6 +575,7 @@ mod tests {
                 "99",
                 "--flash-attn",
                 "auto",
+                "--jinja",
             ]
         );
 
@@ -581,6 +605,19 @@ mod tests {
         let cpu_args = cpu_cfg.build_args();
         assert!(cpu_args.windows(2).any(|w| w == ["-ngl", "0"]));
         assert!(cpu_args.windows(2).any(|w| w == ["-t", "6"]));
+        assert!(cpu_args.iter().any(|a| a == "--jinja"));
+    }
+
+    #[test]
+    fn jinja_flag_included_by_default_and_omitted_when_disabled() {
+        let model = PathBuf::from("/models/Qwen3-4B-Q4_K_M.gguf");
+        let default_cfg = LlamaServerConfig::new(&model);
+        assert!(default_cfg.jinja);
+        assert!(default_cfg.build_args().iter().any(|arg| arg == "--jinja"));
+
+        let mut no_jinja_cfg = LlamaServerConfig::new(&model);
+        no_jinja_cfg.jinja = false;
+        assert!(!no_jinja_cfg.build_args().iter().any(|arg| arg == "--jinja"));
     }
 
     #[test]

@@ -397,7 +397,7 @@ pub fn poll_device_token<T: XaiTransport>(
 ///
 /// Returns [`VoiceError::Auth`] if `previous.refresh_token` is empty, the refresh
 /// fails, or the response cannot be parsed.
-pub fn refresh_access_token<T: XaiTransport>(
+pub fn refresh_access_token<T: XaiTransport + ?Sized>(
     transport: &T,
     previous: &OAuthTokenSet,
     now_ms: u64,
@@ -433,7 +433,7 @@ pub fn refresh_access_token<T: XaiTransport>(
 ///
 /// Returns [`VoiceError::Auth`] if neither OAuth tokens nor `XAI_API_KEY` are available,
 /// or if refreshing an expiring OAuth token fails.
-pub fn resolve_valid_bearer<T: XaiTransport>(
+pub fn resolve_valid_bearer<T: XaiTransport + ?Sized>(
     transport: &T,
     auth_path: &Path,
     env_api_key: Option<&str>,

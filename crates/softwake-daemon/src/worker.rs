@@ -317,6 +317,17 @@ impl LlmBackend for BoxLlm {
         self.0.stream_chat(messages, cancel, on_delta)
     }
 
+    fn stream_chat_with_tools(
+        &mut self,
+        messages: &[softwake_voice::ChatMessage],
+        tools: &[softwake_voice::ToolDefinition],
+        cancel: &CancelToken,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<softwake_voice::LlmStepOutput, VoiceError> {
+        self.0
+            .stream_chat_with_tools(messages, tools, cancel, on_delta)
+    }
+
     fn shutdown(&mut self) {
         self.0.shutdown();
     }
@@ -480,6 +491,29 @@ impl TurnMetrics {
                     let ttft_ms = elapsed_ms(self.stt_done_at.unwrap_or(self.started_at));
                     tracing::info!(turn_id = self.turn_id, ttft_ms, "LLM first token");
                 }
+            }
+            TurnEvent::ToolCallStarted { call_id, name } => {
+                tracing::info!(
+                    turn_id = self.turn_id,
+                    %call_id,
+                    %name,
+                    "tool call started"
+                );
+            }
+            TurnEvent::ToolCallFinished {
+                call_id,
+                name,
+                ok,
+                summary,
+            } => {
+                tracing::info!(
+                    turn_id = self.turn_id,
+                    %call_id,
+                    %name,
+                    ok,
+                    %summary,
+                    "tool call finished"
+                );
             }
             TurnEvent::SpeakingStarted => {
                 let since_stt_ms = elapsed_ms(self.stt_done_at.unwrap_or(self.started_at));

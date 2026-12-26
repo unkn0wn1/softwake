@@ -202,6 +202,24 @@ pub enum TurnEvent {
     Transcript(String),
     /// Streamed assistant text delta from the LLM.
     AssistantDelta(String),
+    /// Model requested a tool invocation during the turn.
+    ToolCallStarted {
+        /// Provider-assigned tool call identifier.
+        call_id: String,
+        /// Registered tool name.
+        name: String,
+    },
+    /// A tool invocation finished and returned output to the model.
+    ToolCallFinished {
+        /// Provider-assigned tool call identifier.
+        call_id: String,
+        /// Registered tool name.
+        name: String,
+        /// Whether the tool completed its intended action cleanly.
+        ok: bool,
+        /// Concise human-readable summary of the result.
+        summary: String,
+    },
     /// First synthesized PCM chunk was dispatched to [`AudioSink`].
     SpeakingStarted,
     /// Turn completed cleanly with the full assistant reply.
@@ -211,6 +229,21 @@ pub enum TurnEvent {
     },
     /// Turn was aborted mid-flight via cancellation or barge-in.
     TurnCancelled,
+}
+
+/// Dispatches local LLM tool calls to the guarded `softwake-tools` engine.
+pub trait ToolTurnDispatcher: Send {
+    /// Tool definitions advertised to the local LLM for the active turn.
+    fn tool_definitions(&self) -> Vec<crate::llm::ToolDefinition>;
+
+    /// Execute one requested tool call synchronously, returning structured output.
+    fn execute_tool(
+        &self,
+        call_id: &str,
+        name: &str,
+        arguments: &str,
+        cancel: &CancelToken,
+    ) -> softwake_tools::ToolOutput;
 }
 
 /// Terminal outcome returned by [`ConversationEngine::run_turn`].

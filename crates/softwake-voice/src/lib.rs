@@ -31,17 +31,22 @@ pub mod stt;
 pub mod traits;
 pub mod tts;
 pub mod turn;
+pub mod vision;
 pub mod xai_oauth;
 pub mod xai_s2s;
 pub mod xai_secrets;
 mod xdg;
 
-pub use engine::{ConversationEngineConfig, LocalConversationEngine, MockConversationEngine};
+pub use engine::{
+    ConversationEngineConfig, DEFAULT_MAX_TOOL_STEPS, LocalConversationEngine, MAX_TOOL_STEPS,
+    MIN_TOOL_STEPS, MockConversationEngine,
+};
 pub use llama_server::{
     GpuBackend, LlamaServerConfig, LlamaServerManager, LlamaServerMode, ManagedLlmBackend,
 };
 pub use llm::{
-    ChatMessage, ChatRole, LlmBackend, LocalLlmClient, LocalLlmConfig, MockLlm,
+    ChatMessage, ChatRole, LlmBackend, LlmStepOutput, LocalLlmClient, LocalLlmConfig, MockLlm,
+    MockLlmStep, OpenAiToolCall, OpenAiToolCallFunction, ToolCall, ToolDefinition,
     normalize_chat_completions_url,
 };
 pub use models::{
@@ -65,13 +70,19 @@ pub use smart_turn::{
 pub use stt::SherpaStt;
 pub use stt::{MockStt, SherpaSttConfig, SttEngine, SttModelKind};
 pub use traits::{
-    AudioSink, CancelToken, ConversationEngine, MockAudioSink, TurnEvent, TurnOutcome,
-    VOICE_SAMPLE_RATE_HZ, VoiceError,
+    AudioSink, CancelToken, ConversationEngine, MockAudioSink, ToolTurnDispatcher, TurnEvent,
+    TurnOutcome, VOICE_SAMPLE_RATE_HZ, VoiceError,
 };
 #[cfg(feature = "sherpa-local")]
 pub use tts::SherpaKokoroTts;
 pub use tts::{KokoroTtsConfig, MockTts, TTS_OUTPUT_SAMPLE_RATE_HZ, TtsEngine, resample_to_16khz};
 pub use turn::{TurnDecision, TurnDetector, VadSilenceConfig, VadSilenceTurnDetector};
+pub use vision::{
+    DEFAULT_VISION_MAX_TOKENS, DEFAULT_XAI_VISION_MODEL, LocalVisionConfig, OpenAiVisionClient,
+    UreqVisionTransport, VISION_CONNECT_TIMEOUT, VISION_READ_TIMEOUT, VisionBackendConfig,
+    VisionHttpResponse, VisionHttpTransport, XaiVisionConfig, build_vision_request_json,
+    has_xai_credentials, parse_vision_response_text,
+};
 pub use xai_oauth::{
     DeviceCodeStart, DevicePoll, UreqXaiTransport, XAI_API_BASE, XAI_OAUTH_CLIENT_ID,
     XAI_OAUTH_DEVICE_URL, XAI_OAUTH_GRANT_DEVICE, XAI_OAUTH_ISSUER, XAI_OAUTH_SCOPE,
@@ -81,14 +92,15 @@ pub use xai_oauth::{
     resolve_valid_bearer, start_device_auth, token_poll_body, validate_xai_verification_url,
 };
 pub use xai_s2s::{
-    S2sConnector, S2sFrame, S2sSocket, VoiceAgentEvent, XAI_S2S_DEFAULT_SPEED,
+    RealtimeToolDef, S2sConnector, S2sFrame, S2sSocket, VoiceAgentEvent, XAI_S2S_DEFAULT_SPEED,
     XAI_S2S_DEFAULT_VOICE, XAI_S2S_INPUT_RATE_HZ, XAI_S2S_INSTRUCTIONS_MAX_CHARS,
     XAI_S2S_MAX_SPEED, XAI_S2S_MIN_SPEED, XAI_S2S_MODEL_DEFAULT, XAI_S2S_OUTPUT_RATE_HZ,
     XAI_S2S_READ_TIMEOUT_MS, XAI_S2S_VOICES, XaiS2sClient, XaiS2sSession, append_audio_json,
     clamp_s2s_speed, clip_s2s_instructions, encode_pcm16_base64, f32_to_pcm16_samples,
-    is_benign_cancel_error, parse_voice_agent_event, pcm16_le_bytes, pcm16_le_to_f32,
-    response_cancel_json, response_create_json, session_update_json, text_turn_item_json,
-    validate_xai_voice, xai_realtime_url,
+    function_call_output_item_json, is_benign_cancel_error, parse_voice_agent_event,
+    pcm16_le_bytes, pcm16_le_to_f32, response_cancel_json, response_create_json,
+    session_update_json, session_update_json_with_tools, text_turn_item_json, validate_xai_voice,
+    xai_realtime_url,
 };
 pub use xai_secrets::{
     OAuthTokenSet, XAI_API_KEY_ENV, XAI_AUTH_FILENAME, XaiAuthStatus, current_xai_auth_status,
