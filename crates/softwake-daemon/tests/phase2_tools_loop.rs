@@ -46,7 +46,7 @@ use softwake_daemon::{
 };
 use softwake_ipc::{
     BargeInSettings, CallError, Client, Command, DaemonEvent, IpcError, Listener, ShellModeWire,
-    ToolPolicyOverrideWire, ToolTierWire, ToolsSettings, VoiceBackend, VoiceState,
+    ToolPolicyOverrideWire, ToolTierWire, ToolsSettings, TurnPhase, VoiceBackend, VoiceState,
     WakePhrasesSettings, connect_stream,
 };
 use softwake_soul::SoulDir;
@@ -60,7 +60,7 @@ use softwake_tools::{
 use softwake_voice::{
     CancelToken, MockLlm, MockLlmStep, MockStt, MockTts, S2sFrame, S2sSocket, ToolCall,
     VadSilenceConfig, VadSilenceTurnDetector, VoiceError, XAI_S2S_DEFAULT_SPEED,
-    XAI_S2S_DEFAULT_VOICE, XAI_S2S_MODEL_DEFAULT,
+    XAI_S2S_DEFAULT_VOICE, XAI_S2S_MODEL_DEFAULT, encode_pcm16_base64,
 };
 use softwake_wake::{
     DefaultPhrases, NullDetector, SleepGate, SleepGateConfig, VadDecision, VadEngine,
@@ -114,6 +114,20 @@ struct AudioSpy {
 }
 
 impl AudioSpy {
+    fn flush_playback(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .flush();
+    }
+
+    fn is_playing(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_playing()
+    }
+
     fn inject_frame(&self, samples: &[f32; FRAME_SAMPLES]) -> bool {
         self.inner
             .lock()
@@ -1752,7 +1766,10 @@ fn inline_always_allow_persists_override_auto_runs_second_call_and_rejects_run_s
         .expect("approve with always_allow");
     let tools_wire = after_aa.tools.expect("tools settings");
     assert_eq!(
-        tools_wire.per_tool_overrides.get("test_write"),
+        tools_wire
+            .per_tool_overrides
+            .as_ref()
+            .and_then(|m| m.get("test_write")),
         Some(&ToolPolicyOverrideWire::ReadOnly)
     );
 
@@ -1765,7 +1782,11 @@ fn inline_always_allow_persists_override_auto_runs_second_call_and_rejects_run_s
             matches!(
                 ev,
                 DaemonEvent::ToolsSettingsChanged { tools }
-                    if tools.per_tool_overrides.get("test_write") == Some(&ToolPolicyOverrideWire::ReadOnly)
+                    if tools
+                        .per_tool_overrides
+                        .as_ref()
+                        .and_then(|m| m.get("test_write"))
+                        == Some(&ToolPolicyOverrideWire::ReadOnly)
             )
         },
     );
@@ -2392,7 +2413,7 @@ fn taint_aware_yolo_sticky_session_taint_e2e_s2s_and_local() {
 #[allow(clippy::too_many_lines)]
 fn run_shell_killed_promptly_on_sleep_and_s2s_barge_in() {
     let ws = TempWorkspace::new("shell-teardown");
-    let (duplex, playback_ctrl, _spy) = BridgedMockDuplex::new();
+    let (duplex, playback_ctrl, spy) = BridgedMockDuplex::new();
     let sleep_gate = SleepGate::new(ThresholdVad, NullDetector);
     let s2s_state = Arc::new(MockS2sState::default());
 
@@ -2485,7 +2506,9 @@ fn run_shell_killed_promptly_on_sleep_and_s2s_barge_in() {
         |ev| matches!(ev, DaemonEvent::ToolExecutionFinished { call_id, ok: false, .. } if call_id == "sh-sleep-kill"),
     );
 
-    // 2. S2S barge-in (`SpeechStarted`) kills in-flight `sleep 30` shell command promptly (< 1 s).
+    // 2. Idle `SpeechStarted` (no playback active) MUST NOT kill an in-flight `run_shell` build;
+    //    actual playback barge-in (`speaking` + `SpeechStarted`) MUST kill `sleep 30` promptly (< 1 s)
+    //    and send a balanced `function_call_output` ("cancelled by user") WITHOUT `response.create`.
     ctl.call(Command::WakeFromUi).expect("wake 2");
     let deadline = Instant::now() + Duration::from_secs(2);
     while s2s_state.connect_calls.load(Ordering::SeqCst) < 2 {
@@ -2511,6 +2534,55 @@ fn run_shell_killed_promptly_on_sleep_and_s2s_barge_in() {
     );
     thread::sleep(Duration::from_millis(60));
 
+    // Drain the simulated wake chime from the mock playback ring so playback is truly idle.
+    thread::sleep(Duration::from_millis(20));
+    spy.flush_playback();
+    assert!(!spy.is_playing());
+
+    // Ambient SpeechStarted while idle (not speaking) must NOT cancel the running shell command.
+    s2s_state.push_json(&json!({
+        "type": "input_audio_buffer.speech_started"
+    }));
+    thread::sleep(Duration::from_millis(80));
+    sub.set_read_timeout(Some(Duration::from_millis(20)))
+        .expect("set_read_timeout");
+    while let Ok(ev) = sub.read_event() {
+        seen.push(ev);
+    }
+    assert!(
+        !seen.iter().any(|ev| {
+            matches!(ev, DaemonEvent::ToolExecutionFinished { call_id, .. } if call_id == "sh-barge-kill")
+        }),
+        "idle SpeechStarted while not speaking must not kill in-flight run_shell"
+    );
+
+    // Start assistant playback so subsequent SpeechStarted is a true playback barge-in.
+    let pcm_24k = vec![1200_i16; 960];
+    s2s_state.push_json(&json!({
+        "type": "response.output_audio.delta",
+        "delta": encode_pcm16_base64(&pcm_24k)
+    }));
+    wait_for_event(
+        &mut sub,
+        "TurnPhaseChanged(Speaking)",
+        Duration::from_secs(2),
+        &mut seen,
+        |ev| {
+            matches!(
+                ev,
+                DaemonEvent::TurnPhaseChanged {
+                    phase: TurnPhase::Speaking
+                }
+            )
+        },
+    );
+
+    let response_create_before = s2s_state
+        .sent_json_frames()
+        .iter()
+        .filter(|f| f["type"] == "response.create")
+        .count();
+
     let barge_start = Instant::now();
     s2s_state.push_json(&json!({
         "type": "input_audio_buffer.speech_started"
@@ -2531,12 +2603,32 @@ fn run_shell_killed_promptly_on_sleep_and_s2s_barge_in() {
         matches!(fin, DaemonEvent::ToolExecutionFinished { ref summary, .. } if summary.contains("cancelled")),
         "expected cancelled summary, got {fin:?}"
     );
-    // Cancelled tool must not post stale function_call_output to the S2S socket.
+    // Mid-session barge-in cancel must send a balanced function_call_output ("cancelled by user")
+    // WITHOUT triggering an extra response.create.
+    let cancel_item = s2s_state.wait_for_sent(
+        "sh-barge-kill cancelled output",
+        Duration::from_secs(1),
+        |f| {
+            f["type"] == "conversation.item.create"
+                && f["item"]["type"] == "function_call_output"
+                && f["item"]["call_id"] == "sh-barge-kill"
+        },
+    );
     assert!(
-        !s2s_state.sent_json_frames().iter().any(|f| {
-            f["type"] == "conversation.item.create" && f["item"]["call_id"] == "sh-barge-kill"
-        }),
-        "cancelled shell tool must not send function_call_output"
+        cancel_item["item"]["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cancelled by user"),
+        "expected balanced 'cancelled by user' output, got {cancel_item}"
+    );
+    let response_create_after = s2s_state
+        .sent_json_frames()
+        .iter()
+        .filter(|f| f["type"] == "response.create")
+        .count();
+    assert_eq!(
+        response_create_after, response_create_before,
+        "mid-session cancelled function_call_output must not send an extra response.create"
     );
 
     daemon.shutdown();
@@ -2604,13 +2696,13 @@ fn reset_yolo_on_sleep_disarms_full_yolo_and_broadcasts_tools_settings_changed()
         .expect("status")
         .tools
         .expect("tools");
-    next_tools.shell_enabled = true;
-    next_tools.shell_mode = ShellModeWire::FullYolo;
-    next_tools.reset_yolo_on_sleep = true;
+    next_tools.shell_enabled = Some(true);
+    next_tools.shell_mode = Some(ShellModeWire::FullYolo);
+    next_tools.reset_yolo_on_sleep = Some(true);
     let armed = ctl.set_tools_settings(next_tools).expect("arm FullYolo");
     assert_eq!(
         armed.tools.expect("tools").shell_mode,
-        ShellModeWire::FullYolo
+        Some(ShellModeWire::FullYolo)
     );
 
     ctl.call(Command::WakeFromUi).expect("wake");
@@ -2656,7 +2748,10 @@ fn reset_yolo_on_sleep_disarms_full_yolo_and_broadcasts_tools_settings_changed()
     // Transition to Sleep -> shell_mode MUST reset to Ask, broadcast ToolsSettingsChanged, and persist.
     let slept = ctl.call(Command::Sleep).expect("sleep");
     assert_eq!(slept.state, VoiceState::Sleep);
-    assert_eq!(slept.tools.expect("tools").shell_mode, ShellModeWire::Ask);
+    assert_eq!(
+        slept.tools.expect("tools").shell_mode,
+        Some(ShellModeWire::Ask)
+    );
 
     wait_for_event(
         &mut sub,
@@ -2667,7 +2762,7 @@ fn reset_yolo_on_sleep_disarms_full_yolo_and_broadcasts_tools_settings_changed()
             matches!(
                 ev,
                 DaemonEvent::ToolsSettingsChanged { tools }
-                    if tools.shell_mode == ShellModeWire::Ask
+                    if tools.shell_mode == Some(ShellModeWire::Ask)
             )
         },
     );

@@ -546,21 +546,12 @@ pub struct McpServerSummary {
     pub default_tier: ToolTierWire,
 }
 
-const fn default_true() -> bool {
-    true
-}
-
-const fn default_shell_timeout_secs() -> u64 {
-    30
-}
-
 /// Editable tools, vision, Orca bridge, policy overrides, shell, and MCP summary settings carried over IPC.
+///
+/// Phase 2.5 policy and shell fields are `Option<T>` so legacy clients that omit
+/// them preserve persisted `config.json` values during `merge_ipc`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-#[allow(
-    clippy::struct_excessive_bools,
-    reason = "ToolsSettings is a flat JSON wire DTO with independent boolean feature switches"
-)]
 pub struct ToolsSettings {
     /// Master switch enabling tool calling while `Awake` (default `true`).
     pub enabled: bool,
@@ -587,23 +578,23 @@ pub struct ToolsSettings {
     #[serde(default)]
     pub mcp_servers: Vec<McpServerSummary>,
     /// Explicit per-tool policy overrides (`read_only`, `confirm_required`, `disabled`).
-    #[serde(default)]
-    pub per_tool_overrides: BTreeMap<String, ToolPolicyOverrideWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_tool_overrides: Option<BTreeMap<String, ToolPolicyOverrideWire>>,
     /// Auto-approve standard built-in and MCP tools unless overridden (never affects `run_shell`).
-    #[serde(default)]
-    pub allow_all_standard_tools: bool,
-    /// Explicit opt-in switch for `run_shell` (default `false`).
-    #[serde(default)]
-    pub shell_enabled: bool,
-    /// Three-way confirmation policy for `run_shell` (default `ShellModeWire::Ask`).
-    #[serde(default)]
-    pub shell_mode: ShellModeWire,
-    /// Automatically disarm `ShellModeWire::FullYolo -> ShellModeWire::Ask` on `Sleep` (default `true`).
-    #[serde(default = "default_true")]
-    pub reset_yolo_on_sleep: bool,
-    /// Maximum shell command timeout in seconds (`1..=300`, default `30`).
-    #[serde(default = "default_shell_timeout_secs")]
-    pub shell_timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_all_standard_tools: Option<bool>,
+    /// Explicit opt-in switch for `run_shell`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_enabled: Option<bool>,
+    /// Three-way confirmation policy for `run_shell`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_mode: Option<ShellModeWire>,
+    /// Automatically disarm `ShellModeWire::FullYolo -> ShellModeWire::Ask` on `Sleep`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_yolo_on_sleep: Option<bool>,
+    /// Maximum shell command timeout in seconds (`1..=300`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_timeout_secs: Option<u64>,
 }
 
 impl Default for ToolsSettings {
@@ -619,12 +610,12 @@ impl Default for ToolsSettings {
             orca_enabled: true,
             orca_environment: None,
             mcp_servers: Vec::new(),
-            per_tool_overrides: BTreeMap::new(),
-            allow_all_standard_tools: false,
-            shell_enabled: false,
-            shell_mode: ShellModeWire::Ask,
-            reset_yolo_on_sleep: true,
-            shell_timeout_secs: default_shell_timeout_secs(),
+            per_tool_overrides: None,
+            allow_all_standard_tools: None,
+            shell_enabled: None,
+            shell_mode: None,
+            reset_yolo_on_sleep: None,
+            shell_timeout_secs: None,
         }
     }
 }
@@ -1139,15 +1130,15 @@ mod tests {
                     transport: "stdio".to_owned(),
                     default_tier: ToolTierWire::ConfirmRequired,
                 }],
-                per_tool_overrides: BTreeMap::from([
+                per_tool_overrides: Some(BTreeMap::from([
                     ("open_url".to_owned(), ToolPolicyOverrideWire::ReadOnly),
                     ("launch_app".to_owned(), ToolPolicyOverrideWire::Disabled),
-                ]),
-                allow_all_standard_tools: true,
-                shell_enabled: true,
-                shell_mode: ShellModeWire::TaintAwareYolo,
-                reset_yolo_on_sleep: false,
-                shell_timeout_secs: 45,
+                ])),
+                allow_all_standard_tools: Some(true),
+                shell_enabled: Some(true),
+                shell_mode: Some(ShellModeWire::TaintAwareYolo),
+                reset_yolo_on_sleep: Some(false),
+                shell_timeout_secs: Some(45),
             },
         };
         assert_round_trip(&set_tools);
@@ -1343,12 +1334,12 @@ mod tests {
         assert_eq!(partial_tools.vision_xai_model, "grok-2-vision-latest");
         assert!(partial_tools.orca_enabled);
         assert_eq!(partial_tools.mcp_servers, Vec::<McpServerSummary>::new());
-        assert!(partial_tools.per_tool_overrides.is_empty());
-        assert!(!partial_tools.allow_all_standard_tools);
-        assert!(!partial_tools.shell_enabled);
-        assert_eq!(partial_tools.shell_mode, ShellModeWire::Ask);
-        assert!(partial_tools.reset_yolo_on_sleep);
-        assert_eq!(partial_tools.shell_timeout_secs, 30);
+        assert!(partial_tools.per_tool_overrides.is_none());
+        assert!(partial_tools.allow_all_standard_tools.is_none());
+        assert!(partial_tools.shell_enabled.is_none());
+        assert!(partial_tools.shell_mode.is_none());
+        assert!(partial_tools.reset_yolo_on_sleep.is_none());
+        assert!(partial_tools.shell_timeout_secs.is_none());
 
         let confirm_req = ToolConfirmRequest {
             call_id: "c9".to_owned(),

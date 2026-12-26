@@ -334,18 +334,19 @@ impl PersistedToolsConfig {
             orca_enabled: self.orca.enabled,
             orca_environment: self.orca.environment.clone(),
             mcp_servers,
-            per_tool_overrides,
-            allow_all_standard_tools: self.allow_all_standard_tools,
-            shell_enabled: self.shell_enabled,
-            shell_mode: shell_mode_to_wire(self.shell_mode),
-            reset_yolo_on_sleep: self.reset_yolo_on_sleep,
-            shell_timeout_secs: self.shell_timeout_secs,
+            per_tool_overrides: Some(per_tool_overrides),
+            allow_all_standard_tools: Some(self.allow_all_standard_tools),
+            shell_enabled: Some(self.shell_enabled),
+            shell_mode: Some(shell_mode_to_wire(self.shell_mode)),
+            reset_yolo_on_sleep: Some(self.reset_yolo_on_sleep),
+            shell_timeout_secs: Some(self.shell_timeout_secs),
         }
     }
 
     /// Merge editable UI [`ToolsSettings`] fields onto a clone of `self` WITHOUT
     /// wiping `allowed_apps`, `orca.binary`, `max_tool_steps`, `vision.max_dimension`,
-    /// `vision.jpeg_quality`, or MCP `command`/`args`/`env`/`url`/`headers`.
+    /// `vision.jpeg_quality`, MCP `command`/`args`/`env`/`url`/`headers`, or any
+    /// omitted (`None`) Phase 2.5 policy/shell fields from legacy clients.
     #[must_use]
     pub fn merge_ipc(&self, incoming: &ToolsSettings) -> Self {
         let mut next = self.clone();
@@ -372,21 +373,31 @@ impl PersistedToolsConfig {
             }
         }
 
-        next.per_tool_overrides = incoming
-            .per_tool_overrides
-            .iter()
-            .map(|(name, &ov)| (name.clone(), tool_policy_override_from_wire(ov)))
-            .collect();
-        next.allow_all_standard_tools = incoming.allow_all_standard_tools;
-        next.shell_enabled = incoming.shell_enabled;
-        next.shell_mode = if next.shell_enabled {
-            shell_mode_from_wire(incoming.shell_mode)
-        } else {
-            // Safety normalization: disabling run_shell always disarms YOLO modes.
-            ShellMode::Ask
-        };
-        next.reset_yolo_on_sleep = incoming.reset_yolo_on_sleep;
-        next.shell_timeout_secs = incoming.shell_timeout_secs;
+        if let Some(overrides) = &incoming.per_tool_overrides {
+            next.per_tool_overrides = overrides
+                .iter()
+                .map(|(name, &ov)| (name.clone(), tool_policy_override_from_wire(ov)))
+                .collect();
+        }
+        if let Some(allow_all) = incoming.allow_all_standard_tools {
+            next.allow_all_standard_tools = allow_all;
+        }
+        if let Some(shell_enabled) = incoming.shell_enabled {
+            next.shell_enabled = shell_enabled;
+        }
+        if let Some(shell_mode) = incoming.shell_mode {
+            next.shell_mode = shell_mode_from_wire(shell_mode);
+        }
+        if incoming.shell_enabled == Some(false) {
+            // Safety normalization: explicitly disabling run_shell disarms YOLO modes.
+            next.shell_mode = ShellMode::Ask;
+        }
+        if let Some(reset_yolo) = incoming.reset_yolo_on_sleep {
+            next.reset_yolo_on_sleep = reset_yolo;
+        }
+        if let Some(timeout_secs) = incoming.shell_timeout_secs {
+            next.shell_timeout_secs = timeout_secs;
+        }
 
         next
     }
@@ -1175,15 +1186,15 @@ mod tests {
                     default_tier: ToolTierWire::ConfirmRequired,
                 },
             ],
-            per_tool_overrides: BTreeMap::from([(
+            per_tool_overrides: Some(BTreeMap::from([(
                 "open_url".to_owned(),
                 ToolPolicyOverrideWire::ReadOnly,
-            )]),
-            allow_all_standard_tools: true,
-            shell_enabled: true,
-            shell_mode: ShellModeWire::TaintAwareYolo,
-            reset_yolo_on_sleep: false,
-            shell_timeout_secs: 45,
+            )])),
+            allow_all_standard_tools: Some(true),
+            shell_enabled: Some(true),
+            shell_mode: Some(ShellModeWire::TaintAwareYolo),
+            reset_yolo_on_sleep: Some(false),
+            shell_timeout_secs: Some(45),
         };
         let merged = original.merge_ipc(&incoming);
         assert_eq!(merged.confirm_timeout_secs, 45);
@@ -1224,14 +1235,84 @@ mod tests {
         assert!(!merged.reset_yolo_on_sleep);
         assert_eq!(merged.shell_timeout_secs, 45);
 
-        // Safety normalization: disabling shell_enabled forces shell_mode back to Ask.
+        // Safety normalization: explicitly disabling shell_enabled forces shell_mode back to Ask.
         let mut disable_shell = incoming;
-        disable_shell.shell_enabled = false;
-        disable_shell.shell_mode = ShellModeWire::FullYolo;
+        disable_shell.shell_enabled = Some(false);
+        disable_shell.shell_mode = Some(ShellModeWire::FullYolo);
         let normalized = merged.merge_ipc(&disable_shell);
         assert!(!normalized.shell_enabled);
         assert_eq!(normalized.shell_mode, ShellMode::Ask);
         validate_tools(&normalized).expect("normalized shell_disabled config is valid");
+    }
+
+    #[test]
+    fn legacy_app_js_tools_settings_json_preserves_all_phase25_policy_and_shell_fields() {
+        let persisted = PersistedToolsConfig {
+            enabled: true,
+            confirm_timeout_secs: 20,
+            screen_capture_enabled: false,
+            per_tool_overrides: BTreeMap::from([
+                ("open_url".to_owned(), ToolPolicyOverride::ReadOnly),
+                ("launch_app".to_owned(), ToolPolicyOverride::Disabled),
+            ]),
+            allow_all_standard_tools: true,
+            shell_enabled: true,
+            shell_mode: ShellMode::TaintAwareYolo,
+            reset_yolo_on_sleep: false,
+            shell_timeout_secs: 90,
+            ..PersistedToolsConfig::default()
+        };
+
+        // Exact payload shape emitted by pre-Phase-2.5 app.js (lacking all 6 new fields).
+        let legacy_json = r#"{
+            "enabled": true,
+            "confirm_timeout_secs": 35,
+            "screen_capture_enabled": true,
+            "vision_provider": "auto",
+            "vision_xai_model": "grok-2-vision-latest",
+            "vision_local_endpoint": null,
+            "vision_local_model": null,
+            "orca_enabled": true,
+            "orca_environment": "prod",
+            "mcp_servers": []
+        }"#;
+        let legacy_incoming: ToolsSettings =
+            serde_json::from_str(legacy_json).expect("deserialize legacy app.js ToolsSettings");
+        assert!(legacy_incoming.per_tool_overrides.is_none());
+        assert!(legacy_incoming.allow_all_standard_tools.is_none());
+        assert!(legacy_incoming.shell_enabled.is_none());
+        assert!(legacy_incoming.shell_mode.is_none());
+        assert!(legacy_incoming.reset_yolo_on_sleep.is_none());
+        assert!(legacy_incoming.shell_timeout_secs.is_none());
+
+        let merged = persisted.merge_ipc(&legacy_incoming);
+        // Updated legacy fields apply cleanly.
+        assert_eq!(merged.confirm_timeout_secs, 35);
+        assert!(merged.screen_capture_enabled);
+        assert_eq!(merged.orca.environment.as_deref(), Some("prod"));
+        // All 6 Phase 2.5 fields remain completely untouched.
+        assert_eq!(merged.per_tool_overrides, persisted.per_tool_overrides);
+        assert!(merged.allow_all_standard_tools);
+        assert!(merged.shell_enabled);
+        assert_eq!(merged.shell_mode, ShellMode::TaintAwareYolo);
+        assert!(!merged.reset_yolo_on_sleep);
+        assert_eq!(merged.shell_timeout_secs, 90);
+        validate_tools(&merged).expect("merged legacy update remains valid");
+
+        // to_ipc() always emits concrete Some(...) values for new UIs.
+        let wire = merged.to_ipc();
+        assert_eq!(
+            wire.per_tool_overrides,
+            Some(BTreeMap::from([
+                ("open_url".to_owned(), ToolPolicyOverrideWire::ReadOnly),
+                ("launch_app".to_owned(), ToolPolicyOverrideWire::Disabled),
+            ]))
+        );
+        assert_eq!(wire.allow_all_standard_tools, Some(true));
+        assert_eq!(wire.shell_enabled, Some(true));
+        assert_eq!(wire.shell_mode, Some(ShellModeWire::TaintAwareYolo));
+        assert_eq!(wire.reset_yolo_on_sleep, Some(false));
+        assert_eq!(wire.shell_timeout_secs, Some(90));
     }
 
     #[test]

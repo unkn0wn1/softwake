@@ -183,6 +183,7 @@ enum S2sControl {
     LocalBargeIn { generation: u64 },
     SendTextTurn { text: String },
     ToolResult { call_id: String, output: String },
+    ToolCancelled { call_id: String, output: String },
     RefreshTools,
     Shutdown,
 }
@@ -344,6 +345,7 @@ fn run_s2s_thread(
             Ok(
                 S2sControl::LocalBargeIn { .. }
                 | S2sControl::ToolResult { .. }
+                | S2sControl::ToolCancelled { .. }
                 | S2sControl::RefreshTools,
             ) => {}
             Err(TryRecvError::Empty) => break,
@@ -370,6 +372,7 @@ fn run_s2s_thread(
             Ok(
                 S2sControl::LocalBargeIn { .. }
                 | S2sControl::ToolResult { .. }
+                | S2sControl::ToolCancelled { .. }
                 | S2sControl::RefreshTools,
             ) => {}
             Err(TryRecvError::Empty) => break,
@@ -499,6 +502,12 @@ fn run_s2s_thread(
                         break 'session;
                     }
                 }
+                Ok(S2sControl::ToolCancelled { call_id, output }) => {
+                    if let Err(err) = session.send_function_call_output_item(&call_id, &output) {
+                        emit(S2sBridgeEvent::Error(err.to_string()));
+                        break 'session;
+                    }
+                }
                 Ok(S2sControl::RefreshTools) => {
                     let refreshed = collect_realtime_tools(cfg.tools_runtime.as_ref());
                     if let Err(err) = session.send_session_update_with_tools(
@@ -563,19 +572,18 @@ fn run_s2s_thread(
                     emit(S2sBridgeEvent::Transcript(text));
                 }
                 VoiceAgentEvent::SpeechStarted => {
-                    let allow_barge = cfg.allow_server_barge_in.load(Ordering::Acquire);
-                    let has_pending_confirm = cfg
-                        .tools_runtime
-                        .as_ref()
-                        .is_some_and(|rt| rt.confirmation_hub().has_pending());
                     if speaking || audio_sink.playback_control().is_playing() {
-                        if !allow_barge {
+                        if !cfg.allow_server_barge_in.load(Ordering::Acquire) {
                             tracing::debug!(
                                 session_id,
                                 "ignoring xAI S2S SpeechStarted during active playback (barge-in disabled)"
                             );
                             continue;
                         }
+                        let has_pending_confirm = cfg
+                            .tools_runtime
+                            .as_ref()
+                            .is_some_and(|rt| rt.confirmation_hub().has_pending());
                         if !has_pending_confirm {
                             cancel_active_tools(&active_tool_cancels, cfg.tools_runtime.as_ref());
                         }
@@ -590,13 +598,6 @@ fn run_s2s_thread(
                             generation: new_gen,
                         });
                     } else {
-                        if allow_barge && !has_pending_confirm && !active_tool_cancels.is_empty() {
-                            tracing::debug!(
-                                session_id,
-                                "cancelling active S2S tool execution on server SpeechStarted barge-in"
-                            );
-                            cancel_active_tools(&active_tool_cancels, cfg.tools_runtime.as_ref());
-                        }
                         resampler.reset();
                     }
                 }
@@ -721,14 +722,19 @@ fn run_s2s_thread(
                                 &worker_cancel,
                                 Some(session_taint),
                             );
-                            if !stop.load(Ordering::Acquire)
-                                && !worker_cancel.is_cancelled()
-                                && !sess_cancel.is_cancelled()
-                            {
-                                let _ = tx.try_send(S2sControl::ToolResult {
-                                    call_id: worker_call_id,
-                                    output: out.content,
-                                });
+                            if !stop.load(Ordering::Acquire) && !sess_cancel.is_cancelled() {
+                                if worker_cancel.is_cancelled() {
+                                    let _ = tx.try_send(S2sControl::ToolCancelled {
+                                        call_id: worker_call_id,
+                                        output: "{\"ok\":false,\"error\":\"cancelled by user\"}"
+                                            .to_owned(),
+                                    });
+                                } else {
+                                    let _ = tx.try_send(S2sControl::ToolResult {
+                                        call_id: worker_call_id,
+                                        output: out.content,
+                                    });
+                                }
                             }
                         });
                     match spawned {

@@ -1556,19 +1556,6 @@ impl SupervisorActor {
                     info.tool_name
                 )));
             }
-
-            let mut next_tools = self.tools_config.clone();
-            next_tools
-                .per_tool_overrides
-                .insert(info.tool_name.clone(), ToolPolicyOverride::ReadOnly);
-            validate_tools(&next_tools).map_err(IpcError::protocol)?;
-            self.persist_user_config(&self.barge_in, &self.phrases, &next_tools)?;
-
-            self.tools_config = next_tools.clone();
-            self.tools_runtime.update_policy(next_tools);
-            self.broadcast(&DaemonEvent::ToolsSettingsChanged {
-                tools: self.tools_config.to_ipc(),
-            });
         }
 
         let resolved = self
@@ -1586,18 +1573,47 @@ impl SupervisorActor {
             let _ = self
                 .audio_tx
                 .send(AudioControl::SetAwaitingConfirmation(false));
-            self.last_detail = Some(if approved {
-                if always_allow {
-                    format!("approved and always-allowed tool call {call_id}")
-                } else {
-                    format!("approved tool call {call_id}")
+        }
+
+        if resolved && approved && always_allow {
+            if let Some(info) = pending.as_ref() {
+                let mut next_tools = self.tools_config.clone();
+                next_tools
+                    .per_tool_overrides
+                    .insert(info.tool_name.clone(), ToolPolicyOverride::ReadOnly);
+                validate_tools(&next_tools).map_err(IpcError::protocol)?;
+
+                self.tools_config = next_tools.clone();
+                self.tools_runtime.update_policy(next_tools);
+                self.broadcast(&DaemonEvent::ToolsSettingsChanged {
+                    tools: self.tools_config.to_ipc(),
+                });
+
+                if let Err(err) =
+                    self.persist_user_config(&self.barge_in, &self.phrases, &self.tools_config)
+                {
+                    tracing::warn!(
+                        tool = %info.tool_name,
+                        error = %err,
+                        "approved tool call but failed to persist always_allow override"
+                    );
+                    self.last_detail = Some(format!(
+                        "approved tool call {call_id} (failed to persist always_allow)"
+                    ));
+                    return Err(err);
                 }
+            }
+            self.last_detail = Some(format!("approved and always-allowed tool call {call_id}"));
+        } else if resolved {
+            self.last_detail = Some(if approved {
+                format!("approved tool call {call_id}")
             } else {
                 format!("denied tool call {call_id}")
             });
         } else {
             self.last_detail = Some(format!("no pending confirmation for {call_id}"));
         }
+
         Ok(self.status(None))
     }
 
