@@ -63,7 +63,11 @@ const toolsAllowAll = document.getElementById("tools-allow-all");
 const toolsPolicyList = document.getElementById("tools-policy-list");
 const toolsScreenCapture = document.getElementById("tools-screen-capture");
 const toolsVisionProvider = document.getElementById("tools-vision-provider");
+const toolsVisionXaiFields = document.getElementById("tools-vision-xai-fields");
 const toolsVisionXaiModel = document.getElementById("tools-vision-xai-model");
+const toolsVisionGeminiFields = document.getElementById("tools-vision-gemini-fields");
+const toolsVisionGeminiModel = document.getElementById("tools-vision-gemini-model");
+const toolsVisionGeminiStatus = document.getElementById("tools-vision-gemini-status");
 const toolsVisionLocalFields = document.getElementById("tools-vision-local-fields");
 const toolsVisionLocalEndpoint = document.getElementById("tools-vision-local-endpoint");
 const toolsVisionLocalModel = document.getElementById("tools-vision-local-model");
@@ -133,7 +137,8 @@ const DEFAULT_TOOLS = {
   confirm_timeout_secs: 20,
   screen_capture_enabled: false,
   vision_provider: "auto",
-  vision_xai_model: "grok-2-vision-latest",
+  vision_xai_model: "grok-2-vision-1212",
+  vision_gemini_model: "gemini-4-neon",
   vision_local_endpoint: null,
   vision_local_model: null,
   orca_enabled: true,
@@ -153,6 +158,7 @@ let phrasesDirty = false;
 let toolsDirty = false;
 let currentMcpServers = [];
 let currentPerToolOverrides = {};
+let currentGeminiConfigured = false;
 const dirtyOverrideTools = new Set();
 let selectedShellMode = "ask";
 let persistedShellMode = "ask";
@@ -385,11 +391,22 @@ function updateShellModeControls() {
   toolsShellTimeoutRow.classList.toggle("is-disabled", !shellOn);
 }
 
+function updateGeminiStatusHint(configured) {
+  if (typeof configured === "boolean") {
+    currentGeminiConfigured = configured;
+  }
+  toolsVisionGeminiStatus.textContent = currentGeminiConfigured
+    ? "GEMINI_API_KEY detected"
+    : "Set GEMINI_API_KEY in your environment";
+}
+
 function updateToolsUiState() {
   const secs = Math.round(Number(toolsConfirmTimeout.value) || DEFAULT_TOOLS.confirm_timeout_secs);
   toolsConfirmTimeoutVal.textContent = `${secs} s`;
   const provider = toolsVisionProvider.value || "auto";
-  toolsVisionLocalFields.hidden = provider === "xai";
+  toolsVisionXaiFields.hidden = !(provider === "auto" || provider === "xai");
+  toolsVisionGeminiFields.hidden = !(provider === "auto" || provider === "gemini");
+  toolsVisionLocalFields.hidden = !(provider === "auto" || provider === "local");
   renderPerToolPolicyRows();
   updateShellModeControls();
 }
@@ -471,7 +488,7 @@ function applyToolsToInputs(tools) {
 
   toolsScreenCapture.checked = Boolean(tools.screen_capture_enabled);
 
-  const provider = ["auto", "xai", "local"].includes(tools.vision_provider)
+  const provider = ["auto", "xai", "gemini", "local"].includes(tools.vision_provider)
     ? tools.vision_provider
     : DEFAULT_TOOLS.vision_provider;
   toolsVisionProvider.value = provider;
@@ -479,6 +496,12 @@ function applyToolsToInputs(tools) {
     typeof tools.vision_xai_model === "string" && tools.vision_xai_model.trim().length > 0
       ? tools.vision_xai_model
       : DEFAULT_TOOLS.vision_xai_model;
+  toolsVisionGeminiModel.value =
+    typeof tools.vision_gemini_model === "string" &&
+    tools.vision_gemini_model.trim().length > 0
+      ? tools.vision_gemini_model
+      : DEFAULT_TOOLS.vision_gemini_model;
+  updateGeminiStatusHint(tools.vision_gemini_configured);
   toolsVisionLocalEndpoint.value =
     typeof tools.vision_local_endpoint === "string" ? tools.vision_local_endpoint : "";
   toolsVisionLocalModel.value =
@@ -517,6 +540,9 @@ function applyToolsToInputs(tools) {
 
 function syncToolsFromDaemon(tools) {
   if (!tools) return;
+  if (typeof tools.vision_gemini_configured === "boolean") {
+    updateGeminiStatusHint(tools.vision_gemini_configured);
+  }
   persistedShellMode = tools.shell_enabled
     ? normalizeShellMode(tools.shell_mode)
     : "ask";
@@ -925,8 +951,23 @@ toolsEnabled.addEventListener("change", markToolsDirty);
 toolsConfirmTimeout.addEventListener("input", markToolsDirty);
 toolsAllowAll.addEventListener("change", markToolsDirty);
 toolsScreenCapture.addEventListener("change", markToolsDirty);
-toolsVisionProvider.addEventListener("change", markToolsDirty);
+toolsVisionProvider.addEventListener("change", () => {
+  const provider = toolsVisionProvider.value;
+  if (provider === "xai") {
+    const currentXai = toolsVisionXaiModel.value.trim();
+    if (currentXai.length === 0 || currentXai.toLowerCase().startsWith("gemini-")) {
+      toolsVisionXaiModel.value = DEFAULT_TOOLS.vision_xai_model;
+    }
+  } else if (provider === "gemini") {
+    const currentGemini = toolsVisionGeminiModel.value.trim();
+    if (currentGemini.length === 0 || currentGemini.toLowerCase().startsWith("grok-")) {
+      toolsVisionGeminiModel.value = DEFAULT_TOOLS.vision_gemini_model;
+    }
+  }
+  markToolsDirty();
+});
 toolsVisionXaiModel.addEventListener("input", markToolsDirty);
+toolsVisionGeminiModel.addEventListener("input", markToolsDirty);
 toolsVisionLocalEndpoint.addEventListener("input", markToolsDirty);
 toolsVisionLocalModel.addEventListener("input", markToolsDirty);
 toolsOrcaEnabled.addEventListener("change", markToolsDirty);
@@ -977,6 +1018,8 @@ async function submitTools() {
   const localModel = toolsVisionLocalModel.value.trim();
   const orcaEnv = toolsOrcaEnv.value.trim();
   const xaiModel = toolsVisionXaiModel.value.trim() || DEFAULT_TOOLS.vision_xai_model;
+  const geminiModel =
+    toolsVisionGeminiModel.value.trim() || DEFAULT_TOOLS.vision_gemini_model;
 
   const sanitizedOverrides = {};
   for (const [toolName, overrideVal] of Object.entries(currentPerToolOverrides)) {
@@ -1004,6 +1047,7 @@ async function submitTools() {
     screen_capture_enabled: toolsScreenCapture.checked,
     vision_provider: toolsVisionProvider.value,
     vision_xai_model: xaiModel,
+    vision_gemini_model: geminiModel,
     vision_local_endpoint: localEndpoint.length > 0 ? localEndpoint : null,
     vision_local_model: localModel.length > 0 ? localModel : null,
     orca_enabled: toolsOrcaEnabled.checked,
@@ -1062,6 +1106,7 @@ btnToolsReset.addEventListener("click", async () => {
   dirtyOverrideTools.clear();
   applyToolsToInputs({
     ...DEFAULT_TOOLS,
+    vision_gemini_configured: currentGeminiConfigured,
     mcp_servers: currentMcpServers,
   });
   await submitTools();

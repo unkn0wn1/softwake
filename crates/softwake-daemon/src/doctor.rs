@@ -17,10 +17,12 @@ use softwake_soul::SoulDir;
 use softwake_tools::{ToolBackendsDiagnostic, probe_tool_backends};
 use softwake_voice::{
     ORT_REQUIRED_VERSION, XaiAuthStatus, current_xai_auth_status, discover_ort_dylib,
-    managed_ort_dylib_path, xai_auth_path,
+    has_gemini_credentials, is_gemini_model_id, is_xai_model_id, managed_ort_dylib_path,
+    xai_auth_path,
 };
 
 use crate::build_stamp;
+use crate::config;
 use crate::setup::{DEFAULT_LLM_URL, check_setup_status, detect_installed_gguf};
 
 /// Options controlling `softwaked doctor`.
@@ -44,6 +46,31 @@ impl DoctorOptions {
             llm_url: DEFAULT_LLM_URL.to_owned(),
         }
     }
+}
+
+/// Concise Screen Vision readiness summary for `softwaked doctor` (never contains secrets).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "VisionDoctorStatus is a flat diagnostic DTO with independent boolean readiness flags"
+)]
+pub struct VisionDoctorStatus {
+    /// Whether `capture_screen` opt-in is enabled in `config.json`.
+    pub screen_capture_enabled: bool,
+    /// Active vision provider (`auto`, `xai`, `gemini`, or `local`).
+    pub provider: String,
+    /// Configured xAI vision model identifier.
+    pub xai_model: String,
+    /// Configured Google Gemini vision model identifier.
+    pub gemini_model: String,
+    /// Whether a local multimodal endpoint is configured.
+    pub local_configured: bool,
+    /// Configured local multimodal model identifier, if any.
+    pub local_model: Option<String>,
+    /// Whether `GEMINI_API_KEY` is configured in the environment.
+    pub gemini_api_key_configured: bool,
+    /// Whether xAI OAuth or `XAI_API_KEY` is configured.
+    pub xai_auth_configured: bool,
 }
 
 /// Summary of `softwaked doctor` checks.
@@ -81,6 +108,8 @@ pub struct DoctorReport {
     pub xai_auth: XaiAuthStatus,
     /// Path where `xai-auth.json` is stored.
     pub xai_auth_path: PathBuf,
+    /// Concise Screen Vision configuration and auth readiness (never contains secrets).
+    pub vision: VisionDoctorStatus,
     /// Resolved tool backends for `media_control` and `capture_screen`.
     pub tool_backends: ToolBackendsDiagnostic,
 }
@@ -123,6 +152,24 @@ pub fn run_doctor(options: &DoctorOptions) -> DoctorReport {
             .join("Qwen2.5-3B-Instruct-Q4_K_M.gguf")
     });
 
+    let xai_auth = current_xai_auth_status();
+    let user_cfg = config::load().unwrap_or_default();
+    let vision = VisionDoctorStatus {
+        screen_capture_enabled: user_cfg.tools.screen_capture_enabled,
+        provider: user_cfg.tools.vision.provider.clone(),
+        xai_model: user_cfg.tools.vision.xai_model.clone(),
+        gemini_model: user_cfg.tools.vision.gemini_model.clone(),
+        local_configured: user_cfg
+            .tools
+            .vision
+            .local_endpoint
+            .as_deref()
+            .is_some_and(|ep| !ep.trim().is_empty()),
+        local_model: user_cfg.tools.vision.local_model.clone(),
+        gemini_api_key_configured: has_gemini_credentials(),
+        xai_auth_configured: xai_auth.is_signed_in(),
+    };
+
     DoctorReport {
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
@@ -138,8 +185,9 @@ pub fn run_doctor(options: &DoctorOptions) -> DoctorReport {
         llm_reachable,
         llm_probe_detail,
         gguf_hint_path,
-        xai_auth: current_xai_auth_status(),
+        xai_auth,
         xai_auth_path: xai_auth_path(),
+        vision,
         tool_backends: probe_tool_backends(),
     }
 }
@@ -317,6 +365,71 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
                 "  INFO  Not signed in (run `softwaked login xai` or set XAI_API_KEY)"
             );
         }
+    }
+
+    let _ = writeln!(out, "\n[Screen Vision]");
+    let v = &report.vision;
+    let provider_norm = v.provider.trim().to_ascii_lowercase();
+    let active_model = match provider_norm.as_str() {
+        "xai" => v.xai_model.clone(),
+        "gemini" => v.gemini_model.clone(),
+        "local" => v
+            .local_model
+            .clone()
+            .unwrap_or_else(|| "local-model".to_owned()),
+        _ => format!("xai={}, gemini={}", v.xai_model, v.gemini_model),
+    };
+    let capture_state = if v.screen_capture_enabled {
+        "enabled"
+    } else {
+        "disabled (opt-in)"
+    };
+    let _ = writeln!(
+        out,
+        "  INFO  capture_screen: {capture_state} | provider: {} | model: {active_model}",
+        v.provider
+    );
+    let _ = writeln!(
+        out,
+        "  {}  xAI auth: {} | GEMINI_API_KEY: {} | local endpoint: {}",
+        if v.xai_auth_configured || v.gemini_api_key_configured || v.local_configured {
+            "OK  "
+        } else {
+            "INFO"
+        },
+        if v.xai_auth_configured {
+            "configured"
+        } else {
+            "not configured"
+        },
+        if v.gemini_api_key_configured {
+            "detected"
+        } else {
+            "not set"
+        },
+        if v.local_configured {
+            "configured"
+        } else {
+            "not set"
+        },
+    );
+    if (provider_norm == "xai" && is_gemini_model_id(&v.xai_model))
+        || (provider_norm == "gemini" && is_xai_model_id(&v.gemini_model))
+    {
+        let _ = writeln!(
+            out,
+            "  WARN  Vision provider `{}` mismatches configured model; update Controls -> Screen vision.",
+            v.provider
+        );
+    } else if provider_norm == "auto"
+        && is_gemini_model_id(&v.xai_model)
+        && !v.gemini_api_key_configured
+    {
+        let _ = writeln!(
+            out,
+            "  WARN  xai_model `{}` is a Gemini model but GEMINI_API_KEY is not set.",
+            v.xai_model
+        );
     }
 
     let _ = writeln!(out, "\n[Tool Backends (media_control & capture_screen)]");
@@ -505,6 +618,8 @@ mod tests {
         assert!(text.contains("WebRTC AEC3"));
         assert!(text.contains("[ONNX Runtime (Smart Turn)]"));
         assert!(text.contains("[xAI OAuth / S2S]"));
+        assert!(text.contains("[Screen Vision]"));
+        assert!(text.contains("GEMINI_API_KEY:"));
         assert!(text.contains("[Tool Backends (media_control & capture_screen)]"));
         assert!(text.contains("--parallel 1 --flash-attn auto"));
         assert!(text.contains("llama-server --list-devices"));

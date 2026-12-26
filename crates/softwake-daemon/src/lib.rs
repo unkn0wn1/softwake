@@ -40,7 +40,9 @@ pub use config::{
     tool_policy_override_from_wire, tool_policy_override_to_wire, tool_tier_to_wire,
     validate_barge_in, validate_phrases, validate_tools,
 };
-pub use doctor::{DoctorOptions, DoctorReport, format_doctor_report, run_doctor};
+pub use doctor::{
+    DoctorOptions, DoctorReport, VisionDoctorStatus, format_doctor_report, run_doctor,
+};
 pub use s2s_bridge::{
     LiveS2sProvider, S2sBridgeEvent, S2sBridgeHandle, S2sProvider, S2sSessionConfig,
 };

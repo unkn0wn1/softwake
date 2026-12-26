@@ -78,10 +78,13 @@ pub use tts::SherpaKokoroTts;
 pub use tts::{KokoroTtsConfig, MockTts, TTS_OUTPUT_SAMPLE_RATE_HZ, TtsEngine, resample_to_16khz};
 pub use turn::{TurnDecision, TurnDetector, VadSilenceConfig, VadSilenceTurnDetector};
 pub use vision::{
-    DEFAULT_VISION_MAX_TOKENS, DEFAULT_XAI_VISION_MODEL, LocalVisionConfig, OpenAiVisionClient,
-    UreqVisionTransport, VISION_CONNECT_TIMEOUT, VISION_READ_TIMEOUT, VisionBackendConfig,
-    VisionHttpResponse, VisionHttpTransport, XaiVisionConfig, build_vision_request_json,
-    has_xai_credentials, parse_vision_response_text,
+    DEFAULT_GEMINI_VISION_MODEL, DEFAULT_VISION_MAX_TOKENS, DEFAULT_XAI_VISION_MODEL,
+    GEMINI_API_BASE, GEMINI_API_KEY_ENV, GeminiVisionConfig, LocalVisionConfig, OpenAiVisionClient,
+    UreqVisionTransport, VISION_CONNECT_TIMEOUT, VISION_READ_TIMEOUT, VisionAuthHeader,
+    VisionBackendConfig, VisionHttpResponse, VisionHttpTransport, XaiVisionConfig,
+    build_gemini_vision_request_json, build_vision_request_json, env_gemini_api_key,
+    has_gemini_credentials, has_xai_credentials, is_gemini_model_id, is_xai_model_id,
+    parse_gemini_vision_response_text, parse_vision_response_text, validate_gemini_model_id,
 };
 pub use xai_oauth::{
     DeviceCodeStart, DevicePoll, UreqXaiTransport, XAI_API_BASE, XAI_OAUTH_CLIENT_ID,

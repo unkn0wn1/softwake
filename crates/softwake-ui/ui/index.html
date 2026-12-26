@@ -276,24 +276,41 @@
           </p>
         </div>
 
-        <div class="field-grid">
-          <label class="field">
-            <span class="label">Vision provider</span>
-            <select id="tools-vision-provider">
-              <option value="auto">Auto (xAI if signed in, else local)</option>
-              <option value="xai">xAI Vision</option>
-              <option value="local">Local multimodal endpoint</option>
-            </select>
-          </label>
+        <label class="field">
+          <span class="label">Vision provider</span>
+          <select id="tools-vision-provider">
+            <option value="auto">Auto</option>
+            <option value="xai">xAI</option>
+            <option value="gemini">Google Gemini</option>
+            <option value="local">Local</option>
+          </select>
+        </label>
+
+        <div id="tools-vision-xai-fields" class="field-stack">
           <label class="field">
             <span class="label">xAI vision model</span>
             <input
               id="tools-vision-xai-model"
               type="text"
               spellcheck="false"
-              placeholder="grok-2-vision-latest"
+              placeholder="grok-2-vision-1212"
             />
           </label>
+        </div>
+
+        <div id="tools-vision-gemini-fields" class="field-stack">
+          <label class="field">
+            <span class="label">Gemini vision model</span>
+            <input
+              id="tools-vision-gemini-model"
+              type="text"
+              spellcheck="false"
+              placeholder="gemini-4-neon"
+            />
+          </label>
+          <p id="tools-vision-gemini-status" class="hint">
+            Set GEMINI_API_KEY in your environment
+          </p>
         </div>
 
         <div id="tools-vision-local-fields" class="field-stack">

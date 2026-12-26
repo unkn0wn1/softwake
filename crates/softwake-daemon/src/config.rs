@@ -25,7 +25,9 @@ use softwake_tools::{
     SHELL_TOOL_NAME, ShellMode, ToolPolicy, ToolPolicyOverride, ToolTier,
 };
 use softwake_voice::{
-    DEFAULT_MAX_TOOL_STEPS, DEFAULT_XAI_VISION_MODEL, MAX_TOOL_STEPS, MIN_TOOL_STEPS,
+    DEFAULT_GEMINI_VISION_MODEL, DEFAULT_MAX_TOOL_STEPS, DEFAULT_XAI_VISION_MODEL, MAX_TOOL_STEPS,
+    MIN_TOOL_STEPS, has_gemini_credentials, is_gemini_model_id, is_xai_model_id,
+    validate_gemini_model_id,
 };
 use softwake_wake::{
     DEFAULT_HIBERNATE_PHRASES, DEFAULT_SLEEP_PHRASES, DEFAULT_WAKE_PHRASES, DefaultPhrases,
@@ -76,6 +78,10 @@ const fn default_true() -> bool {
 
 const fn default_shell_timeout_secs() -> u64 {
     DEFAULT_SHELL_TIMEOUT_SECS
+}
+
+fn default_gemini_vision_model() -> String {
+    DEFAULT_GEMINI_VISION_MODEL.to_owned()
 }
 
 /// Top-level persisted user settings (`config.json`).
@@ -181,10 +187,13 @@ impl Default for PersistedOrcaConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersistedVisionConfig {
-    /// Vision provider selection (`"auto"`, `"xai"`, or `"local"`, default `"auto"`).
+    /// Vision provider selection (`"auto"`, `"xai"`, `"gemini"`, or `"local"`, default `"auto"`).
     pub provider: String,
-    /// xAI Vision model identifier (default `"grok-2-vision-latest"`).
+    /// xAI Vision model identifier (default `"grok-2-vision-1212"`).
     pub xai_model: String,
+    /// Google Gemini Vision model identifier (default `"gemini-4-neon"`).
+    #[serde(default = "default_gemini_vision_model")]
+    pub gemini_model: String,
     /// Optional local OpenAI-compatible multimodal endpoint URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_endpoint: Option<String>,
@@ -202,6 +211,7 @@ impl Default for PersistedVisionConfig {
         Self {
             provider: "auto".to_owned(),
             xai_model: DEFAULT_XAI_VISION_MODEL.to_owned(),
+            gemini_model: default_gemini_vision_model(),
             local_endpoint: None,
             local_model: None,
             max_dimension: DEFAULT_MAX_DIMENSION,
@@ -329,6 +339,8 @@ impl PersistedToolsConfig {
             screen_capture_enabled: self.screen_capture_enabled,
             vision_provider: self.vision.provider.clone(),
             vision_xai_model: self.vision.xai_model.clone(),
+            vision_gemini_model: Some(self.vision.gemini_model.clone()),
+            vision_gemini_configured: Some(has_gemini_credentials()),
             vision_local_endpoint: self.vision.local_endpoint.clone(),
             vision_local_model: self.vision.local_model.clone(),
             orca_enabled: self.orca.enabled,
@@ -361,6 +373,15 @@ impl PersistedToolsConfig {
         } else {
             xai_model.to_owned()
         };
+        if let Some(raw_gemini_model) = incoming.vision_gemini_model.as_deref() {
+            let gemini_model = raw_gemini_model.trim();
+            next.vision.gemini_model = if gemini_model.is_empty() {
+                DEFAULT_GEMINI_VISION_MODEL.to_owned()
+            } else {
+                gemini_model.to_owned()
+            };
+        }
+        // `incoming.vision_gemini_configured` is a daemon-emitted read-only status flag and is ignored on merge.
         next.vision.local_endpoint = trim_nonempty_opt(incoming.vision_local_endpoint.as_deref());
         next.vision.local_model = trim_nonempty_opt(incoming.vision_local_model.as_deref());
 
@@ -671,7 +692,8 @@ pub fn validate_phrases(cfg: &PersistedPhrasesConfig) -> Result<DefaultPhrases, 
 }
 
 /// Validate persisted tools configuration bounds (`confirm_timeout_secs` in `5..=120`,
-/// `max_tool_steps` in `1..=8`, vision provider in `auto|xai|local`, and JPEG/dimension bounds).
+/// `max_tool_steps` in `1..=8`, vision provider in `auto|xai|gemini|local`, safe Gemini model
+/// syntax, cross-provider mismatch rejection, and JPEG/dimension bounds).
 ///
 /// # Errors
 ///
@@ -690,14 +712,28 @@ pub fn validate_tools(cfg: &PersistedToolsConfig) -> Result<(), String> {
         ));
     }
     let provider = cfg.vision.provider.trim().to_ascii_lowercase();
-    if !matches!(provider.as_str(), "auto" | "xai" | "local") {
+    if !matches!(provider.as_str(), "auto" | "xai" | "gemini" | "local") {
         return Err(format!(
-            "tools vision.provider `{}` is invalid (expected auto, xai, or local)",
+            "tools vision.provider `{}` is invalid (expected auto, xai, gemini, or local)",
             cfg.vision.provider
         ));
     }
     if cfg.vision.xai_model.trim().is_empty() {
         return Err("tools vision.xai_model cannot be empty".to_owned());
+    }
+    validate_gemini_model_id(&cfg.vision.gemini_model)
+        .map_err(|err| format!("tools vision.gemini_model invalid: {err}"))?;
+    if provider == "xai" && is_gemini_model_id(&cfg.vision.xai_model) {
+        return Err(format!(
+            "tools vision.provider `xai` cannot use Gemini model `{}`; switch vision.provider to `gemini` (with GEMINI_API_KEY) or use an xAI model such as `{DEFAULT_XAI_VISION_MODEL}`",
+            cfg.vision.xai_model.trim()
+        ));
+    }
+    if provider == "gemini" && is_xai_model_id(&cfg.vision.gemini_model) {
+        return Err(format!(
+            "tools vision.provider `gemini` cannot use xAI model `{}`; switch vision.provider to `xai` or use a Gemini model such as `{DEFAULT_GEMINI_VISION_MODEL}`",
+            cfg.vision.gemini_model.trim()
+        ));
     }
     if !(64..=4096).contains(&cfg.vision.max_dimension) {
         return Err(format!(
@@ -879,7 +915,8 @@ mod tests {
         assert!(!cfg.tools.screen_capture_enabled);
         assert!(cfg.tools.orca.enabled);
         assert_eq!(cfg.tools.vision.provider, "auto");
-        assert_eq!(cfg.tools.vision.xai_model, "grok-2-vision-latest");
+        assert_eq!(cfg.tools.vision.xai_model, "grok-2-vision-1212");
+        assert_eq!(cfg.tools.vision.gemini_model, "gemini-4-neon");
         assert_eq!(cfg.tools.vision.max_dimension, 1280);
         assert_eq!(cfg.tools.vision.jpeg_quality, 80);
         assert!(cfg.tools.per_tool_overrides.is_empty());
@@ -940,7 +977,8 @@ mod tests {
                 }],
                 vision: PersistedVisionConfig {
                     provider: "local".to_owned(),
-                    xai_model: "grok-2-vision-latest".to_owned(),
+                    xai_model: "grok-2-vision-1212".to_owned(),
+                    gemini_model: "gemini-4-neon".to_owned(),
                     local_endpoint: Some("http://127.0.0.1:8080/v1/chat/completions".to_owned()),
                     local_model: Some("qwen2.5-vl".to_owned()),
                     max_dimension: 1024,
@@ -992,6 +1030,82 @@ mod tests {
         assert_eq!(loaded.tools, PersistedToolsConfig::default());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_tools_enforces_gemini_model_syntax_and_provider_mismatch() {
+        let base = PersistedToolsConfig::default();
+
+        // Explicit gemini provider with valid Gemini model passes.
+        let gemini_ok = PersistedToolsConfig {
+            vision: PersistedVisionConfig {
+                provider: "gemini".to_owned(),
+                gemini_model: "gemini-4-neon".to_owned(),
+                ..base.vision.clone()
+            },
+            ..base.clone()
+        };
+        validate_tools(&gemini_ok).expect("gemini provider valid");
+
+        // Auto mode with legacy gemini-* in xai_model stays valid so Auto smart routing can recover it.
+        let auto_legacy_ok = PersistedToolsConfig {
+            vision: PersistedVisionConfig {
+                provider: "auto".to_owned(),
+                xai_model: "gemini-4-neon".to_owned(),
+                ..base.vision.clone()
+            },
+            ..base.clone()
+        };
+        validate_tools(&auto_legacy_ok).expect("auto mode allows legacy gemini in xai_model");
+
+        for bad in [
+            PersistedToolsConfig {
+                vision: PersistedVisionConfig {
+                    gemini_model: String::new(),
+                    ..base.vision.clone()
+                },
+                ..base.clone()
+            },
+            PersistedToolsConfig {
+                vision: PersistedVisionConfig {
+                    gemini_model: "gemini-4-neon/../../evil".to_owned(),
+                    ..base.vision.clone()
+                },
+                ..base.clone()
+            },
+            PersistedToolsConfig {
+                vision: PersistedVisionConfig {
+                    gemini_model: "gemini-4-neon?key=leak".to_owned(),
+                    ..base.vision.clone()
+                },
+                ..base.clone()
+            },
+            PersistedToolsConfig {
+                vision: PersistedVisionConfig {
+                    gemini_model: "gemini..4".to_owned(),
+                    ..base.vision.clone()
+                },
+                ..base.clone()
+            },
+            PersistedToolsConfig {
+                vision: PersistedVisionConfig {
+                    provider: "xai".to_owned(),
+                    xai_model: "gemini-4-neon".to_owned(),
+                    ..base.vision.clone()
+                },
+                ..base.clone()
+            },
+            PersistedToolsConfig {
+                vision: PersistedVisionConfig {
+                    provider: "gemini".to_owned(),
+                    gemini_model: "grok-2-vision-1212".to_owned(),
+                    ..base.vision.clone()
+                },
+                ..base
+            },
+        ] {
+            assert!(validate_tools(&bad).is_err(), "should reject {bad:?}");
+        }
     }
 
     #[test]
@@ -1131,7 +1245,8 @@ mod tests {
             ],
             vision: PersistedVisionConfig {
                 provider: "auto".to_owned(),
-                xai_model: "grok-2-vision-latest".to_owned(),
+                xai_model: "grok-2-vision-1212".to_owned(),
+                gemini_model: "gemini-4-neon".to_owned(),
                 local_endpoint: None,
                 local_model: None,
                 max_dimension: 1024,
@@ -1167,7 +1282,9 @@ mod tests {
             confirm_timeout_secs: 45,
             screen_capture_enabled: true,
             vision_provider: "local".to_owned(),
-            vision_xai_model: "grok-2-vision-latest".to_owned(),
+            vision_xai_model: "grok-2-vision-1212".to_owned(),
+            vision_gemini_model: Some("gemini-2.5-flash".to_owned()),
+            vision_gemini_configured: Some(true),
             vision_local_endpoint: Some("http://127.0.0.1:8080".to_owned()),
             vision_local_model: Some("vl-model".to_owned()),
             orca_enabled: false,
@@ -1207,6 +1324,7 @@ mod tests {
         assert_eq!(merged.vision.max_dimension, 1024);
         assert_eq!(merged.vision.jpeg_quality, 72);
         assert_eq!(merged.vision.provider, "local");
+        assert_eq!(merged.vision.gemini_model, "gemini-2.5-flash");
         assert_eq!(
             merged.vision.local_endpoint.as_deref(),
             Some("http://127.0.0.1:8080")
@@ -1251,6 +1369,10 @@ mod tests {
             enabled: true,
             confirm_timeout_secs: 20,
             screen_capture_enabled: false,
+            vision: PersistedVisionConfig {
+                gemini_model: "gemini-2.5-pro".to_owned(),
+                ..PersistedVisionConfig::default()
+            },
             per_tool_overrides: BTreeMap::from([
                 ("open_url".to_owned(), ToolPolicyOverride::ReadOnly),
                 ("launch_app".to_owned(), ToolPolicyOverride::Disabled),
@@ -1278,6 +1400,8 @@ mod tests {
         }"#;
         let legacy_incoming: ToolsSettings =
             serde_json::from_str(legacy_json).expect("deserialize legacy app.js ToolsSettings");
+        assert!(legacy_incoming.vision_gemini_model.is_none());
+        assert!(legacy_incoming.vision_gemini_configured.is_none());
         assert!(legacy_incoming.per_tool_overrides.is_none());
         assert!(legacy_incoming.allow_all_standard_tools.is_none());
         assert!(legacy_incoming.shell_enabled.is_none());
@@ -1290,7 +1414,8 @@ mod tests {
         assert_eq!(merged.confirm_timeout_secs, 35);
         assert!(merged.screen_capture_enabled);
         assert_eq!(merged.orca.environment.as_deref(), Some("prod"));
-        // All 6 Phase 2.5 fields remain completely untouched.
+        // All 6 Phase 2.5 fields and persisted gemini_model remain completely untouched.
+        assert_eq!(merged.vision.gemini_model, "gemini-2.5-pro");
         assert_eq!(merged.per_tool_overrides, persisted.per_tool_overrides);
         assert!(merged.allow_all_standard_tools);
         assert!(merged.shell_enabled);
@@ -1301,6 +1426,8 @@ mod tests {
 
         // to_ipc() always emits concrete Some(...) values for new UIs.
         let wire = merged.to_ipc();
+        assert_eq!(wire.vision_gemini_model.as_deref(), Some("gemini-2.5-pro"));
+        assert!(wire.vision_gemini_configured.is_some());
         assert_eq!(
             wire.per_tool_overrides,
             Some(BTreeMap::from([
