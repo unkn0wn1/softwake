@@ -30,8 +30,8 @@ use softwake_tools::{
     register_shell_tool,
 };
 use softwake_voice::{
-    CancelToken, LocalVisionConfig, OpenAiVisionClient, ToolDefinition, ToolTurnDispatcher,
-    VisionBackendConfig, XaiVisionConfig,
+    CancelToken, GeminiVisionConfig, LocalVisionConfig, OpenAiVisionClient, ToolDefinition,
+    ToolTurnDispatcher, VisionBackendConfig, XaiVisionConfig,
 };
 
 use crate::config::{PersistedToolsConfig, PersistedVisionConfig, tool_tier_to_wire};
@@ -592,17 +592,14 @@ impl ToolTurnDispatcher for DaemonToolDispatcher {
     }
 }
 
-fn build_vision_analyzer(
-    cfg: &PersistedVisionConfig,
-    override_analyzer: Option<&Arc<dyn VisionAnalyzer>>,
-) -> Arc<dyn VisionAnalyzer> {
-    if let Some(custom) = override_analyzer {
-        return Arc::clone(custom);
-    }
-
+fn vision_backend_config_from_persisted(cfg: &PersistedVisionConfig) -> VisionBackendConfig {
     let xai_cfg = XaiVisionConfig {
         model: cfg.xai_model.clone(),
         ..XaiVisionConfig::default()
+    };
+    let gemini_cfg = GeminiVisionConfig {
+        model: cfg.gemini_model.clone(),
+        ..GeminiVisionConfig::default()
     };
 
     let build_local = || {
@@ -621,8 +618,9 @@ fn build_vision_analyzer(
         LocalVisionConfig::new(endpoint, model)
     };
 
-    let backend_cfg = match cfg.provider.trim().to_ascii_lowercase().as_str() {
+    match cfg.provider.trim().to_ascii_lowercase().as_str() {
         "xai" => VisionBackendConfig::Xai(xai_cfg),
+        "gemini" => VisionBackendConfig::Gemini(gemini_cfg),
         "local" => VisionBackendConfig::Local(build_local()),
         _ => {
             let local_opt = cfg
@@ -641,12 +639,23 @@ fn build_vision_analyzer(
                 });
             VisionBackendConfig::Auto {
                 xai: xai_cfg,
+                gemini: gemini_cfg,
                 local: local_opt,
             }
         }
-    };
+    }
+}
 
-    Arc::new(OpenAiVisionClient::new(backend_cfg))
+fn build_vision_analyzer(
+    cfg: &PersistedVisionConfig,
+    override_analyzer: Option<&Arc<dyn VisionAnalyzer>>,
+) -> Arc<dyn VisionAnalyzer> {
+    if let Some(custom) = override_analyzer {
+        return Arc::clone(custom);
+    }
+    Arc::new(OpenAiVisionClient::new(
+        vision_backend_config_from_persisted(cfg),
+    ))
 }
 
 fn build_registry_with_mcp(
@@ -891,5 +900,61 @@ mod tests {
             assert_eq!(guard.generation, 1);
         }
         assert!(rt.tool_specs().iter().any(|s| s.name == "mcp__srv__ping"));
+    }
+
+    #[test]
+    fn vision_backend_config_wires_xai_gemini_local_and_auto() {
+        use softwake_voice::VisionBackendConfig;
+
+        use super::vision_backend_config_from_persisted;
+        use crate::config::PersistedVisionConfig;
+
+        let gemini_cfg = PersistedVisionConfig {
+            provider: "gemini".to_owned(),
+            gemini_model: "gemini-4-neon".to_owned(),
+            ..PersistedVisionConfig::default()
+        };
+        match vision_backend_config_from_persisted(&gemini_cfg) {
+            VisionBackendConfig::Gemini(g) => assert_eq!(g.model, "gemini-4-neon"),
+            other => panic!("expected Gemini backend, got {other:?}"),
+        }
+
+        let xai_cfg = PersistedVisionConfig {
+            provider: "xai".to_owned(),
+            xai_model: "grok-2-vision-1212".to_owned(),
+            ..PersistedVisionConfig::default()
+        };
+        match vision_backend_config_from_persisted(&xai_cfg) {
+            VisionBackendConfig::Xai(x) => assert_eq!(x.model, "grok-2-vision-1212"),
+            other => panic!("expected Xai backend, got {other:?}"),
+        }
+
+        let local_cfg = PersistedVisionConfig {
+            provider: "local".to_owned(),
+            local_endpoint: Some("http://127.0.0.1:8088".to_owned()),
+            local_model: Some("qwen2.5-vl".to_owned()),
+            ..PersistedVisionConfig::default()
+        };
+        match vision_backend_config_from_persisted(&local_cfg) {
+            VisionBackendConfig::Local(l) => assert_eq!(l.model, "qwen2.5-vl"),
+            other => panic!("expected Local backend, got {other:?}"),
+        }
+
+        let auto_cfg = PersistedVisionConfig {
+            provider: "auto".to_owned(),
+            xai_model: "grok-2-vision-1212".to_owned(),
+            gemini_model: "gemini-2.5-flash".to_owned(),
+            local_endpoint: Some("http://127.0.0.1:8088".to_owned()),
+            local_model: Some("qwen2.5-vl".to_owned()),
+            ..PersistedVisionConfig::default()
+        };
+        match vision_backend_config_from_persisted(&auto_cfg) {
+            VisionBackendConfig::Auto { xai, gemini, local } => {
+                assert_eq!(xai.model, "grok-2-vision-1212");
+                assert_eq!(gemini.model, "gemini-2.5-flash");
+                assert_eq!(local.expect("local").model, "qwen2.5-vl");
+            }
+            other => panic!("expected Auto backend, got {other:?}"),
+        }
     }
 }

@@ -248,7 +248,8 @@ Place or edit `$XDG_CONFIG_HOME/softwake/config.json` (Linux/macOS: `~/.config/s
     ],
     "vision": {
       "provider": "auto",
-      "xai_model": "grok-2-vision-latest",
+      "xai_model": "grok-2-vision-1212",
+      "gemini_model": "gemini-4-neon",
       "local_endpoint": "http://127.0.0.1:8080/v1/chat/completions",
       "local_model": "qwen2.5-vl",
       "max_dimension": 1280,
@@ -261,7 +262,8 @@ Place or edit `$XDG_CONFIG_HOME/softwake/config.json` (Linux/macOS: `~/.config/s
 - **Local vs paired Orca:** Omit `"environment"` (or leave blank in Controls) to target your local `orca` instance; set `"environment": "orca-bots"` to route `orca_bridge` calls to a paired Orca server.
 - **External MCP servers:** Add `stdio` or Streamable `http` servers (such as Skewstone's MCP server) under `tools.mcp_servers`. All discovered tools default to `confirm_required` unless overridden per-tool in `tool_tiers` or `per_tool_overrides`, and secrets/headers stay on disk in `config.json` (never sent to the UI webview).
 - **Testing Screen Vision:** Enable `"Allow on-demand screen capture"` in **Controls -> Screen vision** (or set `"screen_capture_enabled": true` above), wake Softwake, and ask **`"What is this error on my screen?"`**. Confirm via the Mini-Bar banner or by saying `"confirm"`:
-  - With `"provider": "auto"` (or `"xai"`), Softwake uses xAI Vision (`grok-2-vision-latest`) when signed in.
+  - With `"provider": "xai"` (or `"auto"` when signed in to xAI), Softwake uses xAI Vision (`grok-2-vision-1212`).
+  - With `"provider": "gemini"` (or `"auto"` when `GEMINI_API_KEY` is set without xAI credentials), Softwake calls the native Google Gemini API (`gemini-4-neon`) via the `x-goog-api-key` header (never in URL query parameters) and filters out `thought` parts before speaking.
   - With `"provider": "local"` (or `"auto"` when offline, e.g. on `spencenb`), Softwake sends the downscaled JPEG frame to `vision.local_endpoint` (`llama-server` / Ollama multimodal model such as `qwen2.5-vl`).
 
 ---

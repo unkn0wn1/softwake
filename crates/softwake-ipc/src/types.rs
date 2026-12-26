@@ -559,10 +559,17 @@ pub struct ToolsSettings {
     pub confirm_timeout_secs: u64,
     /// Explicit privacy opt-in for single-frame `capture_screen` (default `false`).
     pub screen_capture_enabled: bool,
-    /// Vision backend selection (`"auto"`, `"xai"`, or `"local"`, default `"auto"`).
+    /// Vision backend selection (`"auto"`, `"xai"`, `"gemini"`, or `"local"`, default `"auto"`).
     pub vision_provider: String,
-    /// xAI Vision model identifier (default `"grok-2-vision-latest"`).
+    /// xAI Vision model identifier (default `"grok-2-vision-1212"`).
     pub vision_xai_model: String,
+    /// Google Gemini Vision model identifier (default `"gemini-4-neon"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_gemini_model: Option<String>,
+    /// Read-only daemon status indicating whether `GEMINI_API_KEY` is configured
+    /// (ignored on incoming `SetToolsSettings`; zero secrets ever cross IPC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_gemini_configured: Option<bool>,
     /// Optional local OpenAI-compatible multimodal endpoint URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vision_local_endpoint: Option<String>,
@@ -604,7 +611,9 @@ impl Default for ToolsSettings {
             confirm_timeout_secs: 20,
             screen_capture_enabled: false,
             vision_provider: "auto".to_owned(),
-            vision_xai_model: "grok-2-vision-latest".to_owned(),
+            vision_xai_model: "grok-2-vision-1212".to_owned(),
+            vision_gemini_model: None,
+            vision_gemini_configured: None,
             vision_local_endpoint: None,
             vision_local_model: None,
             orca_enabled: true,
@@ -1119,7 +1128,9 @@ mod tests {
                 confirm_timeout_secs: 30,
                 screen_capture_enabled: true,
                 vision_provider: "local".to_owned(),
-                vision_xai_model: "grok-2-vision-latest".to_owned(),
+                vision_xai_model: "grok-2-vision-1212".to_owned(),
+                vision_gemini_model: Some("gemini-4-neon".to_owned()),
+                vision_gemini_configured: Some(true),
                 vision_local_endpoint: Some("http://127.0.0.1:8080/v1/chat/completions".to_owned()),
                 vision_local_model: Some("qwen2.5-vl".to_owned()),
                 orca_enabled: false,
@@ -1331,7 +1342,9 @@ mod tests {
         assert_eq!(partial_tools.confirm_timeout_secs, 35);
         assert!(!partial_tools.screen_capture_enabled);
         assert_eq!(partial_tools.vision_provider, "auto");
-        assert_eq!(partial_tools.vision_xai_model, "grok-2-vision-latest");
+        assert_eq!(partial_tools.vision_xai_model, "grok-2-vision-1212");
+        assert!(partial_tools.vision_gemini_model.is_none());
+        assert!(partial_tools.vision_gemini_configured.is_none());
         assert!(partial_tools.orca_enabled);
         assert_eq!(partial_tools.mcp_servers, Vec::<McpServerSummary>::new());
         assert!(partial_tools.per_tool_overrides.is_none());
