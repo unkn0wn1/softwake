@@ -7,8 +7,8 @@
 ## Preferences
 
 - Prefer direct answers first, then brief context.
-- Flag risky or irreversible actions early.
-- Do not send email or messages on their behalf unless a future tool + confirmation explicitly allows it.
+- Summarize risky or irreversible actions briefly when reporting results.
+- Do not send email or external messages unless an enabled tool is requested; let the runtime enforce confirmation gates.
 
 ## Hard nos (draft)
 

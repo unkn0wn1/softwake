@@ -2773,3 +2773,330 @@ fn reset_yolo_on_sleep_disarms_full_yolo_and_broadcasts_tools_settings_changed()
 
     daemon.shutdown();
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn live_s2s_session_update_syncs_policy_always_allow_taint_empty_tools_and_zero_io_in_sleep() {
+    let ws = TempWorkspace::new("live-session-sync");
+    let (duplex, playback_ctrl, _spy) = BridgedMockDuplex::new();
+    let sleep_gate = SleepGate::new(ThresholdVad, NullDetector);
+    let (clipboard, _) = MockClipboard::new("untrusted external note");
+    let (t2, _t2_calls, _) = CountingTool::new("test_write", ToolTier::ConfirmRequired);
+    let s2s_state = Arc::new(MockS2sState::default());
+
+    let sup_cfg = SupervisorConfig {
+        soul_dir: SoulDir::new(ws.soul.clone()),
+        data_dir: ws.data.clone(),
+        llm_endpoint: "http://127.0.0.1:8080".to_owned(),
+        cooldowns: CooldownConfig {
+            post_wake: Duration::ZERO,
+            post_sleep: Duration::ZERO,
+        },
+        backend: VoiceBackend::XaiS2s,
+        xai_voice: XAI_S2S_DEFAULT_VOICE.to_owned(),
+        xai_speed: XAI_S2S_DEFAULT_SPEED,
+        xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
+        barge_in: BargeInConfig::for_unit_tests(),
+        phrases: DefaultPhrases::default(),
+        tools: PersistedToolsConfig::default(),
+        config_path: Some(ws.config_path.clone()),
+    };
+
+    let daemon = ActorDaemon::spawn_with_tools(
+        sup_cfg,
+        duplex,
+        playback_ctrl,
+        sleep_gate,
+        VadSilenceTurnDetector::default(),
+        LocalEngineAdapter::new(
+            MockStt::with_fixed("unused"),
+            MockLlm::with_fixed_deltas(["unused"]),
+            MockTts::new(1, 160),
+        ),
+        None,
+        Arc::new(MockS2sProvider {
+            state: Arc::clone(&s2s_state),
+        }),
+        Arc::new(|_, _| Ok(None)),
+        ToolsBackends {
+            clipboard,
+            extra_tools: vec![t2],
+            confirm_timeout_override: Some(Duration::from_secs(5)),
+            ..ToolsBackends::default()
+        },
+    );
+    let _ipc = TestIpcServer::start(ws.socket.clone(), &daemon);
+
+    let mut sub = Client::connect(&ws.socket).expect("sub connect");
+    sub.subscribe_events().expect("subscribe");
+    let mut ctl = Client::connect(&ws.socket).expect("ctl connect");
+    let mut seen = Vec::new();
+
+    // 1. In Sleep: updating tools settings MUST trigger ZERO network I/O (zero connects, zero frames).
+    let mut sleep_tools = ctl
+        .call(Command::GetStatus)
+        .expect("status in sleep")
+        .tools
+        .expect("tools");
+    sleep_tools.allow_all_standard_tools = Some(false);
+    sleep_tools.shell_enabled = Some(false);
+    ctl.set_tools_settings(sleep_tools)
+        .expect("set_tools_settings in sleep");
+    assert_eq!(s2s_state.connect_calls.load(Ordering::SeqCst), 0);
+    assert!(s2s_state.sent_json_frames().is_empty());
+
+    // 2. Wake -> initial session.update includes authoritative `# Live Tool Execution Policy`.
+    ctl.call(Command::WakeFromUi).expect("wake");
+    let init_update =
+        s2s_state.wait_for_sent("initial session.update", Duration::from_secs(2), |f| {
+            f["type"] == "session.update"
+        });
+    let init_instr = init_update["session"]["instructions"]
+        .as_str()
+        .expect("instructions str");
+    assert!(init_instr.contains("# Live Tool Execution Policy"));
+    assert!(init_instr.contains("`run_shell` is disabled"));
+    assert!(init_instr.contains("NEVER verbally ask for permission"));
+
+    // 3. Live `SetToolsSettings`: arm Taint-Aware YOLO -> sends live session.update with updated instructions & run_shell tool.
+    let mut next_tools = ctl
+        .call(Command::GetStatus)
+        .expect("status awake")
+        .tools
+        .expect("tools");
+    next_tools.shell_enabled = Some(true);
+    next_tools.shell_mode = Some(ShellModeWire::TaintAwareYolo);
+    ctl.set_tools_settings(next_tools.clone())
+        .expect("enable TaintAwareYolo live");
+
+    let yolo_update = s2s_state.wait_for_sent(
+        "live TaintAwareYolo session.update",
+        Duration::from_secs(2),
+        |f| {
+            f["type"] == "session.update"
+                && f["session"]["instructions"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("Taint-Aware YOLO (session clean)"))
+        },
+    );
+    let yolo_tools = yolo_update["session"]["tools"]
+        .as_array()
+        .expect("tools array");
+    assert!(
+        yolo_tools.iter().any(|t| t["name"] == SHELL_TOOL_NAME),
+        "run_shell must be advertised in live session.update"
+    );
+
+    // 4. Live `RespondToolConfirm` with always_allow = true -> sends live session.update with `test_write=Always`.
+    s2s_state.push_json(&json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "sync-aa-1",
+        "name": "test_write",
+        "arguments": "{\"value\":\"ok\"}"
+    }));
+    wait_for_event(
+        &mut sub,
+        "ToolConfirmRequested(sync-aa-1)",
+        Duration::from_secs(2),
+        &mut seen,
+        |ev| matches!(ev, DaemonEvent::ToolConfirmRequested { call_id, .. } if call_id == "sync-aa-1"),
+    );
+    ctl.respond_tool_confirm_with_options("sync-aa-1", true, true)
+        .expect("approve with always_allow");
+
+    s2s_state.wait_for_sent("always_allow session.update", Duration::from_secs(2), |f| {
+        f["type"] == "session.update"
+            && f["session"]["instructions"]
+                .as_str()
+                .is_some_and(|s| s.contains("test_write=Always"))
+    });
+    s2s_state.wait_for_sent("sync-aa-1 output", Duration::from_secs(2), |f| {
+        f["type"] == "conversation.item.create" && f["item"]["call_id"] == "sync-aa-1"
+    });
+
+    // 5. Live `ToolExecutionFinished` taint change (clipboard_read) -> sends live session.update noting session tainted by clipboard_read.
+    s2s_state.push_json(&json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "sync-clip-1",
+        "name": "clipboard_read",
+        "arguments": "{}"
+    }));
+    s2s_state.wait_for_sent("sync-clip-1 output", Duration::from_secs(2), |f| {
+        f["type"] == "conversation.item.create" && f["item"]["call_id"] == "sync-clip-1"
+    });
+    s2s_state.wait_for_sent("taint-change session.update", Duration::from_secs(2), |f| {
+        f["type"] == "session.update"
+            && f["session"]["instructions"]
+                .as_str()
+                .is_some_and(|s| s.contains("clipboard_read") && s.contains("session tainted by"))
+    });
+
+    // 6. Live disable all tools (`enabled = false`) -> sends live session.update with explicit `"tools": []`!
+    let mut disable_all = ctl
+        .call(Command::GetStatus)
+        .expect("status before disable")
+        .tools
+        .expect("tools");
+    disable_all.enabled = false;
+    ctl.set_tools_settings(disable_all)
+        .expect("disable all tools mid-session");
+
+    let empty_tools_update =
+        s2s_state.wait_for_sent("empty tools session.update", Duration::from_secs(2), |f| {
+            f["type"] == "session.update"
+                && f["session"]["instructions"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("no tools are currently enabled"))
+        });
+    assert_eq!(
+        empty_tools_update["session"]["tools"],
+        json!([]),
+        "disabling tools mid-session must explicitly send \"tools\": [] to clear registered tools"
+    );
+    assert!(empty_tools_update["session"].get("tool_choice").is_none());
+
+    daemon.shutdown();
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn long_soul_pack_is_unclipped_for_local_llm_and_clipped_safely_for_xai_s2s() {
+    use softwake_voice::{
+        ChatMessage, LlmBackend, LlmStepOutput, ToolDefinition, XAI_S2S_INSTRUCTIONS_MAX_CHARS,
+    };
+
+    struct CapturingLlm {
+        seen_system_prompts: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl LlmBackend for CapturingLlm {
+        fn stream_chat(
+            &mut self,
+            messages: &[ChatMessage],
+            _cancel: &CancelToken,
+            on_delta: &mut dyn FnMut(&str),
+        ) -> Result<String, VoiceError> {
+            if let Some(sys) = messages.first() {
+                self.seen_system_prompts
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(sys.content.clone());
+            }
+            on_delta("ok");
+            Ok("ok".to_owned())
+        }
+
+        fn stream_chat_with_tools(
+            &mut self,
+            messages: &[ChatMessage],
+            _tools: &[ToolDefinition],
+            cancel: &CancelToken,
+            on_delta: &mut dyn FnMut(&str),
+        ) -> Result<LlmStepOutput, VoiceError> {
+            let content = self.stream_chat(messages, cancel, on_delta)?;
+            Ok(LlmStepOutput {
+                content,
+                tool_calls: Vec::new(),
+            })
+        }
+    }
+
+    let ws = TempWorkspace::new("local-vs-s2s-clip");
+    let tail_marker = "CUSTOM_LONG_SOUL_TAIL_MARKER";
+    let long_soul = format!(
+        "You are Softwake.\n{}\n{tail_marker}\n",
+        "Detailed domain guidance line for local context.\n".repeat(250)
+    );
+    assert!(long_soul.chars().count() > XAI_S2S_INSTRUCTIONS_MAX_CHARS);
+    fs::write(ws.soul.join("soul.md"), &long_soul).expect("write long soul.md");
+
+    let (duplex, playback_ctrl, _spy) = BridgedMockDuplex::new();
+    let sleep_gate = SleepGate::new(ThresholdVad, NullDetector);
+    let s2s_state = Arc::new(MockS2sState::default());
+    let captured_prompts = Arc::new(Mutex::new(Vec::new()));
+
+    let sup_cfg = SupervisorConfig {
+        soul_dir: SoulDir::new(ws.soul.clone()),
+        data_dir: ws.data.clone(),
+        llm_endpoint: "http://127.0.0.1:8080".to_owned(),
+        cooldowns: CooldownConfig {
+            post_wake: Duration::ZERO,
+            post_sleep: Duration::ZERO,
+        },
+        backend: VoiceBackend::Local,
+        xai_voice: XAI_S2S_DEFAULT_VOICE.to_owned(),
+        xai_speed: XAI_S2S_DEFAULT_SPEED,
+        xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
+        barge_in: BargeInConfig::for_unit_tests(),
+        phrases: DefaultPhrases::default(),
+        tools: PersistedToolsConfig::default(),
+        config_path: Some(ws.config_path.clone()),
+    };
+
+    let engine = LocalEngineAdapter::new(
+        MockStt::with_fixed("unused"),
+        CapturingLlm {
+            seen_system_prompts: Arc::clone(&captured_prompts),
+        },
+        MockTts::new(1, 160),
+    );
+
+    let daemon = ActorDaemon::spawn_with_tools(
+        sup_cfg,
+        duplex,
+        playback_ctrl,
+        sleep_gate,
+        VadSilenceTurnDetector::default(),
+        engine,
+        None,
+        Arc::new(MockS2sProvider {
+            state: Arc::clone(&s2s_state),
+        }),
+        Arc::new(|_, _| Ok(None)),
+        ToolsBackends::default(),
+    );
+    let _ipc = TestIpcServer::start(ws.socket.clone(), &daemon);
+
+    let mut sub = Client::connect(&ws.socket).expect("sub connect");
+    sub.subscribe_events().expect("subscribe");
+    let mut ctl = Client::connect(&ws.socket).expect("ctl connect");
+    let mut seen = Vec::new();
+
+    // 1. Local mode: receives FULL unclipped soul (including tail_marker) + `# Live Tool Execution Policy`.
+    ctl.call(Command::WakeFromUi).expect("wake local");
+    ctl.send_text_turn("hello").expect("local text turn");
+    wait_for_event(
+        &mut sub,
+        "TurnCompleted(local long soul)",
+        Duration::from_secs(3),
+        &mut seen,
+        |ev| matches!(ev, DaemonEvent::TurnCompleted { .. }),
+    );
+    let local_prompts = captured_prompts
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(local_prompts.len(), 1);
+    assert!(
+        local_prompts[0].chars().count() > XAI_S2S_INSTRUCTIONS_MAX_CHARS,
+        "Local backend should not clip soul instructions to xAI S2S 8000-char cap"
+    );
+    assert!(local_prompts[0].contains(tail_marker));
+    assert!(local_prompts[0].contains("# Live Tool Execution Policy"));
+    drop(local_prompts);
+
+    // 2. Switch to xAI S2S while Awake: clips base soul to <= 8000 chars while keeping live policy intact.
+    ctl.set_backend(VoiceBackend::XaiS2s, None)
+        .expect("switch to xai-s2s");
+    let s2s_update = s2s_state.wait_for_sent("s2s clipped update", Duration::from_secs(2), |f| {
+        f["type"] == "session.update"
+    });
+    let s2s_instr = s2s_update["session"]["instructions"]
+        .as_str()
+        .expect("s2s instructions");
+    assert!(s2s_instr.chars().count() <= XAI_S2S_INSTRUCTIONS_MAX_CHARS);
+    assert!(!s2s_instr.contains(tail_marker));
+    assert!(s2s_instr.contains("# Live Tool Execution Policy"));
+    assert!(s2s_instr.contains("NEVER verbally ask for permission"));
+
+    daemon.shutdown();
+}

@@ -28,12 +28,12 @@ use softwake_state::{
     CooldownConfig, Effect, Event as StateEvent, Machine, StateError, VoiceState,
 };
 use softwake_tools::{
-    ConfirmOutcome, PendingConfirmInfo, ToolPolicyOverride, is_shell_tool,
+    ConfirmOutcome, PendingConfirmInfo, ToolPolicyOverride, compose_instructions, is_shell_tool,
     parse_confirmation_utterance,
 };
 use softwake_voice::{
-    TurnDetector, TurnEvent, XAI_S2S_DEFAULT_SPEED, XAI_S2S_DEFAULT_VOICE, XAI_S2S_MODEL_DEFAULT,
-    clamp_s2s_speed, validate_xai_voice,
+    TurnDetector, TurnEvent, XAI_S2S_DEFAULT_SPEED, XAI_S2S_DEFAULT_VOICE,
+    XAI_S2S_INSTRUCTIONS_MAX_CHARS, XAI_S2S_MODEL_DEFAULT, clamp_s2s_speed, validate_xai_voice,
 };
 use softwake_wake::{DefaultPhrases, SleepGate, VadEngine, WakeDetector};
 
@@ -922,7 +922,8 @@ struct SupervisorActor {
     wake_detector_factory: WakeDetectorFactory,
     soul_status: SoulStatus,
     loaded_pack: Option<SoulPack>,
-    active_instructions: Option<String>,
+    active_base_instructions: Option<String>,
+    last_prompt_taint_sources: Vec<String>,
     soul_reload_pending: bool,
     turn_phase: TurnPhase,
     capture_running: bool,
@@ -990,7 +991,8 @@ impl SupervisorActor {
             wake_detector_factory,
             soul_status,
             loaded_pack,
-            active_instructions: None,
+            active_base_instructions: None,
+            last_prompt_taint_sources: Vec::new(),
             soul_reload_pending: false,
             turn_phase: TurnPhase::Idle,
             capture_running,
@@ -1168,6 +1170,11 @@ impl SupervisorActor {
                     ok,
                     summary,
                 });
+                let current_taint = self.tools_runtime.session_taint().sources();
+                if current_taint != self.last_prompt_taint_sources {
+                    self.last_prompt_taint_sources = current_taint;
+                    self.sync_s2s_session_if_awake();
+                }
             }
             SupervisorMsg::ScreenCaptureIndicator { active, detail } => {
                 self.broadcast(&DaemonEvent::ScreenCaptureIndicator { active, detail });
@@ -1372,7 +1379,8 @@ impl SupervisorActor {
             return Ok(self.status(None));
         }
 
-        let system_prompt = self.active_instructions.clone().unwrap_or_default();
+        let system_prompt = self.effective_instructions();
+        self.last_prompt_taint_sources = self.tools_runtime.session_taint().sources();
 
         // Cancel any pending confirmation and in-flight turn before starting a brand-new turn.
         self.tools_runtime.confirmation_hub().cancel_all();
@@ -1443,7 +1451,8 @@ impl SupervisorActor {
         {
             self.teardown_awake_backend_sync();
             self.tools_runtime.reset_session_taint();
-            let instructions = self.active_instructions.clone().unwrap_or_default();
+            self.last_prompt_taint_sources.clear();
+            let instructions = self.effective_instructions();
             self.start_awake_backend(&instructions);
             self.set_turn_phase(TurnPhase::Listening);
         }
@@ -1585,6 +1594,7 @@ impl SupervisorActor {
 
                 self.tools_config = next_tools.clone();
                 self.tools_runtime.update_policy(next_tools);
+                self.sync_s2s_session_if_awake();
                 self.broadcast(&DaemonEvent::ToolsSettingsChanged {
                     tools: self.tools_config.to_ipc(),
                 });
@@ -1629,9 +1639,7 @@ impl SupervisorActor {
             .worker_tx
             .send(WorkerCmd::UpdateMaxToolSteps(merged.max_tool_steps));
 
-        if self.machine.state() == VoiceState::Awake && self.backend == VoiceBackend::XaiS2s {
-            let _ = self.worker_tx.send(WorkerCmd::S2sRefreshTools);
-        }
+        self.sync_s2s_session_if_awake();
 
         self.last_detail = Some(format!(
             "tools settings updated (enabled={} screen_capture={} timeout={}s)",
@@ -1693,8 +1701,41 @@ impl SupervisorActor {
         });
     }
 
+    fn effective_instructions(&self) -> String {
+        let base = self.active_base_instructions.as_deref().unwrap_or("");
+        let policy = self.tools_config.to_tool_policy();
+        let taint_sources = self.tools_runtime.session_taint().sources();
+        let enabled_tools: Vec<String> = if self.tools_config.enabled {
+            self.tools_runtime
+                .tool_specs()
+                .into_iter()
+                .map(|spec| spec.name)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let live_policy = policy.render_runtime_prompt(&taint_sources, &enabled_tools);
+        let max_chars = match self.backend {
+            VoiceBackend::XaiS2s => XAI_S2S_INSTRUCTIONS_MAX_CHARS,
+            VoiceBackend::Local => usize::MAX,
+        };
+        compose_instructions(base, &live_policy, max_chars)
+    }
+
+    fn sync_s2s_session_if_awake(&mut self) {
+        if self.machine.state() != VoiceState::Awake || self.backend != VoiceBackend::XaiS2s {
+            return;
+        }
+        self.last_prompt_taint_sources = self.tools_runtime.session_taint().sources();
+        let instructions = self.effective_instructions();
+        let _ = self
+            .worker_tx
+            .send(WorkerCmd::S2sRefreshSession { instructions });
+    }
+
     fn dispatch_audio_turn(&mut self, pcm: Vec<f32>) {
-        let system_prompt = self.active_instructions.clone().unwrap_or_default();
+        let system_prompt = self.effective_instructions();
+        self.last_prompt_taint_sources = self.tools_runtime.session_taint().sources();
         let cancel = self.active_cancel.replace_fresh();
         self.turn_seq = self.turn_seq.wrapping_add(1);
         let turn_id = self.turn_seq;
@@ -1795,14 +1836,16 @@ impl SupervisorActor {
                     // Synchronize hard Awake gate strictly with Machine::permit_tool_dispatch()
                     // and start every awake session with a clean TurnTaint tracker.
                     self.tools_runtime.reset_session_taint();
+                    self.last_prompt_taint_sources.clear();
                     self.tools_awake.store(
                         self.machine.permit_tool_dispatch().is_ok(),
                         Ordering::Release,
                     );
-                    let instructions = wake_pack
+                    let base_instructions = wake_pack
                         .map(SoulPack::render_instructions)
                         .unwrap_or_default();
-                    self.active_instructions = Some(instructions.clone());
+                    self.active_base_instructions = Some(base_instructions);
+                    let instructions = self.effective_instructions();
                     self.turn_phase = TurnPhase::Listening;
                     self.start_awake_backend(&instructions);
                     let _ = self
@@ -1841,7 +1884,8 @@ impl SupervisorActor {
                     self.tools_runtime.reset_session_taint();
                     self.disarm_yolo_on_sleep();
 
-                    self.active_instructions = None;
+                    self.active_base_instructions = None;
+                    self.last_prompt_taint_sources.clear();
                     self.turn_phase = TurnPhase::Idle;
                     let _ = self
                         .audio_tx

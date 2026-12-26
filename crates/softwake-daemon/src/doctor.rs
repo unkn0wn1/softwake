@@ -351,18 +351,20 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
         }
     }
     for probe in &tb.capture_backends {
-        match &probe.path {
-            Some(path) => {
-                let _ = writeln!(
-                    out,
-                    "  OK    [screen]  {} -> {}",
-                    probe.label,
-                    path.display()
-                );
-            }
-            None => {
-                let _ = writeln!(out, "  MISS  [screen]  {} (not found)", probe.label);
-            }
+        if let Some(path) = &probe.path {
+            let _ = writeln!(
+                out,
+                "  OK    [screen]  {} -> {}",
+                probe.label,
+                path.display()
+            );
+        } else {
+            let reason = if probe.binary == "xdg-desktop-portal" {
+                "session D-Bus unavailable"
+            } else {
+                "not found"
+            };
+            let _ = writeln!(out, "  MISS  [screen]  {} ({reason})", probe.label);
         }
     }
     for warning in &tb.warnings {

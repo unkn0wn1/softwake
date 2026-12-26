@@ -68,8 +68,11 @@ pub enum WorkerCmd {
         /// User message text.
         text: String,
     },
-    /// Refresh tool definitions on an active S2S session after live settings updates.
-    S2sRefreshTools,
+    /// Refresh instructions and tool definitions on an active S2S session after live policy/taint updates.
+    S2sRefreshSession {
+        /// Composed soul + live tool execution policy instructions.
+        instructions: String,
+    },
     /// Update `max_tool_steps` on the local conversation engine.
     UpdateMaxToolSteps(usize),
     /// Synchronously clear history and tear down active stream / S2S thread / managed `llama-server`.
@@ -525,9 +528,9 @@ pub fn spawn_worker<E: DaemonConversationEngine>(
                             handle.send_text_turn(text);
                         }
                     }
-                    WorkerCmd::S2sRefreshTools => {
+                    WorkerCmd::S2sRefreshSession { instructions } => {
                         if let Some(handle) = &active_s2s {
-                            handle.refresh_tools();
+                            handle.refresh_session(instructions);
                         }
                     }
                     WorkerCmd::UpdateMaxToolSteps(steps) => {

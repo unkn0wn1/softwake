@@ -14,9 +14,9 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use softwake_audio::{SAMPLE_RATE_HZ, StreamingResampler};
@@ -184,7 +184,7 @@ enum S2sControl {
     SendTextTurn { text: String },
     ToolResult { call_id: String, output: String },
     ToolCancelled { call_id: String, output: String },
-    RefreshTools,
+    RefreshSession,
     Shutdown,
 }
 
@@ -192,6 +192,7 @@ enum S2sControl {
 pub struct S2sBridgeHandle {
     ctrl_tx: SyncSender<S2sControl>,
     shutdown_flag: Arc<AtomicBool>,
+    pending_refresh: Arc<Mutex<Option<String>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -213,6 +214,8 @@ impl S2sBridgeHandle {
         let tool_ctrl_tx = ctrl_tx.clone();
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown_flag);
+        let pending_refresh = Arc::new(Mutex::new(None));
+        let thread_refresh = Arc::clone(&pending_refresh);
         let thread = thread::Builder::new()
             .name("softwaked-xai-s2s".to_owned())
             .spawn(move || {
@@ -223,6 +226,7 @@ impl S2sBridgeHandle {
                     &ctrl_rx,
                     &tool_ctrl_tx,
                     &thread_shutdown,
+                    &thread_refresh,
                     audio_sink,
                     &supervisor_tx,
                 );
@@ -231,6 +235,7 @@ impl S2sBridgeHandle {
         Self {
             ctrl_tx,
             shutdown_flag,
+            pending_refresh,
             thread: Some(thread),
         }
     }
@@ -247,9 +252,17 @@ impl S2sBridgeHandle {
         let _ = self.ctrl_tx.try_send(S2sControl::SendTextTurn { text });
     }
 
-    /// Re-send `session.update` with refreshed tool definitions after live settings changes.
-    pub fn refresh_tools(&self) {
-        let _ = self.ctrl_tx.try_send(S2sControl::RefreshTools);
+    /// Re-send `session.update` with refreshed instructions and tool definitions after live policy/taint changes.
+    ///
+    /// Stores the latest instructions in a coalescing slot before signalling the
+    /// control channel so policy/taint updates are never dropped even if the bounded
+    /// control channel is temporarily full.
+    pub fn refresh_session(&self, instructions: String) {
+        *self
+            .pending_refresh
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(instructions);
+        let _ = self.ctrl_tx.try_send(S2sControl::RefreshSession);
     }
 
     /// Synchronously send `response.cancel`, close the WebSocket, cancel and join
@@ -317,6 +330,10 @@ fn join_tool_threads(
     }
 }
 
+fn take_pending_refresh(slot: &Mutex<Option<String>>) -> Option<String> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn run_s2s_thread(
     provider: &dyn S2sProvider,
@@ -325,6 +342,7 @@ fn run_s2s_thread(
     ctrl_rx: &Receiver<S2sControl>,
     tool_ctrl_tx: &SyncSender<S2sControl>,
     shutdown_flag: &Arc<AtomicBool>,
+    pending_refresh: &Arc<Mutex<Option<String>>>,
     mut audio_sink: PlaybackAudioSink,
     supervisor_tx: &SyncSender<SupervisorMsg>,
 ) {
@@ -337,19 +355,23 @@ fn run_s2s_thread(
     if shutdown_flag.load(Ordering::Acquire) {
         return;
     }
+    let mut current_instructions = cfg.instructions.clone();
     let mut queued_text_turns: Vec<String> = Vec::new();
     loop {
         match ctrl_rx.try_recv() {
             Ok(S2sControl::Shutdown) | Err(TryRecvError::Disconnected) => return,
             Ok(S2sControl::SendTextTurn { text }) => queued_text_turns.push(text),
             Ok(
-                S2sControl::LocalBargeIn { .. }
+                S2sControl::RefreshSession
+                | S2sControl::LocalBargeIn { .. }
                 | S2sControl::ToolResult { .. }
-                | S2sControl::ToolCancelled { .. }
-                | S2sControl::RefreshTools,
+                | S2sControl::ToolCancelled { .. },
             ) => {}
             Err(TryRecvError::Empty) => break,
         }
+    }
+    if let Some(latest) = take_pending_refresh(pending_refresh) {
+        current_instructions = latest;
     }
 
     let bearer = match provider.resolve_bearer() {
@@ -370,13 +392,16 @@ fn run_s2s_thread(
             Ok(S2sControl::Shutdown) | Err(TryRecvError::Disconnected) => return,
             Ok(S2sControl::SendTextTurn { text }) => queued_text_turns.push(text),
             Ok(
-                S2sControl::LocalBargeIn { .. }
+                S2sControl::RefreshSession
+                | S2sControl::LocalBargeIn { .. }
                 | S2sControl::ToolResult { .. }
-                | S2sControl::ToolCancelled { .. }
-                | S2sControl::RefreshTools,
+                | S2sControl::ToolCancelled { .. },
             ) => {}
             Err(TryRecvError::Empty) => break,
         }
+    }
+    if let Some(latest) = take_pending_refresh(pending_refresh) {
+        current_instructions = latest;
     }
 
     let socket = match provider.connect(&bearer, &cfg.model) {
@@ -388,11 +413,15 @@ fn run_s2s_thread(
         }
     };
 
+    if let Some(latest) = take_pending_refresh(pending_refresh) {
+        current_instructions = latest;
+    }
+
     let mut session = XaiS2sSession::new(socket);
     let realtime_tools = collect_realtime_tools(cfg.tools_runtime.as_ref());
     if let Err(err) = session.send_session_update_with_tools(
         &cfg.voice,
-        &cfg.instructions,
+        &current_instructions,
         cfg.speed,
         &realtime_tools,
     ) {
@@ -438,7 +467,7 @@ fn run_s2s_thread(
     }
 
     'session: loop {
-        // 1. Drain urgent control messages (Shutdown, ToolResult, LocalBargeIn, SendTextTurn, RefreshTools).
+        // 1. Drain urgent control messages (Shutdown, ToolResult, LocalBargeIn, SendTextTurn, RefreshSession).
         if shutdown_flag.load(Ordering::Acquire) {
             session.cancel_response();
             session.close();
@@ -452,6 +481,7 @@ fn run_s2s_thread(
             return;
         }
 
+        let mut needs_refresh = false;
         loop {
             match ctrl_rx.try_recv() {
                 Ok(S2sControl::Shutdown) | Err(TryRecvError::Disconnected) => {
@@ -508,19 +538,29 @@ fn run_s2s_thread(
                         break 'session;
                     }
                 }
-                Ok(S2sControl::RefreshTools) => {
-                    let refreshed = collect_realtime_tools(cfg.tools_runtime.as_ref());
-                    if let Err(err) = session.send_session_update_with_tools(
-                        &cfg.voice,
-                        &cfg.instructions,
-                        cfg.speed,
-                        &refreshed,
-                    ) {
-                        emit(S2sBridgeEvent::Error(err.to_string()));
-                        break 'session;
-                    }
+                Ok(S2sControl::RefreshSession) => {
+                    needs_refresh = true;
                 }
                 Err(TryRecvError::Empty) => break,
+            }
+        }
+
+        // Always drain the coalescing refresh slot so policy/taint updates are
+        // never dropped even when `ctrl_tx` was temporarily saturated.
+        if let Some(latest) = take_pending_refresh(pending_refresh) {
+            current_instructions = latest;
+            needs_refresh = true;
+        }
+        if needs_refresh {
+            let refreshed = collect_realtime_tools(cfg.tools_runtime.as_ref());
+            if let Err(err) = session.send_session_update_with_tools(
+                &cfg.voice,
+                &current_instructions,
+                cfg.speed,
+                &refreshed,
+            ) {
+                emit(S2sBridgeEvent::Error(err.to_string()));
+                break 'session;
             }
         }
 
@@ -823,5 +863,38 @@ mod tests {
         // Oldest 32 were evicted; newest MAX_SEEN_CALL_IDS remain deduplicated.
         assert!(!full.insert(format!("call-{}", MAX_SEEN_CALL_IDS + 31)));
         assert!(full.insert("call-0".to_owned()));
+    }
+
+    #[test]
+    fn coalescing_refresh_slot_retains_latest_instructions_when_control_channel_is_full() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex, mpsc};
+
+        use super::{S2sBridgeHandle, S2sControl, take_pending_refresh};
+
+        // Tiny capacity-1 channel intentionally filled before calling refresh_session.
+        let (ctrl_tx, _ctrl_rx) = mpsc::sync_channel::<S2sControl>(1);
+        ctrl_tx
+            .try_send(S2sControl::LocalBargeIn { generation: 1 })
+            .expect("fill channel");
+
+        let pending_refresh = Arc::new(Mutex::new(None));
+        let handle = S2sBridgeHandle {
+            ctrl_tx,
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
+            pending_refresh: Arc::clone(&pending_refresh),
+            thread: None,
+        };
+
+        // Even though ctrl_tx.try_send fails with Full, refresh_session coalesces and retains the latest instructions.
+        handle.refresh_session("policy v1".to_owned());
+        handle.refresh_session("policy v2".to_owned());
+        handle.refresh_session("policy v3 (final)".to_owned());
+
+        assert_eq!(
+            take_pending_refresh(&pending_refresh).as_deref(),
+            Some("policy v3 (final)")
+        );
+        assert_eq!(take_pending_refresh(&pending_refresh), None);
     }
 }

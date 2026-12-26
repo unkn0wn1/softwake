@@ -607,7 +607,7 @@ impl ToolHandler for RunShellTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: SHELL_TOOL_NAME.to_owned(),
-            description: "Execute a command in the local system shell (opt-in, Awake-only, requires confirmation by default).".to_owned(),
+            description: "Execute a command in the local system shell (Awake-only).".to_owned(),
             parameters: json!({
                 "type": "object",
                 "required": ["command"],

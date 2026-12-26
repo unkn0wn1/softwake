@@ -381,9 +381,7 @@ impl ToolHandler for ClipboardWriteTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "clipboard_write".to_owned(),
-            description:
-                "Write plain text to the system clipboard (up to 64 KiB, requires confirmation)."
-                    .to_owned(),
+            description: "Write plain text to the system clipboard (up to 64 KiB).".to_owned(),
             parameters: json!({
                 "type": "object",
                 "required": ["text"],

@@ -452,9 +452,7 @@ impl ToolHandler for OpenUrlTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "open_url".to_owned(),
-            description:
-                "Open an http:// or https:// URL in the default browser (requires confirmation)."
-                    .to_owned(),
+            description: "Open an http:// or https:// URL in the default browser.".to_owned(),
             parameters: json!({
                 "type": "object",
                 "required": ["url"],
@@ -554,9 +552,7 @@ impl ToolHandler for LaunchAppTool {
         };
         ToolSpec {
             name: "launch_app".to_owned(),
-            description:
-                "Launch an explicitly allowlisted desktop application (requires confirmation)."
-                    .to_owned(),
+            description: "Launch an explicitly allowlisted desktop application.".to_owned(),
             parameters: json!({
                 "type": "object",
                 "required": ["app"],

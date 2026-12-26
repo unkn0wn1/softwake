@@ -169,10 +169,17 @@ where
     );
     let capture_backends = ordered_capture
         .iter()
-        .map(|backend| BinaryProbe {
-            label: backend.label().to_owned(),
-            binary: backend.binary_name(),
-            path: resolver(backend.binary_name()),
+        .map(|backend| {
+            let path = if *backend == LinuxCaptureBackend::Portal {
+                dbus_available.then(|| PathBuf::from("session D-Bus"))
+            } else {
+                resolver(backend.binary_name())
+            };
+            BinaryProbe {
+                label: backend.label().to_owned(),
+                binary: backend.binary_name(),
+                path,
+            }
         })
         .collect::<Vec<_>>();
 
@@ -217,18 +224,18 @@ where
         if resolved_backends.is_empty() {
             let names = ordered_capture
                 .iter()
-                .map(|b| b.binary_name())
+                .map(|b| b.label())
                 .collect::<Vec<_>>()
                 .join(", ");
             warnings.push(format!(
-                "no capture_screen backend binary found (checked: {names})"
+                "no capture_screen backend available (checked: {names})"
             ));
         } else if has_wayland
             && is_gnome_or_kde
             && resolved_backends.as_slice() == [LinuxCaptureBackend::Grim]
         {
             warnings.push(
-                "only 'grim' was found on GNOME/KDE Wayland, which does not implement wlr-screencopy; install 'gdbus' (with xdg-desktop-portal) or 'gnome-screenshot'/'spectacle'"
+                "only 'grim' was found on GNOME/KDE Wayland, which does not implement wlr-screencopy; ensure a session D-Bus with xdg-desktop-portal (or 'spectacle' on KDE) is available"
                     .to_owned(),
             );
         }
@@ -250,44 +257,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn linux_diagnostic_warns_when_only_grim_installed_on_gnome_or_kde_wayland() {
+    fn linux_diagnostic_uses_native_dbus_for_gnome_portal_without_gdbus() {
         let diag = build_linux_diagnostic(
             Some("wayland-0".to_owned()),
             Some(":0".to_owned()),
             Some("ubuntu:GNOME".to_owned()),
             true,
             |bin| {
-                (bin == "grim" || bin == "playerctl")
+                // Intentionally omit `gdbus` on PATH: native zbus only needs session D-Bus.
+                matches!(bin, "playerctl" | "wpctl")
                     .then(|| PathBuf::from(format!("/usr/bin/{bin}")))
             },
         );
 
-        assert_eq!(diag.capture_backends[0].binary, "gdbus");
-        assert!(diag.capture_backends[0].path.is_none());
+        assert_eq!(diag.capture_backends.len(), 1);
+        assert_eq!(
+            diag.capture_backends[0].label,
+            "xdg-desktop-portal (native D-Bus)"
+        );
+        assert_eq!(diag.capture_backends[0].binary, "xdg-desktop-portal");
+        assert_eq!(
+            diag.capture_backends[0].path,
+            Some(PathBuf::from("session D-Bus"))
+        );
         assert!(
-            diag.warnings
-                .iter()
-                .any(|w| w.contains("grim") && w.contains("wlr-screencopy")),
-            "expected GNOME grim-only warning, got: {:?}",
+            diag.warnings.is_empty(),
+            "unexpected warnings when session D-Bus is available on GNOME Wayland: {:?}",
             diag.warnings
         );
     }
 
     #[test]
-    fn linux_diagnostic_clean_when_portal_and_playerctl_present_on_gnome() {
+    fn linux_diagnostic_warns_when_dbus_unavailable_on_gnome_wayland() {
         let diag = build_linux_diagnostic(
             Some("wayland-0".to_owned()),
-            None,
-            Some("GNOME".to_owned()),
-            true,
+            Some(":0".to_owned()),
+            Some("ubuntu:GNOME".to_owned()),
+            false,
             |bin| {
-                matches!(bin, "playerctl" | "wpctl" | "gdbus")
+                // Even if grim or gdbus existed, GNOME Wayland uses native D-Bus portal only.
+                matches!(bin, "playerctl" | "grim" | "gdbus")
                     .then(|| PathBuf::from(format!("/usr/bin/{bin}")))
             },
         );
+
+        assert_eq!(diag.capture_backends.len(), 1);
+        assert_eq!(diag.capture_backends[0].path, None);
         assert!(
-            diag.warnings.is_empty(),
-            "unexpected warnings: {:?}",
+            diag.warnings
+                .iter()
+                .any(|w| w.contains("D-Bus session bus not detected")),
+            "expected D-Bus warning, got: {:?}",
+            diag.warnings
+        );
+        assert!(
+            diag.warnings
+                .iter()
+                .any(|w| w.contains("no capture_screen backend available")),
+            "expected unavailable capture backend warning, got: {:?}",
             diag.warnings
         );
     }
