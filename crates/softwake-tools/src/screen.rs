@@ -11,7 +11,7 @@
 
 use std::fs;
 #[cfg(target_os = "linux")]
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use std::process::{Command, Stdio};
@@ -53,6 +53,15 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(target_os = "linux")]
 static PORTAL_TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(target_os = "linux")]
+const PORTAL_MONITOR_READY_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[cfg(target_os = "linux")]
+const PORTAL_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "linux")]
+const PORTAL_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[cfg(target_os = "linux")]
 const PORTAL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -502,6 +511,182 @@ fn run_capture_to_file(
 }
 
 #[cfg(target_os = "linux")]
+fn wait_for_monitor_ready(
+    line_rx: &mpsc::Receiver<String>,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<(), CaptureAttempt> {
+    let ready_deadline = Instant::now() + PORTAL_MONITOR_READY_TIMEOUT;
+    loop {
+        if is_cancelled() {
+            return Err(CaptureAttempt::Cancelled);
+        }
+        let now = Instant::now();
+        if now >= ready_deadline {
+            // Proceed best-effort if a glib build does not print a startup banner.
+            return Ok(());
+        }
+        let slice = PORTAL_POLL_SLICE.min(ready_deadline.saturating_duration_since(now));
+        match line_rx.recv_timeout(slice) {
+            Ok(line) => {
+                if line.contains("Monitoring signals") || !line.trim().is_empty() {
+                    return Ok(());
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(CaptureAttempt::Failed(
+                    "gdbus monitor exited before monitoring portal signals".to_owned(),
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct PolledCmdOutput {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+#[cfg(target_os = "linux")]
+fn run_gdbus_call_polled(
+    gdbus_bin: &Path,
+    args: &[&str],
+    timeout: Duration,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<PolledCmdOutput, CaptureAttempt> {
+    let mut cmd = Command::new(gdbus_bin);
+    apply_linux_session_env(&mut cmd);
+    let mut child = match cmd
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CaptureAttempt::NotFound);
+        }
+        Err(err) => {
+            return Err(CaptureAttempt::Failed(format!(
+                "failed to spawn 'gdbus call': {err}"
+            )));
+        }
+    };
+
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.by_ref().take(16 * 1024).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.by_ref().take(16 * 1024).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            return Err(CaptureAttempt::Cancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(CaptureAttempt::Failed(
+                        "gdbus call to xdg-desktop-portal timed out".to_owned(),
+                    ));
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(CaptureAttempt::Failed(format!(
+                    "failed waiting on 'gdbus call': {err}"
+                )));
+            }
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(PolledCmdOutput {
+        success: status.success(),
+        stdout,
+        stderr,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn close_portal_request_best_effort(gdbus_bin: &Path, req_path: &str) {
+    let mut cmd = Command::new(gdbus_bin);
+    apply_linux_session_env(&mut cmd);
+    let Ok(mut child) = cmd
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.portal.Desktop",
+            "--object-path",
+            req_path,
+            "--method",
+            "org.freedesktop.portal.Request.Close",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+
+    let deadline = Instant::now() + PORTAL_CLOSE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            _ => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(target_os = "linux")]
 fn try_wayland_portal_capture(is_cancelled: &dyn Fn() -> bool) -> CaptureAttempt {
     if is_cancelled() {
         return CaptureAttempt::Cancelled;
@@ -517,8 +702,8 @@ fn try_wayland_portal_capture(is_cancelled: &dyn Fn() -> bool) -> CaptureAttempt
         PORTAL_TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed)
     );
 
-    // 1. Start `gdbus monitor` BEFORE calling Screenshot so there is zero race against
-    //    the asynchronous `org.freedesktop.portal.Request.Response` signal.
+    // 1. Start `gdbus monitor` BEFORE calling Screenshot and wait for its
+    //    readiness banner so there is zero subscription startup race.
     let mut monitor_cmd = Command::new(&gdbus_bin);
     apply_linux_session_env(&mut monitor_cmd);
     let mut monitor_child = match monitor_cmd
@@ -562,16 +747,15 @@ fn try_wayland_portal_capture(is_cancelled: &dyn Fn() -> bool) -> CaptureAttempt
         reader: Some(reader_handle),
     };
 
-    if is_cancelled() {
-        return CaptureAttempt::Cancelled;
+    if let Err(attempt) = wait_for_monitor_ready(&line_rx, is_cancelled) {
+        return attempt;
     }
 
-    // 2. Invoke `org.freedesktop.portal.Screenshot.Screenshot` with our handle_token.
+    // 2. Invoke `org.freedesktop.portal.Screenshot.Screenshot` via a polled/cancellable call.
     let options_arg = format!("{{'handle_token': <'{token}'>, 'interactive': <false>}}");
-    let mut call_cmd = Command::new(&gdbus_bin);
-    apply_linux_session_env(&mut call_cmd);
-    let call_output = match call_cmd
-        .args([
+    let call_output = match run_gdbus_call_polled(
+        &gdbus_bin,
+        &[
             "call",
             "--session",
             "--dest",
@@ -582,42 +766,38 @@ fn try_wayland_portal_capture(is_cancelled: &dyn Fn() -> bool) -> CaptureAttempt
             "org.freedesktop.portal.Screenshot.Screenshot",
             "",
             &options_arg,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-    {
-        Ok(o) => o,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return CaptureAttempt::NotFound,
-        Err(err) => return CaptureAttempt::Failed(format!("failed to spawn 'gdbus call': {err}")),
+        ],
+        PORTAL_CALL_TIMEOUT,
+        is_cancelled,
+    ) {
+        Ok(out) => out,
+        Err(attempt) => return attempt,
     };
 
-    if !call_output.status.success() {
-        let stderr = String::from_utf8_lossy(&call_output.stderr);
+    if !call_output.success {
         return CaptureAttempt::Failed(format!(
             "xdg-desktop-portal Screenshot failed: {}",
-            sanitize_preview(&stderr, 160)
+            sanitize_preview(&call_output.stderr, 160)
         ));
     }
 
-    let stdout = String::from_utf8_lossy(&call_output.stdout);
-    let Some(req_path) = parse_portal_request_path(&stdout) else {
-        if let Some(file_path) = extract_file_uri_path(&stdout) {
+    let Some(req_path) = parse_portal_request_path(&call_output.stdout) else {
+        if let Some(file_path) = extract_file_uri_path(&call_output.stdout) {
             return read_portal_screenshot_file(file_path);
         }
         return CaptureAttempt::Failed(format!(
             "unexpected xdg-desktop-portal Screenshot response: {}",
-            sanitize_preview(&stdout, 120)
+            sanitize_preview(&call_output.stdout, 120)
         ));
     };
 
     // 3. Await `<req_path>: org.freedesktop.portal.Request.Response` up to 15 seconds.
-    await_portal_response(&line_rx, &req_path, is_cancelled)
+    await_portal_response(&gdbus_bin, &line_rx, &req_path, is_cancelled)
 }
 
 #[cfg(target_os = "linux")]
 fn await_portal_response(
+    gdbus_bin: &Path,
     line_rx: &mpsc::Receiver<String>,
     req_path: &str,
     is_cancelled: &dyn Fn() -> bool,
@@ -625,10 +805,12 @@ fn await_portal_response(
     let deadline = Instant::now() + PORTAL_RESPONSE_TIMEOUT;
     loop {
         if is_cancelled() {
+            close_portal_request_best_effort(gdbus_bin, req_path);
             return CaptureAttempt::Cancelled;
         }
         let now = Instant::now();
         if now >= deadline {
+            close_portal_request_best_effort(gdbus_bin, req_path);
             return CaptureAttempt::Failed(
                 "xdg-desktop-portal screenshot timed out waiting for portal response".to_owned(),
             );
@@ -655,6 +837,7 @@ fn await_portal_response(
             },
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
+                close_portal_request_best_effort(gdbus_bin, req_path);
                 return CaptureAttempt::Failed(
                     "xdg-desktop-portal monitor exited before delivering a response".to_owned(),
                 );

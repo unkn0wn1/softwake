@@ -10,10 +10,6 @@ use crate::policy::allow_always_allowed;
 /// Poll granularity for checking cancellation and deadlines inside [`ConfirmationHub`].
 const CONFIRM_POLL_SLICE: Duration = Duration::from_millis(50);
 
-const fn default_true() -> bool {
-    true
-}
-
 /// Resolution outcome for a Tier 2 tool confirmation request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,8 +36,8 @@ pub struct PendingConfirmInfo {
     /// Maximum confirmation window in milliseconds.
     pub timeout_ms: u64,
     /// Whether the UI may offer an "Always allow" action for this confirmation
-    /// (`false` for `run_shell` and whenever a turn is tainted).
-    #[serde(default = "default_true")]
+    /// (`false` by default / fail-closed, for `run_shell`, and whenever tainted).
+    #[serde(default)]
     pub allow_always_allowed: bool,
     /// Optional banner note when untrusted external tool output tainted the current turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -651,5 +647,15 @@ mod tests {
         assert!(panicked.is_err());
         assert!(!hub.has_pending());
         assert!(hub.pending_snapshot().is_none());
+    }
+
+    #[test]
+    fn pending_confirm_info_defaults_allow_always_allowed_to_false() {
+        let info: PendingConfirmInfo = serde_json::from_str(
+            r#"{"call_id":"c1","tool_name":"open_url","summary":"Open","timeout_ms":5000}"#,
+        )
+        .expect("deserialize legacy PendingConfirmInfo");
+        assert!(!info.allow_always_allowed);
+        assert_eq!(info.taint_reason, None);
     }
 }

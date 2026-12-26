@@ -30,20 +30,34 @@ pub fn allow_always_allowed(tool_name: &str) -> bool {
 }
 
 /// Return `true` if output from `tool_name` can carry untrusted external data
-/// into the current assistant turn.
+/// into the active awake session.
+///
+/// Uses an allowlist of pure-control / pure-write tools that never return
+/// untrusted external text (`media_control`, `open_url`, `launch_app`,
+/// `clipboard_write`). Every other tool — including `orca_status`,
+/// `orca_send_message`, `capture_screen`, `clipboard_read`, `run_shell`, and
+/// all `mcp__*` tools — is treated as a taint source by default.
 #[must_use]
 pub fn is_taint_source(tool_name: &str) -> bool {
-    matches!(
+    !matches!(
         tool_name,
-        "capture_screen" | "clipboard_read" | SHELL_TOOL_NAME
-    ) || tool_name.starts_with("mcp__")
+        "media_control" | "open_url" | "launch_app" | "clipboard_write"
+    )
 }
 
-/// Return `true` if `tool_name` must be deterministically downgraded to Tier 2
-/// confirmation once any taint source has run in the current turn.
+/// Return `true` if `tool_name` is a side-effect / exfiltration tool that must
+/// be deterministically downgraded to Tier 2 confirmation once any taint source
+/// has entered the active awake session.
 #[must_use]
 pub fn is_taint_downgraded_tool(tool_name: &str) -> bool {
-    matches!(tool_name, SHELL_TOOL_NAME | ORCA_SEND_MESSAGE_TOOL_NAME)
+    matches!(
+        tool_name,
+        SHELL_TOOL_NAME
+            | ORCA_SEND_MESSAGE_TOOL_NAME
+            | "open_url"
+            | "launch_app"
+            | "clipboard_write"
+    ) || tool_name.starts_with("mcp__")
 }
 
 /// Execution safety tier for a tool.
@@ -174,15 +188,20 @@ pub enum ShellMode {
     FullYolo,
 }
 
-/// Deterministic, thread-safe per-turn tracker recording which untrusted
-/// external data sources have executed in the current turn.
+/// Deterministic, thread-safe taint tracker recording which untrusted
+/// external data sources have executed in the active awake session.
+///
+/// Taint is **sticky for the entire active awake session**: callers should reset
+/// it only on `Sleep`/`Hibernate` or an explicit conversation context reset
+/// (rather than blindly on every turn boundary) so prompt injections lingering
+/// in LLM conversation context cannot fire unattended on a subsequent turn.
 #[derive(Debug, Default)]
 pub struct TurnTaint {
     sources: Mutex<Vec<String>>,
 }
 
 impl TurnTaint {
-    /// Create a clean (untainted) [`TurnTaint`] tracker for a new turn.
+    /// Create a clean (untainted) [`TurnTaint`] tracker for a fresh awake session.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -190,7 +209,7 @@ impl TurnTaint {
         }
     }
 
-    /// Record `source` as having tainted the current turn (deduplicated in order).
+    /// Record `source` as having tainted the active awake session (deduplicated in order).
     pub fn mark_tainted(&self, source: &str) {
         let mut guard = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
         if !guard.iter().any(|existing| existing == source) {
@@ -198,7 +217,23 @@ impl TurnTaint {
         }
     }
 
-    /// Return `true` if any taint source has executed in the current turn.
+    /// Atomically read the current taint banner note AND — when
+    /// `mark_self_as_taint` is `true` — record `tool_name` under the same lock.
+    ///
+    /// Prevents a TOCTOU race where two concurrent calls (for example two
+    /// `run_shell` calls or a `clipboard_read` + `run_shell` pair in the same
+    /// response) both observe a clean state before either records taint.
+    #[must_use]
+    pub fn check_and_mark(&self, tool_name: &str, mark_self_as_taint: bool) -> Option<String> {
+        let mut guard = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
+        let note = format_taint_note(&guard);
+        if mark_self_as_taint && !guard.iter().any(|existing| existing == tool_name) {
+            guard.push(tool_name.to_owned());
+        }
+        note
+    }
+
+    /// Return `true` if any taint source has executed in the active awake session.
     #[must_use]
     pub fn is_tainted(&self) -> bool {
         !self
@@ -208,7 +243,7 @@ impl TurnTaint {
             .is_empty()
     }
 
-    /// Return the distinct taint source tool names recorded so far in this turn.
+    /// Return the distinct taint source tool names recorded so far in this session.
     #[must_use]
     pub fn sources(&self) -> Vec<String> {
         self.sources
@@ -217,7 +252,7 @@ impl TurnTaint {
             .clone()
     }
 
-    /// Clear all taint sources for the start of the next turn.
+    /// Clear all taint sources (call on `Sleep`/`Hibernate` or explicit context reset).
     pub fn reset(&self) {
         self.sources
             .lock()
@@ -225,18 +260,22 @@ impl TurnTaint {
             .clear();
     }
 
-    /// Build a human-readable confirmation banner reason if the turn is tainted.
+    /// Build a human-readable confirmation banner reason if the session is tainted.
     #[must_use]
     pub fn taint_banner_note(&self) -> Option<String> {
         let guard = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.is_empty() {
-            None
-        } else {
-            Some(format!(
-                "External data read this turn ({}) — confirm required",
-                guard.join(", ")
-            ))
-        }
+        format_taint_note(&guard)
+    }
+}
+
+fn format_taint_note(sources: &[String]) -> Option<String> {
+    if sources.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "External data read in this awake session ({}) — confirm required",
+            sources.join(", ")
+        ))
     }
 }
 
@@ -373,6 +412,19 @@ impl ToolPolicy {
     #[must_use]
     pub const fn confirm_timeout(&self) -> Duration {
         Duration::from_millis(self.confirm_timeout_ms)
+    }
+
+    /// Disarm `ShellMode::FullYolo -> ShellMode::Ask` when entering `Sleep`
+    /// if [`Self::reset_yolo_on_sleep`] is enabled.
+    ///
+    /// Returns `true` iff `shell_mode` changed.
+    pub fn on_sleep(&mut self) -> bool {
+        if self.reset_yolo_on_sleep && self.shell_mode == ShellMode::FullYolo {
+            self.shell_mode = ShellMode::Ask;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -604,7 +656,7 @@ mod tests {
         assert_eq!(
             taint.taint_banner_note().as_deref(),
             Some(
-                "External data read this turn (capture_screen, mcp__web__fetch) — confirm required"
+                "External data read in this awake session (capture_screen, mcp__web__fetch) — confirm required"
             )
         );
 
@@ -612,13 +664,63 @@ mod tests {
         assert!(!taint.is_tainted());
         assert_eq!(taint.taint_banner_note(), None);
 
-        // Taint source classification
+        // Inverted allowlist taint source classification
         assert!(is_taint_source("capture_screen"));
         assert!(is_taint_source("clipboard_read"));
         assert!(is_taint_source("run_shell"));
+        assert!(is_taint_source("orca_status"));
+        assert!(is_taint_source("orca_send_message"));
         assert!(is_taint_source("mcp__srv__tool"));
+        assert!(is_taint_source("custom_unknown_tool"));
         assert!(!is_taint_source("media_control"));
         assert!(!is_taint_source("open_url"));
+        assert!(!is_taint_source("launch_app"));
+        assert!(!is_taint_source("clipboard_write"));
+
+        // Broadened taint-downgraded side-effect / exfiltration tools
+        for downgraded in [
+            SHELL_TOOL_NAME,
+            ORCA_SEND_MESSAGE_TOOL_NAME,
+            "open_url",
+            "launch_app",
+            "clipboard_write",
+            "mcp__github__create_issue",
+        ] {
+            assert!(
+                is_taint_downgraded_tool(downgraded),
+                "expected {downgraded} to be taint-downgraded"
+            );
+            if downgraded != SHELL_TOOL_NAME {
+                assert_eq!(
+                    policy.effective_tier_for_turn(downgraded, ToolTier::ConfirmRequired, true),
+                    ToolTier::ConfirmRequired
+                );
+            }
+        }
+        assert!(!is_taint_downgraded_tool("media_control"));
+        assert!(!is_taint_downgraded_tool("orca_status"));
+    }
+
+    #[test]
+    fn on_sleep_disarms_full_yolo_when_reset_yolo_on_sleep_enabled() {
+        let mut policy = ToolPolicy {
+            shell_enabled: true,
+            shell_mode: ShellMode::FullYolo,
+            reset_yolo_on_sleep: true,
+            ..ToolPolicy::default()
+        };
+        assert!(policy.on_sleep());
+        assert_eq!(policy.shell_mode, ShellMode::Ask);
+        assert!(!policy.on_sleep());
+
+        policy.shell_mode = ShellMode::TaintAwareYolo;
+        assert!(!policy.on_sleep());
+        assert_eq!(policy.shell_mode, ShellMode::TaintAwareYolo);
+
+        policy.shell_mode = ShellMode::FullYolo;
+        policy.reset_yolo_on_sleep = false;
+        assert!(!policy.on_sleep());
+        assert_eq!(policy.shell_mode, ShellMode::FullYolo);
     }
 
     #[test]

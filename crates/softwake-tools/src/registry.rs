@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use crate::confirm::{ConfirmOutcome, ConfirmationHub};
 use crate::policy::{
-    DEFAULT_CONFIRM_TIMEOUT, ToolError, ToolOutput, ToolPolicy, ToolSpec, ToolTier, TurnTaint,
-    allow_always_allowed, is_taint_source,
+    DEFAULT_CONFIRM_TIMEOUT, ShellMode, ToolError, ToolOutput, ToolPolicy, ToolSpec, ToolTier,
+    TurnTaint, allow_always_allowed, is_taint_source,
 };
 
 /// Runtime execution context passed into [`ToolRegistry::execute`] and [`ToolHandler::execute`].
@@ -259,18 +259,29 @@ impl ToolRegistry {
             )));
         }
 
+        // 4. Parse JSON arguments and validate/summarize BEFORE requesting confirmation
+        //    or recording session taint.
+        let args = parse_arguments_object(arguments_json)?;
+        let summary = handler.validate_and_summarize(&args)?;
+
+        // 5. Atomically inspect session taint and — if this tool is a taint source —
+        //    mark taint BEFORE confirmation / handler execution so concurrent tool calls
+        //    cannot race past taint-aware confirmation. When `TaintAwareYolo` is active
+        //    without an attached `TurnTaint`, fail closed as tainted.
         let spec = handler.spec();
-        let taint_note = ctx.turn_taint().and_then(|t| t.taint_banner_note());
+        let taint_note = match ctx.turn_taint() {
+            Some(taint) => taint.check_and_mark(name, is_taint_source(name)),
+            None if self.policy.shell_mode == ShellMode::TaintAwareYolo => {
+                Some("No taint tracker attached — confirm required".to_owned())
+            }
+            None => None,
+        };
         let is_tainted = taint_note.is_some();
         let effective_tier = self
             .policy
             .effective_tier_for_turn(name, spec.tier, is_tainted);
 
-        // 4. Parse JSON arguments and validate/summarize BEFORE requesting confirmation.
-        let args = parse_arguments_object(arguments_json)?;
-        let summary = handler.validate_and_summarize(&args)?;
-
-        // 5. Tier 2 confirmation gate (fail-closed).
+        // 6. Tier 2 confirmation gate (fail-closed).
         if effective_tier == ToolTier::ConfirmRequired {
             tracing::debug!(
                 call_id,
@@ -301,7 +312,7 @@ impl ToolRegistry {
             }
         }
 
-        // 6. Race guard right before running the handler.
+        // 7. Race guard right before running the handler.
         if !ctx.is_awake() {
             return Err(ToolError::NotAwake);
         }
@@ -309,20 +320,7 @@ impl ToolRegistry {
             return Err(ToolError::Cancelled);
         }
 
-        let result = handler.execute(&args, ctx);
-
-        // 7. Deterministically mark turn taint after a taint-source tool runs.
-        if is_taint_source(name)
-            && matches!(
-                result,
-                Ok(_) | Err(ToolError::ExecutionFailed(_) | ToolError::McpError(_))
-            )
-            && let Some(taint) = ctx.turn_taint()
-        {
-            taint.mark_tainted(name);
-        }
-
-        result
+        handler.execute(&args, ctx)
     }
 }
 
@@ -816,5 +814,194 @@ mod tests {
             Err(ToolError::Disabled(_))
         ));
         assert_eq!(c_shell.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn taint_aware_yolo_fails_closed_when_turn_taint_is_absent() {
+        use crate::policy::SHELL_TOOL_NAME;
+
+        let policy = ToolPolicy {
+            shell_enabled: true,
+            shell_mode: ShellMode::TaintAwareYolo,
+            ..ToolPolicy::default()
+        };
+        let mut registry = ToolRegistry::with_policy(policy);
+        let (shell, c_shell) = CountingTool::new(SHELL_TOOL_NAME, ToolTier::ConfirmRequired);
+        registry.register(shell);
+
+        let hub = Arc::new(ConfirmationHub::new());
+        // No `.with_turn_taint(...)` attached!
+        let ctx = ExecutionContext::new(&|| true, &|| false, &hub)
+            .with_confirm_timeout(Duration::from_secs(2));
+
+        let hub_bg = Arc::clone(&hub);
+        let t = thread::spawn(move || {
+            while !hub_bg.has_pending() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let info = hub_bg
+                .pending_info_for("no-taint-call")
+                .expect("must require confirmation when TurnTaint is absent");
+            assert!(!info.allow_always_allowed);
+            assert!(
+                info.taint_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("No taint tracker attached"))
+            );
+            assert!(hub_bg.resolve("no-taint-call", false));
+        });
+
+        assert_eq!(
+            registry.execute("no-taint-call", SHELL_TOOL_NAME, "{}", &ctx),
+            Err(ToolError::ConfirmationDenied)
+        );
+        t.join().expect("join");
+        assert_eq!(c_shell.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn concurrent_taint_source_blocks_parallel_run_shell_before_handler_finishes() {
+        use std::sync::mpsc;
+
+        use crate::policy::SHELL_TOOL_NAME;
+
+        struct SlowClipboardRead {
+            entered_tx: std::sync::Mutex<Option<mpsc::SyncSender<()>>>,
+        }
+
+        impl ToolHandler for SlowClipboardRead {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "clipboard_read".to_owned(),
+                    description: "Slow clipboard read".to_owned(),
+                    parameters: json!({ "type": "object" }),
+                    tier: ToolTier::ReadOnly,
+                }
+            }
+
+            fn validate_and_summarize(
+                &self,
+                _args: &serde_json::Value,
+            ) -> Result<String, ToolError> {
+                Ok("Read clipboard".to_owned())
+            }
+
+            fn execute(
+                &self,
+                _args: &serde_json::Value,
+                _ctx: &ExecutionContext<'_>,
+            ) -> Result<ToolOutput, ToolError> {
+                if let Some(tx) = self.entered_tx.lock().expect("lock").take() {
+                    let _ = tx.send(());
+                }
+                thread::sleep(Duration::from_millis(60));
+                Ok(ToolOutput::success("untrusted clipboard data", "Read"))
+            }
+        }
+
+        let policy = ToolPolicy {
+            allow_all_standard_tools: true,
+            shell_enabled: true,
+            shell_mode: ShellMode::TaintAwareYolo,
+            ..ToolPolicy::default()
+        };
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let mut registry = ToolRegistry::with_policy(policy);
+        registry.register(Arc::new(SlowClipboardRead {
+            entered_tx: std::sync::Mutex::new(Some(entered_tx)),
+        }));
+        let (shell, c_shell) = CountingTool::new(SHELL_TOOL_NAME, ToolTier::ConfirmRequired);
+        registry.register(shell);
+
+        let registry = Arc::new(registry);
+        let hub = Arc::new(ConfirmationHub::new());
+        let taint = Arc::new(TurnTaint::new());
+
+        let reg_read = Arc::clone(&registry);
+        let hub_read = Arc::clone(&hub);
+        let taint_read = Arc::clone(&taint);
+        let read_thread = thread::spawn(move || {
+            let ctx =
+                ExecutionContext::new(&|| true, &|| false, &hub_read).with_turn_taint(taint_read);
+            reg_read
+                .execute("parallel-read", "clipboard_read", "{}", &ctx)
+                .expect("clipboard_read succeeds")
+        });
+
+        // Wait until clipboard_read is mid-flight inside execute() (before it returns).
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("clipboard_read entered execute");
+
+        // Concurrent run_shell MUST already observe taint and require Tier 2 confirmation.
+        let approver = spawn_tainted_approver(&hub, "parallel-shell", "clipboard_read");
+        let ctx_shell = ExecutionContext::new(&|| true, &|| false, &hub)
+            .with_confirm_timeout(Duration::from_secs(2))
+            .with_turn_taint(Arc::clone(&taint));
+        let shell_out = registry
+            .execute("parallel-shell", SHELL_TOOL_NAME, "{}", &ctx_shell)
+            .expect("approved after taint downgrade");
+        approver.join().expect("join approver");
+        let read_out = read_thread.join().expect("join read thread");
+
+        assert!(read_out.ok);
+        assert!(shell_out.ok);
+        assert_eq!(c_shell.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn tainted_session_downgrades_all_side_effect_tools_even_under_allow_all() {
+        use crate::policy::ORCA_SEND_MESSAGE_TOOL_NAME;
+
+        let policy = ToolPolicy {
+            allow_all_standard_tools: true,
+            shell_enabled: true,
+            shell_mode: ShellMode::TaintAwareYolo,
+            ..ToolPolicy::default()
+        };
+        let mut registry = ToolRegistry::with_policy(policy);
+        for name in [
+            "orca_status",
+            ORCA_SEND_MESSAGE_TOOL_NAME,
+            "open_url",
+            "launch_app",
+            "clipboard_write",
+            "mcp__github__post",
+        ] {
+            let tier = if name == "orca_status" {
+                ToolTier::ReadOnly
+            } else {
+                ToolTier::ConfirmRequired
+            };
+            let (tool, _) = CountingTool::new(name, tier);
+            registry.register(tool);
+        }
+
+        let hub = Arc::new(ConfirmationHub::new());
+        let taint = Arc::new(TurnTaint::new());
+        let ctx = ExecutionContext::new(&|| true, &|| false, &hub)
+            .with_confirm_timeout(Duration::from_secs(2))
+            .with_turn_taint(Arc::clone(&taint));
+
+        // orca_status is now a taint source!
+        assert!(registry.execute("st-1", "orca_status", "{}", &ctx).is_ok());
+        assert!(taint.is_tainted());
+
+        // Every side-effect / exfiltration tool downgrades back to ConfirmRequired.
+        for (i, tool_name) in [
+            ORCA_SEND_MESSAGE_TOOL_NAME,
+            "open_url",
+            "launch_app",
+            "clipboard_write",
+            "mcp__github__post",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let call_id = format!("side-effect-{i}");
+            let approver = spawn_tainted_approver(&hub, &call_id, "orca_status");
+            assert!(registry.execute(&call_id, tool_name, "{}", &ctx).is_ok());
+            approver.join().expect("join");
+        }
     }
 }

@@ -183,27 +183,70 @@ pub fn resolve_linux_dbus_address() -> Option<String> {
 
 /// Resolve the active Linux Wayland display socket name.
 ///
-/// Returns `WAYLAND_DISPLAY` if set and non-empty; otherwise on Linux checks
-/// `<XDG_RUNTIME_DIR>/wayland-0` and returns `Some("wayland-0")`.
+/// Returns `WAYLAND_DISPLAY` if set and non-empty; otherwise on Linux probes
+/// `<XDG_RUNTIME_DIR>/wayland-<N>` ONLY when `DISPLAY` is unset OR
+/// `XDG_SESSION_TYPE` is `"wayland"` (so pure X11 sessions with a stale
+/// `wayland-0` socket are not misclassified as Wayland).
 #[must_use]
 pub fn resolve_linux_wayland_display() -> Option<String> {
-    if let Ok(display) = std::env::var("WAYLAND_DISPLAY")
-        && !display.trim().is_empty()
-    {
-        return Some(display);
-    }
+    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+    let x11_display = std::env::var("DISPLAY").ok();
+    let xdg_session_type = std::env::var("XDG_SESSION_TYPE").ok();
 
     #[cfg(target_os = "linux")]
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    #[cfg(not(target_os = "linux"))]
+    let runtime_dir: Option<PathBuf> = None;
+
+    resolve_linux_wayland_display_from(
+        wayland_display.as_deref(),
+        x11_display.as_deref(),
+        xdg_session_type.as_deref(),
+        runtime_dir.as_deref(),
+    )
+}
+
+/// Pure helper implementing [`resolve_linux_wayland_display`] for deterministic unit testing.
+#[must_use]
+pub fn resolve_linux_wayland_display_from(
+    wayland_display: Option<&str>,
+    x11_display: Option<&str>,
+    xdg_session_type: Option<&str>,
+    xdg_runtime_dir: Option<&Path>,
+) -> Option<String> {
+    if let Some(display) = wayland_display
+        && !display.trim().is_empty()
     {
-        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-            let trimmed = runtime_dir.trim();
-            if !trimmed.is_empty() && Path::new(trimmed).join("wayland-0").exists() {
-                return Some("wayland-0".to_owned());
-            }
-        }
+        return Some(display.to_owned());
     }
 
-    None
+    let has_x11 = x11_display.is_some_and(|v| !v.trim().is_empty());
+    let session_is_wayland =
+        xdg_session_type.is_some_and(|v| v.trim().eq_ignore_ascii_case("wayland"));
+    if has_x11 && !session_is_wayland {
+        return None;
+    }
+
+    let dir = xdg_runtime_dir?;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return None;
+    };
+
+    let mut sockets: Vec<(u32, String)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let suffix = name.strip_prefix("wayland-")?;
+            let index: u32 = suffix.parse().ok()?;
+            Some((index, name))
+        })
+        .collect();
+    sockets.sort_by_key(|(idx, _)| *idx);
+    sockets.into_iter().next().map(|(_, name)| name)
 }
 
 /// Inject recovered Linux graphical session environment variables
@@ -349,5 +392,51 @@ mod tests {
             &[first.path().to_path_buf(), second.path().to_path_buf()],
         );
         assert_eq!(resolved, Some(p1));
+    }
+
+    #[test]
+    fn resolve_linux_wayland_display_guards_pure_x11_from_stale_wayland_sockets() {
+        let runtime = TempDirGuard::new("softwake-wayland-runtime");
+        fs::write(runtime.path().join("wayland-0.lock"), "").expect("write lock");
+        fs::write(runtime.path().join("wayland-1"), "").expect("write socket 1");
+
+        // 1. Explicit WAYLAND_DISPLAY always wins
+        assert_eq!(
+            resolve_linux_wayland_display_from(
+                Some("wayland-9"),
+                Some(":0"),
+                Some("x11"),
+                Some(runtime.path()),
+            ),
+            Some("wayland-9".to_owned())
+        );
+
+        // 2. Pure X11 session (`DISPLAY` set, `XDG_SESSION_TYPE != wayland`) ignores stale socket
+        assert_eq!(
+            resolve_linux_wayland_display_from(None, Some(":0"), Some("x11"), Some(runtime.path()),),
+            None
+        );
+        assert_eq!(
+            resolve_linux_wayland_display_from(None, Some(":0"), None, Some(runtime.path())),
+            None
+        );
+
+        // 3. Wayland session (`XDG_SESSION_TYPE=wayland`) probes runtime dir even with XWayland DISPLAY
+        assert_eq!(
+            resolve_linux_wayland_display_from(
+                None,
+                Some(":0"),
+                Some("wayland"),
+                Some(runtime.path()),
+            ),
+            Some("wayland-1".to_owned())
+        );
+
+        // 4. Stripped env (`DISPLAY` unset) probes runtime dir and picks lowest numeric index
+        fs::write(runtime.path().join("wayland-0"), "").expect("write socket 0");
+        assert_eq!(
+            resolve_linux_wayland_display_from(None, None, None, Some(runtime.path())),
+            Some("wayland-0".to_owned())
+        );
     }
 }

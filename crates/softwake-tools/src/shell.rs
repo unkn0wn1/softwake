@@ -16,8 +16,8 @@ use std::fmt::Write as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -40,7 +40,8 @@ pub const MAX_SHELL_TIMEOUT_SECS: u64 = 300;
 pub const MAX_SHELL_OUTPUT_BYTES: usize = 16 * 1024;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
-const POST_EXIT_READER_GRACE: Duration = Duration::from_millis(150);
+const READER_DRAIN_GRACE: Duration = Duration::from_millis(150);
+const STREAM_HELD_OPEN_NOTE: &str = "[stream held open by background process]";
 
 const fn default_shell_timeout_secs() -> u64 {
     DEFAULT_SHELL_TIMEOUT_SECS
@@ -112,41 +113,53 @@ pub trait ShellRunner: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsShellRunner;
 
+struct SharedStreamBuf {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
 struct StreamReader {
-    rx: Receiver<(String, bool)>,
-    handle: JoinHandle<()>,
+    buf: Arc<Mutex<SharedStreamBuf>>,
+    done_rx: Receiver<()>,
+    handle: Option<JoinHandle<()>>,
 }
 
 fn spawn_bounded_reader<R: Read + Send + 'static>(mut reader: R) -> StreamReader {
-    let (tx, rx) = mpsc::sync_channel::<(String, bool)>(1);
-    let handle = thread::spawn(move || {
-        let mut captured = Vec::new();
-        let mut truncated = false;
-        let mut chunk = [0_u8; 4096];
+    let buf = Arc::new(Mutex::new(SharedStreamBuf {
+        bytes: Vec::new(),
+        truncated: false,
+    }));
+    let buf_bg = Arc::clone(&buf);
+    let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
 
+    let handle = thread::spawn(move || {
+        let mut chunk = [0_u8; 4096];
         loop {
             match reader.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    let remaining = MAX_SHELL_OUTPUT_BYTES.saturating_sub(captured.len());
+                    let mut guard = buf_bg.lock().unwrap_or_else(PoisonError::into_inner);
+                    let remaining = MAX_SHELL_OUTPUT_BYTES.saturating_sub(guard.bytes.len());
                     if remaining > 0 {
                         let take = n.min(remaining);
-                        captured.extend_from_slice(&chunk[..take]);
+                        guard.bytes.extend_from_slice(&chunk[..take]);
                         if n > take {
-                            truncated = true;
+                            guard.truncated = true;
                         }
                     } else {
-                        truncated = true;
+                        guard.truncated = true;
                     }
                 }
             }
         }
-
-        let text = decode_bounded_utf8(&captured);
-        let _ = tx.send((text, truncated));
+        let _ = done_tx.send(());
     });
 
-    StreamReader { rx, handle }
+    StreamReader {
+        buf,
+        done_rx,
+        handle: Some(handle),
+    }
 }
 
 /// Decode possibly-mid-character-truncated UTF-8 bytes cleanly without panicking.
@@ -241,29 +254,61 @@ fn teardown_child_tree(child: &mut Child, _pid: u32) {
 #[cfg(not(any(unix, windows)))]
 fn force_kill_child_tree(_pid: u32) {}
 
+fn snapshot_stream(buf: &Arc<Mutex<SharedStreamBuf>>, held_open: bool) -> (String, bool) {
+    let guard = buf.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut text = decode_bounded_utf8(&guard.bytes);
+    let truncated = guard.truncated;
+    drop(guard);
+
+    if held_open {
+        if text.is_empty() {
+            text.push_str(STREAM_HELD_OPEN_NOTE);
+        } else {
+            text.push('\n');
+            text.push_str(STREAM_HELD_OPEN_NOTE);
+        }
+    }
+    (text, truncated)
+}
+
 fn finish_reader(
     reader: Option<StreamReader>,
     deadline: Instant,
     pid: u32,
     killed_orphans: &mut bool,
 ) -> (String, bool) {
-    let Some(StreamReader { rx, handle }) = reader else {
+    let Some(mut reader) = reader else {
         return (String::new(), false);
     };
 
     let wait = deadline.saturating_duration_since(Instant::now());
-    let result = if let Ok(val) = rx.recv_timeout(wait) {
-        val
-    } else {
-        if !*killed_orphans {
-            force_kill_child_tree(pid);
-            *killed_orphans = true;
+    let finished = match reader.done_rx.recv_timeout(wait) {
+        Ok(()) | Err(RecvTimeoutError::Disconnected) => true,
+        Err(RecvTimeoutError::Timeout) => {
+            if !*killed_orphans {
+                force_kill_child_tree(pid);
+                *killed_orphans = true;
+            }
+            matches!(
+                reader.done_rx.recv_timeout(Duration::from_millis(50)),
+                Ok(()) | Err(RecvTimeoutError::Disconnected)
+            )
         }
-        rx.recv_timeout(Duration::from_millis(500))
-            .unwrap_or_else(|_| (String::new(), false))
     };
-    let _ = handle.join();
-    result
+
+    if finished {
+        // Reader thread has already exited its read loop; join will not block.
+        if let Some(handle) = reader.handle.take() {
+            let _ = handle.join();
+        }
+        snapshot_stream(&reader.buf, false)
+    } else {
+        // A detached (`setsid` / double-forked / background) process still holds
+        // the pipe open. Drop the `JoinHandle` without joining so `run_shell`
+        // never blocks indefinitely.
+        drop(reader.handle.take());
+        snapshot_stream(&reader.buf, true)
+    }
 }
 
 impl ShellRunner for OsShellRunner {
@@ -292,12 +337,12 @@ impl ShellRunner for OsShellRunner {
         let status = loop {
             if !is_awake() {
                 teardown_child_tree(&mut child, pid);
-                drop_and_join_readers(stdout_reader, stderr_reader);
+                drop_readers_bounded(stdout_reader, stderr_reader);
                 return Err(ToolError::NotAwake);
             }
             if is_cancelled() {
                 teardown_child_tree(&mut child, pid);
-                drop_and_join_readers(stdout_reader, stderr_reader);
+                drop_readers_bounded(stdout_reader, stderr_reader);
                 return Err(ToolError::Cancelled);
             }
 
@@ -306,7 +351,7 @@ impl ShellRunner for OsShellRunner {
                 Ok(None) => {
                     if Instant::now() >= deadline {
                         teardown_child_tree(&mut child, pid);
-                        drop_and_join_readers(stdout_reader, stderr_reader);
+                        drop_readers_bounded(stdout_reader, stderr_reader);
                         return Err(ToolError::ExecutionFailed(format!(
                             "shell command timed out after {} ms",
                             timeout.as_millis()
@@ -316,7 +361,7 @@ impl ShellRunner for OsShellRunner {
                 }
                 Err(err) => {
                     teardown_child_tree(&mut child, pid);
-                    drop_and_join_readers(stdout_reader, stderr_reader);
+                    drop_readers_bounded(stdout_reader, stderr_reader);
                     return Err(ToolError::ExecutionFailed(format!(
                         "failed waiting on shell command: {err}"
                     )));
@@ -324,8 +369,17 @@ impl ShellRunner for OsShellRunner {
             }
         };
 
-        let reader_deadline = Instant::now() + POST_EXIT_READER_GRACE;
+        // Reap any lingering process-group members immediately on normal exit so
+        // background jobs (`cmd >/dev/null 2>&1 &`) cannot outlive the command or Sleep.
+        #[cfg(unix)]
+        let mut killed_orphans = {
+            force_kill_child_tree(pid);
+            true
+        };
+        #[cfg(not(unix))]
         let mut killed_orphans = false;
+
+        let reader_deadline = Instant::now() + READER_DRAIN_GRACE;
         let (stdout, stdout_truncated) =
             finish_reader(stdout_reader, reader_deadline, pid, &mut killed_orphans);
         let (stderr, stderr_truncated) =
@@ -341,14 +395,21 @@ impl ShellRunner for OsShellRunner {
     }
 }
 
-fn drop_and_join_readers(stdout: Option<StreamReader>, stderr: Option<StreamReader>) {
-    if let Some(r) = stdout {
-        drop(r.rx);
-        let _ = r.handle.join();
-    }
-    if let Some(r) = stderr {
-        drop(r.rx);
-        let _ = r.handle.join();
+fn drop_readers_bounded(stdout: Option<StreamReader>, stderr: Option<StreamReader>) {
+    let deadline = Instant::now() + READER_DRAIN_GRACE;
+    for mut reader in [stdout, stderr].into_iter().flatten() {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        if matches!(
+            reader.done_rx.recv_timeout(wait),
+            Ok(()) | Err(RecvTimeoutError::Disconnected)
+        ) {
+            if let Some(handle) = reader.handle.take() {
+                let _ = handle.join();
+            }
+        } else {
+            // Detach without blocking if a `setsid` / orphaned child still holds the pipe.
+            drop(reader.handle.take());
+        }
     }
 }
 
@@ -413,13 +474,38 @@ struct ParsedShellArgs {
     timeout_secs: u64,
 }
 
+fn is_forbidden_shell_spoof_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\0' | '\r'
+            | '\x1b'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    ) || (ch.is_control() && ch != '\t' && ch != '\n')
+}
+
+/// Format a validated shell command for the Tier 2 confirmation banner so
+/// embedded newlines are rendered visibly (` ⏎ `) without truncating or hiding
+/// any shell flags or chained lines.
+#[must_use]
+fn format_shell_confirmation_summary(command: &str, cwd: Option<&Path>) -> String {
+    let visible = command.replace('\n', " ⏎ ");
+    if let Some(dir) = cwd {
+        format!("{visible} (cwd: {})", dir.display())
+    } else {
+        visible
+    }
+}
+
 fn parse_shell_args(args: &Value, config: &ShellToolConfig) -> Result<ParsedShellArgs, ToolError> {
     let raw_cmd = args.get("command").and_then(Value::as_str).ok_or_else(|| {
         ToolError::InvalidArguments("missing required 'command' string".to_owned())
     })?;
-    if raw_cmd.contains('\0') {
+    if raw_cmd.chars().any(is_forbidden_shell_spoof_char) {
         return Err(ToolError::InvalidArguments(
-            "'command' must not contain NUL bytes".to_owned(),
+            "'command' contains forbidden control, ANSI escape, carriage-return, or invisible Unicode spoofing characters".to_owned(),
         ));
     }
     let command = raw_cmd.trim();
@@ -551,12 +637,11 @@ impl ToolHandler for RunShellTool {
             ));
         }
         let parsed = parse_shell_args(args, &self.config)?;
-        // Return the exact trimmed command verbatim so flags/pipes are never hidden.
-        if let Some(dir) = parsed.cwd {
-            Ok(format!("{} (cwd: {})", parsed.command, dir.display()))
-        } else {
-            Ok(parsed.command)
-        }
+        // Return the exact trimmed command visibly so newlines/flags are never hidden.
+        Ok(format_shell_confirmation_summary(
+            &parsed.command,
+            parsed.cwd.as_deref(),
+        ))
     }
 
     fn execute(&self, args: &Value, ctx: &ExecutionContext<'_>) -> Result<ToolOutput, ToolError> {
@@ -727,17 +812,35 @@ mod tests {
             runner.clone(),
         );
 
-        // Confirmation summary preserves exact command verbatim
+        // Confirmation summary preserves exact command verbatim and marks newlines visibly
         let summary = tool
             .validate_and_summarize(&json!({ "command": "  rm -rf ./tmp && ls -la  " }))
             .expect("valid summary");
         assert_eq!(summary, "rm -rf ./tmp && ls -la");
 
-        // Invalid NUL byte / nonexistent cwd rejected
-        assert!(matches!(
-            tool.validate_and_summarize(&json!({ "command": "echo\0hi" })),
-            Err(ToolError::InvalidArguments(_))
-        ));
+        let multiline = tool
+            .validate_and_summarize(&json!({ "command": "echo done\nrm -rf ~/work" }))
+            .expect("multiline command valid");
+        assert_eq!(multiline, "echo done ⏎ rm -rf ~/work");
+
+        // Spoofing characters (bidi override, zero-width, ANSI ESC, CR, NUL) are rejected
+        for bad_cmd in [
+            "echo\0hi",
+            "echo ok\u{202E}txt.sh",
+            "echo\u{200B}hidden",
+            "echo \x1b[31mspoof\x1b[0m",
+            "rm -rf / # \recho safe",
+            "echo \u{2066}isolate\u{2069}",
+            "echo \u{FEFF}bom",
+        ] {
+            assert!(
+                matches!(
+                    tool.validate_and_summarize(&json!({ "command": bad_cmd })),
+                    Err(ToolError::InvalidArguments(_))
+                ),
+                "expected spoofing command to be rejected: {bad_cmd:?}"
+            );
+        }
         assert!(matches!(
             tool.validate_and_summarize(&json!({
                 "command": "ls",
@@ -862,6 +965,39 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(2),
             "background child held stdout open too long: {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_shell_runner_setsid_pipe_holder_never_blocks_indefinitely() {
+        if resolve_binary("setsid").is_none() {
+            return;
+        }
+        let runner = OsShellRunner;
+        let start = Instant::now();
+        // `setsid` escapes the child process group while keeping stdout open for 2s;
+        // `OsShellRunner` must bound the drain (~150ms) and return cleanly without joining.
+        let out = runner
+            .run(
+                "echo started; setsid sleep 2 &",
+                None,
+                Duration::from_secs(5),
+                &|| true,
+                &|| false,
+            )
+            .expect("setsid pipe holder must not hang run_shell");
+        let elapsed = start.elapsed();
+        assert_eq!(out.exit_code, 0);
+        assert!(out.stdout.contains("started"));
+        assert!(
+            out.stdout.contains(STREAM_HELD_OPEN_NOTE),
+            "expected stream-held-open note in stdout, got: {:?}",
+            out.stdout
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "setsid pipe holder blocked too long: {elapsed:?}"
         );
     }
 }
