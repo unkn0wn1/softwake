@@ -31,12 +31,14 @@ pub use audio_sink::{
 };
 pub use cli::execute;
 pub use config::{
-    CONFIG_FILE_NAME, DEFAULT_CONFIRM_TIMEOUT_SECS, MAX_CONFIRM_TIMEOUT_SECS,
-    MIN_CONFIRM_TIMEOUT_SECS, PersistedBargeInConfig, PersistedOrcaConfig, PersistedPhrasesConfig,
+    CONFIG_FILE_NAME, DEFAULT_CONFIRM_TIMEOUT_SECS, DEFAULT_SHELL_TIMEOUT_SECS,
+    MAX_CONFIRM_TIMEOUT_SECS, MAX_SHELL_TIMEOUT_SECS, MIN_CONFIRM_TIMEOUT_SECS,
+    MIN_SHELL_TIMEOUT_SECS, PersistedBargeInConfig, PersistedOrcaConfig, PersistedPhrasesConfig,
     PersistedToolsConfig, PersistedVisionConfig, USER_CONFIG_VERSION, UserConfig,
     default_config_dir, default_config_path, load as load_config, load_from as load_config_from,
-    save as save_config, save_to as save_config_to, tool_tier_to_wire, validate_barge_in,
-    validate_phrases, validate_tools,
+    save as save_config, save_to as save_config_to, shell_mode_from_wire, shell_mode_to_wire,
+    tool_policy_override_from_wire, tool_policy_override_to_wire, tool_tier_to_wire,
+    validate_barge_in, validate_phrases, validate_tools,
 };
 pub use doctor::{DoctorOptions, DoctorReport, format_doctor_report, run_doctor};
 pub use s2s_bridge::{

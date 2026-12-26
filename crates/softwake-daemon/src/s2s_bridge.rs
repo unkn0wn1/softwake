@@ -286,12 +286,28 @@ fn collect_realtime_tools(tools_runtime: Option<&Arc<ToolsRuntime>>) -> Vec<Real
         .collect()
 }
 
+fn cancel_active_tools(
+    active_tool_cancels: &[CancelToken],
+    tools_runtime: Option<&Arc<ToolsRuntime>>,
+) {
+    for token in active_tool_cancels {
+        token.cancel();
+    }
+    if let Some(rt) = tools_runtime {
+        rt.confirmation_hub().cancel_all();
+    }
+}
+
 fn join_tool_threads(
     session_cancel: &CancelToken,
+    active_tool_cancels: &mut Vec<CancelToken>,
     tools_runtime: Option<&Arc<ToolsRuntime>>,
     tool_threads: &mut Vec<JoinHandle<()>>,
 ) {
     session_cancel.cancel();
+    for token in active_tool_cancels.drain(..) {
+        token.cancel();
+    }
     if let Some(rt) = tools_runtime {
         rt.confirmation_hub().cancel_all();
     }
@@ -408,6 +424,7 @@ fn run_s2s_thread(
     let mut seen_call_ids = BoundedIdSet::new(MAX_SEEN_CALL_IDS);
     let session_cancel = CancelToken::new();
     let mut tool_threads: Vec<JoinHandle<()>> = Vec::new();
+    let mut active_tool_cancels: Vec<CancelToken> = Vec::new();
 
     for text in queued_text_turns {
         if let Err(err) = session.send_text_turn(&text) {
@@ -424,6 +441,7 @@ fn run_s2s_thread(
             session.close();
             join_tool_threads(
                 &session_cancel,
+                &mut active_tool_cancels,
                 cfg.tools_runtime.as_ref(),
                 &mut tool_threads,
             );
@@ -438,6 +456,7 @@ fn run_s2s_thread(
                     session.close();
                     join_tool_threads(
                         &session_cancel,
+                        &mut active_tool_cancels,
                         cfg.tools_runtime.as_ref(),
                         &mut tool_threads,
                     );
@@ -446,6 +465,7 @@ fn run_s2s_thread(
                 }
                 Ok(S2sControl::LocalBargeIn { generation }) => {
                     tracing::debug!(generation, "xAI S2S handling local AEC3 barge-in");
+                    cancel_active_tools(&active_tool_cancels, cfg.tools_runtime.as_ref());
                     session.cancel_response();
                     resampler.reset();
                     if speaking {
@@ -456,6 +476,7 @@ fn run_s2s_thread(
                     playback_gen = generation.max(audio_sink.current_generation());
                 }
                 Ok(S2sControl::SendTextTurn { text }) => {
+                    cancel_active_tools(&active_tool_cancels, cfg.tools_runtime.as_ref());
                     if speaking || audio_sink.playback_control().is_playing() {
                         session.cancel_response();
                         playback_gen = audio_sink.flush_barge_in();
@@ -542,13 +563,21 @@ fn run_s2s_thread(
                     emit(S2sBridgeEvent::Transcript(text));
                 }
                 VoiceAgentEvent::SpeechStarted => {
+                    let allow_barge = cfg.allow_server_barge_in.load(Ordering::Acquire);
+                    let has_pending_confirm = cfg
+                        .tools_runtime
+                        .as_ref()
+                        .is_some_and(|rt| rt.confirmation_hub().has_pending());
                     if speaking || audio_sink.playback_control().is_playing() {
-                        if !cfg.allow_server_barge_in.load(Ordering::Acquire) {
+                        if !allow_barge {
                             tracing::debug!(
                                 session_id,
                                 "ignoring xAI S2S SpeechStarted during active playback (barge-in disabled)"
                             );
                             continue;
+                        }
+                        if !has_pending_confirm {
+                            cancel_active_tools(&active_tool_cancels, cfg.tools_runtime.as_ref());
                         }
                         resampler.reset();
                         let new_gen = audio_sink.flush_barge_in();
@@ -561,6 +590,13 @@ fn run_s2s_thread(
                             generation: new_gen,
                         });
                     } else {
+                        if allow_barge && !has_pending_confirm && !active_tool_cancels.is_empty() {
+                            tracing::debug!(
+                                session_id,
+                                "cancelling active S2S tool execution on server SpeechStarted barge-in"
+                            );
+                            cancel_active_tools(&active_tool_cancels, cfg.tools_runtime.as_ref());
+                        }
                         resampler.reset();
                     }
                 }
@@ -642,15 +678,19 @@ fn run_s2s_thread(
                         continue;
                     }
                     // Prune completed tool worker threads before spawning another.
-                    let mut still_running = Vec::with_capacity(tool_threads.len());
-                    for handle in tool_threads.drain(..) {
+                    let mut still_running_threads = Vec::with_capacity(tool_threads.len());
+                    let mut still_running_cancels = Vec::with_capacity(active_tool_cancels.len());
+                    for (handle, token) in tool_threads.drain(..).zip(active_tool_cancels.drain(..))
+                    {
                         if handle.is_finished() {
                             let _ = handle.join();
                         } else {
-                            still_running.push(handle);
+                            still_running_threads.push(handle);
+                            still_running_cancels.push(token);
                         }
                     }
-                    tool_threads = still_running;
+                    tool_threads = still_running_threads;
+                    active_tool_cancels = still_running_cancels;
 
                     let Some(rt) = cfg.tools_runtime.as_ref().map(Arc::clone) else {
                         if let Err(err) =
@@ -664,16 +704,27 @@ fn run_s2s_thread(
 
                     // Never block run_s2s_thread: execute tool (and any Tier 2 confirmation wait)
                     // on a short-lived worker thread so mic_rx, InputTranscript, and Shutdown stay live.
-                    let cancel = session_cancel.clone();
+                    let call_cancel = CancelToken::new();
+                    let worker_cancel = call_cancel.clone();
+                    let sess_cancel = session_cancel.clone();
                     let tx = tool_ctrl_tx.clone();
                     let stop = Arc::clone(shutdown_flag);
                     let worker_call_id = call_id.clone();
                     let spawned = thread::Builder::new()
                         .name("softwaked-s2s-tool".to_owned())
                         .spawn(move || {
-                            let out =
-                                rt.execute_for_model(&worker_call_id, &name, &arguments, &cancel);
-                            if !stop.load(Ordering::Acquire) && !cancel.is_cancelled() {
+                            let session_taint = rt.session_taint();
+                            let out = rt.execute_for_model(
+                                &worker_call_id,
+                                &name,
+                                &arguments,
+                                &worker_cancel,
+                                Some(session_taint),
+                            );
+                            if !stop.load(Ordering::Acquire)
+                                && !worker_cancel.is_cancelled()
+                                && !sess_cancel.is_cancelled()
+                            {
                                 let _ = tx.try_send(S2sControl::ToolResult {
                                     call_id: worker_call_id,
                                     output: out.content,
@@ -681,7 +732,10 @@ fn run_s2s_thread(
                             }
                         });
                     match spawned {
-                        Ok(handle) => tool_threads.push(handle),
+                        Ok(handle) => {
+                            tool_threads.push(handle);
+                            active_tool_cancels.push(call_cancel);
+                        }
                         Err(err) => {
                             let msg = format!("failed to spawn tool worker thread: {err}");
                             let _ = session.send_function_call_output(&call_id, &msg);
@@ -702,6 +756,7 @@ fn run_s2s_thread(
                     session.close();
                     join_tool_threads(
                         &session_cancel,
+                        &mut active_tool_cancels,
                         cfg.tools_runtime.as_ref(),
                         &mut tool_threads,
                     );
@@ -717,6 +772,7 @@ fn run_s2s_thread(
     session.close();
     join_tool_threads(
         &session_cancel,
+        &mut active_tool_cancels,
         cfg.tools_runtime.as_ref(),
         &mut tool_threads,
     );

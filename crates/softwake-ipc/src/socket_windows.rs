@@ -758,12 +758,28 @@ impl Client {
         call_id: impl Into<String>,
         approved: bool,
     ) -> Result<Status, CallError> {
+        self.respond_tool_confirm_with_options(call_id, approved, false)
+    }
+
+    /// Approve or deny a pending Tier 2 tool confirmation request, optionally
+    /// persisting an `"Always allow"` (`read_only`) per-tool override.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallError`] on transport failure or a rejected request.
+    pub fn respond_tool_confirm_with_options(
+        &mut self,
+        call_id: impl Into<String>,
+        approved: bool,
+        always_allow: bool,
+    ) -> Result<Status, CallError> {
         let id = self.allocate_id();
         self.round_trip(
             &ClientMessage::RespondToolConfirm {
                 id,
                 call_id: call_id.into(),
                 approved,
+                always_allow,
             },
             id,
         )
