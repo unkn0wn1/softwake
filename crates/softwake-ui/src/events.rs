@@ -58,6 +58,9 @@ fn connect_and_stream<R: Runtime>(
         initial.backend,
         initial.mic_muted,
     );
+    if initial.pending_confirm.is_some() {
+        crate::surface_hud_for_confirm(app);
+    }
     let _ = app.emit("softwake://status", &initial);
 
     // Block indefinitely waiting for daemon push frames (zero polling!).
@@ -68,22 +71,27 @@ fn connect_and_stream<R: Runtime>(
     loop {
         match client.read() {
             Ok(ServerMessage::Event { body }) => {
-                if let DaemonEvent::StateChanged {
-                    state,
-                    backend,
-                    mic_muted,
-                    ..
-                } = &body
-                {
-                    update_tray_state(
-                        app,
-                        status_item,
-                        icons,
-                        last_state,
-                        *state,
-                        *backend,
-                        *mic_muted,
-                    );
+                match &body {
+                    DaemonEvent::StateChanged {
+                        state,
+                        backend,
+                        mic_muted,
+                        ..
+                    } => {
+                        update_tray_state(
+                            app,
+                            status_item,
+                            icons,
+                            last_state,
+                            *state,
+                            *backend,
+                            *mic_muted,
+                        );
+                    }
+                    DaemonEvent::ToolConfirmRequested { .. } => {
+                        crate::surface_hud_for_confirm(app);
+                    }
+                    _ => {}
                 }
                 let _ = app.emit("softwake://event", &body);
             }

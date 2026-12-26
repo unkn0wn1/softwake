@@ -7,88 +7,137 @@
     <link rel="stylesheet" href="hud.css" />
   </head>
   <body data-mode="mini">
-    <!-- Compact Frameless Glass Mini-Bar -->
-    <div id="mini-bar" class="mini-bar glass-surface" data-tauri-drag-region>
-      <div class="mini-grip" data-tauri-drag-region title="Drag Softwake bar" aria-hidden="true">
-        <svg viewBox="0 0 10 18" width="10" height="18" fill="currentColor">
-          <circle cx="2.5" cy="3.5" r="1.25" />
-          <circle cx="7.5" cy="3.5" r="1.25" />
-          <circle cx="2.5" cy="9" r="1.25" />
-          <circle cx="7.5" cy="9" r="1.25" />
-          <circle cx="2.5" cy="14.5" r="1.25" />
-          <circle cx="7.5" cy="14.5" r="1.25" />
-        </svg>
+    <!-- Compact Frameless Glass Mini-Bar Stack -->
+    <div id="mini-stack" class="mini-stack">
+      <div
+        id="mini-confirm-bar"
+        class="mini-confirm-bar glass-surface"
+        role="alertdialog"
+        aria-live="assertive"
+        aria-label="Tool confirmation"
+        hidden
+      >
+        <div class="mini-confirm-row">
+          <span id="mini-confirm-tool" class="confirm-tool-badge">tool</span>
+          <span id="mini-confirm-summary" class="mini-confirm-summary" title=""></span>
+          <span id="mini-confirm-countdown" class="confirm-countdown">20s</span>
+          <div class="confirm-btn-group">
+            <button
+              id="mini-confirm-approve"
+              class="confirm-btn confirm-btn-approve"
+              type="button"
+            >
+              Confirm
+            </button>
+            <button
+              id="mini-confirm-cancel"
+              class="confirm-btn confirm-btn-cancel"
+              type="button"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+        <div class="confirm-progress-track" aria-hidden="true">
+          <div id="mini-confirm-progress" class="confirm-progress-bar"></div>
+        </div>
       </div>
 
-      <button
-        id="mini-state-btn"
-        class="mini-state-btn state-sleep"
-        type="button"
-        title="Sleep · local — Click to Wake"
-        aria-label="Toggle Sleep or Awake"
-      >
-        <span class="mini-pulse" aria-hidden="true"></span>
-        <span id="mini-state-glyph" class="mini-state-glyph" aria-hidden="true">
-          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M10 3v8" />
-            <path d="M6.5 6.8a5.5 5.5 0 1 0 7 0" />
+      <div id="mini-bar" class="mini-bar glass-surface" data-tauri-drag-region>
+        <div class="mini-grip" data-tauri-drag-region title="Drag Softwake bar" aria-hidden="true">
+          <svg viewBox="0 0 10 18" width="10" height="18" fill="currentColor">
+            <circle cx="2.5" cy="3.5" r="1.25" />
+            <circle cx="7.5" cy="3.5" r="1.25" />
+            <circle cx="2.5" cy="9" r="1.25" />
+            <circle cx="7.5" cy="9" r="1.25" />
+            <circle cx="2.5" cy="14.5" r="1.25" />
+            <circle cx="7.5" cy="14.5" r="1.25" />
           </svg>
-        </span>
-      </button>
+        </div>
 
-      <form id="mini-form" class="mini-form">
-        <input
-          id="mini-input"
-          class="mini-input"
-          type="text"
-          placeholder='Say "Hey Softwake" or type…'
-          autocomplete="off"
-          spellcheck="false"
-        />
+        <button
+          id="mini-state-btn"
+          class="mini-state-btn state-sleep"
+          type="button"
+          title="Sleep · local — Click to Wake"
+          aria-label="Toggle Sleep or Awake"
+        >
+          <span class="mini-pulse" aria-hidden="true"></span>
+          <span id="mini-state-glyph" class="mini-state-glyph" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10 3v8" />
+              <path d="M6.5 6.8a5.5 5.5 0 1 0 7 0" />
+            </svg>
+          </span>
+        </button>
+
+        <form id="mini-form" class="mini-form">
+          <input
+            id="mini-input"
+            class="mini-input"
+            type="text"
+            placeholder='Say "Hey Softwake" or type…'
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <span
+            id="mini-phase-dot"
+            class="mini-phase-dot phase-idle"
+            title="Idle"
+            aria-hidden="true"
+          ></span>
+        </form>
+
         <span
-          id="mini-phase-dot"
-          class="mini-phase-dot phase-idle"
-          title="Idle"
-          aria-hidden="true"
-        ></span>
-      </form>
+          id="mini-capture-badge"
+          class="capture-badge"
+          title="On-demand screen frame captured"
+          hidden
+        >
+          <svg viewBox="0 0 20 20" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 6.5h2.5l1.4-2h6.2l1.4 2H17a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 17 16.5H3A1.5 1.5 0 0 1 1.5 15V8A1.5 1.5 0 0 1 3 6.5Z" />
+            <circle cx="10" cy="11.5" r="2.75" />
+          </svg>
+          <span>SCREEN</span>
+        </span>
 
-      <div class="mini-actions">
-        <button
-          id="mini-mute"
-          class="mini-icon-btn"
-          type="button"
-          title="Mute microphone"
-          aria-label="Toggle microphone mute"
-        >
-          <svg id="mini-mute-icon" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="7" y="2.5" width="6" height="9" rx="3" />
-            <path d="M4.5 9.5a5.5 5.5 0 0 0 11 0" />
-            <path d="M10 15v2.5" />
-          </svg>
-        </button>
-        <button
-          id="mini-expand"
-          class="mini-icon-btn"
-          type="button"
-          title="Expand to Full HUD"
-          aria-label="Expand to Full HUD"
-        >
-          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M5 12.5 10 7.5l5 5" />
-          </svg>
-        </button>
-        <button
-          id="mini-hide"
-          class="mini-icon-btn"
-          type="button"
-          title="Hide to System Tray"
-          aria-label="Hide to System Tray"
-        >
-          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-            <path d="M5 14h10" />
-          </svg>
-        </button>
+        <div class="mini-actions">
+          <button
+            id="mini-mute"
+            class="mini-icon-btn"
+            type="button"
+            title="Mute microphone"
+            aria-label="Toggle microphone mute"
+          >
+            <svg id="mini-mute-icon" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="7" y="2.5" width="6" height="9" rx="3" />
+              <path d="M4.5 9.5a5.5 5.5 0 0 0 11 0" />
+              <path d="M10 15v2.5" />
+            </svg>
+          </button>
+          <button
+            id="mini-expand"
+            class="mini-icon-btn"
+            type="button"
+            title="Expand to Full HUD"
+            aria-label="Expand to Full HUD"
+          >
+            <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M5 12.5 10 7.5l5 5" />
+            </svg>
+          </button>
+          <button
+            id="mini-hide"
+            class="mini-icon-btn"
+            type="button"
+            title="Hide to System Tray"
+            aria-label="Hide to System Tray"
+          >
+            <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+              <path d="M5 14h10" />
+            </svg>
+          </button>
+        </div>
       </div>
     </div>
 
@@ -101,6 +150,18 @@
             <span id="hud-state" class="hud-state">sleep</span>
             <span id="hud-phase" class="phase-pill phase-idle">idle</span>
             <span id="hud-backend" class="backend-pill backend-local">local</span>
+            <span
+              id="hud-capture-badge"
+              class="capture-badge capture-badge-hud"
+              title="On-demand screen frame captured"
+              hidden
+            >
+              <svg viewBox="0 0 20 20" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 6.5h2.5l1.4-2h6.2l1.4 2H17a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 17 16.5H3A1.5 1.5 0 0 1 1.5 15V8A1.5 1.5 0 0 1 3 6.5Z" />
+                <circle cx="10" cy="11.5" r="2.75" />
+              </svg>
+              <span>SCREEN</span>
+            </span>
           </div>
           <div id="hud-detail" class="hud-detail" data-tauri-drag-region>Listening locally</div>
         </div>
@@ -149,6 +210,40 @@
       </div>
 
       <section id="hud-feed" class="hud-feed" aria-live="polite"></section>
+
+      <div
+        id="hud-confirm-card"
+        class="hud-confirm-card"
+        role="alertdialog"
+        aria-live="assertive"
+        aria-label="Tool confirmation"
+        hidden
+      >
+        <div class="hud-confirm-header">
+          <span id="hud-confirm-tool" class="confirm-tool-badge">tool</span>
+          <span id="hud-confirm-countdown" class="confirm-countdown">20s</span>
+        </div>
+        <div id="hud-confirm-summary" class="hud-confirm-summary"></div>
+        <div class="hud-confirm-actions">
+          <button
+            id="hud-confirm-approve"
+            class="confirm-btn confirm-btn-approve"
+            type="button"
+          >
+            Confirm
+          </button>
+          <button
+            id="hud-confirm-cancel"
+            class="confirm-btn confirm-btn-cancel"
+            type="button"
+          >
+            Cancel
+          </button>
+        </div>
+        <div class="confirm-progress-track" aria-hidden="true">
+          <div id="hud-confirm-progress" class="confirm-progress-bar"></div>
+        </div>
+      </div>
 
       <form id="hud-text-form" class="hud-composer">
         <input

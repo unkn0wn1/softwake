@@ -166,7 +166,8 @@ body {
   gap: 5px;
 }
 
-select {
+select,
+input[type="text"] {
   background: #101622;
   color: #e6edf3;
   border: 1px solid #2e3c54;
@@ -174,11 +175,113 @@ select {
   padding: 8px 10px;
   font-size: 0.85rem;
   outline: none;
+  width: 100%;
 }
 
 select:focus,
+input[type="text"]:focus,
 textarea:focus {
   border-color: #60a5fa;
+}
+
+input[type="text"]::placeholder {
+  color: #64748b;
+}
+
+.field-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.field-stack[hidden] {
+  display: none;
+}
+
+.subcard {
+  background: #101622;
+  border: 1px solid #212c40;
+  border-radius: 10px;
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.subcard-title {
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #93c5fd;
+}
+
+.mcp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mcp-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: #141c2b;
+  border: 1px solid #25334a;
+  border-radius: 8px;
+  padding: 7px 9px;
+}
+
+.mcp-item-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.mcp-id {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.8rem;
+  color: #e6edf3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mcp-badges {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.mcp-pill {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.mcp-transport {
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  color: #7dd3fc;
+  text-transform: uppercase;
+}
+
+.mcp-tier-read {
+  background: rgba(16, 185, 129, 0.16);
+  border: 1px solid rgba(52, 211, 153, 0.34);
+  color: #6ee7b7;
+}
+
+.mcp-tier-confirm {
+  background: rgba(245, 158, 11, 0.18);
+  border: 1px solid rgba(251, 191, 36, 0.4);
+  color: #fcd34d;
 }
 
 textarea {

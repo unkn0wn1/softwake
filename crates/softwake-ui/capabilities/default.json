@@ -31,6 +31,9 @@
     "allow-open-xai-verification-url",
     "allow-set-barge-in",
     "allow-set-phrases",
-    "allow-open-soul-folder"
+    "allow-open-soul-folder",
+    "allow-respond-tool-confirm",
+    "allow-set-tools-settings",
+    "allow-set-hud-confirm-expanded"
   ]
 }

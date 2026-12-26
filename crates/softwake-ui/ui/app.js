@@ -55,6 +55,23 @@ const phrasesError = document.getElementById("phrases-error");
 const btnApplyPhrases = document.getElementById("btn-apply-phrases");
 const btnResetPhrases = document.getElementById("btn-reset-phrases");
 
+const toolsEnabled = document.getElementById("tools-enabled");
+const toolsConfirmTimeout = document.getElementById("tools-confirm-timeout");
+const toolsConfirmTimeoutVal = document.getElementById("tools-confirm-timeout-val");
+const toolsScreenCapture = document.getElementById("tools-screen-capture");
+const toolsVisionProvider = document.getElementById("tools-vision-provider");
+const toolsVisionXaiModel = document.getElementById("tools-vision-xai-model");
+const toolsVisionLocalFields = document.getElementById("tools-vision-local-fields");
+const toolsVisionLocalEndpoint = document.getElementById("tools-vision-local-endpoint");
+const toolsVisionLocalModel = document.getElementById("tools-vision-local-model");
+const toolsOrcaEnabled = document.getElementById("tools-orca-enabled");
+const toolsOrcaEnv = document.getElementById("tools-orca-env");
+const toolsMcpList = document.getElementById("tools-mcp-list");
+const toolsOk = document.getElementById("tools-ok");
+const toolsError = document.getElementById("tools-error");
+const btnToolsApply = document.getElementById("btn-tools-apply");
+const btnToolsReset = document.getElementById("btn-tools-reset");
+
 const xaiAuthBadge = document.getElementById("xai-auth-badge");
 const xaiAuthDetail = document.getElementById("xai-auth-detail");
 const xaiOauthBox = document.getElementById("xai-oauth-box");
@@ -77,10 +94,24 @@ const DEFAULT_PHRASES = {
   hibernate: ["softwake hibernate"],
 };
 
+const DEFAULT_TOOLS = {
+  enabled: true,
+  confirm_timeout_secs: 20,
+  screen_capture_enabled: false,
+  vision_provider: "auto",
+  vision_xai_model: "grok-2-vision-latest",
+  vision_local_endpoint: null,
+  vision_local_model: null,
+  orca_enabled: true,
+  orca_environment: null,
+};
+
 let lastStatus = null;
 let backendDirty = false;
 let bargeInDirty = false;
 let phrasesDirty = false;
+let toolsDirty = false;
+let currentMcpServers = [];
 let currentAecDelayMs = null;
 let currentVerificationUrl = null;
 let oauthPollTimer = null;
@@ -199,6 +230,112 @@ function parsePhraseLines(raw) {
     .filter((line) => line.length > 0);
 }
 
+function updateToolsUiState() {
+  const secs = Math.round(Number(toolsConfirmTimeout.value) || DEFAULT_TOOLS.confirm_timeout_secs);
+  toolsConfirmTimeoutVal.textContent = `${secs} s`;
+  const provider = toolsVisionProvider.value || "auto";
+  toolsVisionLocalFields.hidden = provider === "xai";
+}
+
+function renderMcpServersList() {
+  toolsMcpList.textContent = "";
+  if (!Array.isArray(currentMcpServers) || currentMcpServers.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "hint";
+    empty.textContent =
+      "No external MCP servers configured yet — add entries under tools.mcp_servers in config.json.";
+    toolsMcpList.appendChild(empty);
+    return;
+  }
+
+  for (const srv of currentMcpServers) {
+    const row = document.createElement("div");
+    row.className = "mcp-item";
+
+    const left = document.createElement("label");
+    left.className = "mcp-item-left";
+
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = Boolean(srv.enabled);
+    checkbox.addEventListener("change", () => {
+      srv.enabled = checkbox.checked;
+      markToolsDirty();
+    });
+
+    const idSpan = document.createElement("span");
+    idSpan.className = "mcp-id";
+    idSpan.textContent = srv.id || "unnamed";
+    idSpan.title = srv.id || "unnamed";
+
+    left.appendChild(checkbox);
+    left.appendChild(idSpan);
+
+    const badges = document.createElement("div");
+    badges.className = "mcp-badges";
+
+    const transportBadge = document.createElement("span");
+    transportBadge.className = "mcp-pill mcp-transport";
+    transportBadge.textContent = srv.transport === "http" ? "http" : "stdio";
+
+    const tierBadge = document.createElement("span");
+    const isReadOnly = srv.default_tier === "read_only";
+    tierBadge.className = `mcp-pill ${isReadOnly ? "mcp-tier-read" : "mcp-tier-confirm"}`;
+    tierBadge.textContent = isReadOnly ? "Tier 1 Read" : "Tier 2 Confirm";
+
+    badges.appendChild(transportBadge);
+    badges.appendChild(tierBadge);
+
+    row.appendChild(left);
+    row.appendChild(badges);
+    toolsMcpList.appendChild(row);
+  }
+}
+
+function applyToolsToInputs(tools) {
+  toolsEnabled.checked = Boolean(tools.enabled);
+  const timeout =
+    typeof tools.confirm_timeout_secs === "number"
+      ? tools.confirm_timeout_secs
+      : DEFAULT_TOOLS.confirm_timeout_secs;
+  toolsConfirmTimeout.value = String(Math.max(5, Math.min(120, Math.round(timeout))));
+  toolsScreenCapture.checked = Boolean(tools.screen_capture_enabled);
+
+  const provider = ["auto", "xai", "local"].includes(tools.vision_provider)
+    ? tools.vision_provider
+    : DEFAULT_TOOLS.vision_provider;
+  toolsVisionProvider.value = provider;
+  toolsVisionXaiModel.value =
+    typeof tools.vision_xai_model === "string" && tools.vision_xai_model.trim().length > 0
+      ? tools.vision_xai_model
+      : DEFAULT_TOOLS.vision_xai_model;
+  toolsVisionLocalEndpoint.value =
+    typeof tools.vision_local_endpoint === "string" ? tools.vision_local_endpoint : "";
+  toolsVisionLocalModel.value =
+    typeof tools.vision_local_model === "string" ? tools.vision_local_model : "";
+
+  toolsOrcaEnabled.checked = Boolean(tools.orca_enabled);
+  toolsOrcaEnv.value =
+    typeof tools.orca_environment === "string" ? tools.orca_environment : "";
+
+  if (Array.isArray(tools.mcp_servers)) {
+    currentMcpServers = tools.mcp_servers.map((srv) => ({
+      id: String(srv.id || ""),
+      enabled: Boolean(srv.enabled),
+      transport: srv.transport === "http" ? "http" : "stdio",
+      default_tier:
+        srv.default_tier === "read_only" ? "read_only" : "confirm_required",
+    }));
+  }
+  renderMcpServersList();
+  updateToolsUiState();
+}
+
+function syncToolsFromDaemon(tools) {
+  if (!tools || toolsDirty) return;
+  applyToolsToInputs(tools);
+}
+
 function renderPhase(phase) {
   const value = phase || "idle";
   phasePill.textContent = value;
@@ -256,6 +393,9 @@ function renderStatus(status) {
   }
   if (status.phrases) {
     syncPhrasesFromDaemon(status.phrases);
+  }
+  if (status.tools) {
+    syncToolsFromDaemon(status.tools);
   }
 }
 
@@ -568,6 +708,73 @@ btnResetPhrases.addEventListener("click", async () => {
   await submitPhrases();
 });
 
+function markToolsDirty() {
+  toolsDirty = true;
+  updateToolsUiState();
+  clearInlineFeedback(toolsOk, toolsError, "tools");
+}
+
+toolsEnabled.addEventListener("change", markToolsDirty);
+toolsConfirmTimeout.addEventListener("input", markToolsDirty);
+toolsScreenCapture.addEventListener("change", markToolsDirty);
+toolsVisionProvider.addEventListener("change", markToolsDirty);
+toolsVisionXaiModel.addEventListener("input", markToolsDirty);
+toolsVisionLocalEndpoint.addEventListener("input", markToolsDirty);
+toolsVisionLocalModel.addEventListener("input", markToolsDirty);
+toolsOrcaEnabled.addEventListener("change", markToolsDirty);
+toolsOrcaEnv.addEventListener("input", markToolsDirty);
+
+async function submitTools() {
+  if (!invoke) return;
+  const localEndpoint = toolsVisionLocalEndpoint.value.trim();
+  const localModel = toolsVisionLocalModel.value.trim();
+  const orcaEnv = toolsOrcaEnv.value.trim();
+  const xaiModel = toolsVisionXaiModel.value.trim() || DEFAULT_TOOLS.vision_xai_model;
+
+  const payload = {
+    enabled: toolsEnabled.checked,
+    confirm_timeout_secs: Math.round(Number(toolsConfirmTimeout.value)),
+    screen_capture_enabled: toolsScreenCapture.checked,
+    vision_provider: toolsVisionProvider.value,
+    vision_xai_model: xaiModel,
+    vision_local_endpoint: localEndpoint.length > 0 ? localEndpoint : null,
+    vision_local_model: localModel.length > 0 ? localModel : null,
+    orca_enabled: toolsOrcaEnabled.checked,
+    orca_environment: orcaEnv.length > 0 ? orcaEnv : null,
+    mcp_servers: currentMcpServers.map((srv) => ({
+      id: srv.id,
+      enabled: Boolean(srv.enabled),
+      transport: srv.transport,
+      default_tier: srv.default_tier,
+    })),
+  };
+
+  btnToolsApply.disabled = true;
+  btnToolsReset.disabled = true;
+  try {
+    const status = await invoke("set_tools_settings", { tools: payload });
+    toolsDirty = false;
+    setError(null);
+    renderStatus(status);
+    showInlineOk(toolsOk, toolsError, "tools", "Saved");
+  } catch (err) {
+    showInlineError(toolsOk, toolsError, "tools", err);
+  } finally {
+    btnToolsApply.disabled = false;
+    btnToolsReset.disabled = false;
+  }
+}
+
+btnToolsApply.addEventListener("click", submitTools);
+btnToolsReset.addEventListener("click", async () => {
+  toolsDirty = true;
+  applyToolsToInputs({
+    ...DEFAULT_TOOLS,
+    mcp_servers: currentMcpServers,
+  });
+  await submitTools();
+});
+
 btnXaiSignin.addEventListener("click", async () => {
   if (!invoke) return;
   stopOauthPolling();
@@ -664,6 +871,16 @@ async function init() {
         if (ev.phrases) {
           syncPhrasesFromDaemon(ev.phrases);
         }
+      } else if (ev.event === "tools_settings_changed") {
+        if (lastStatus && ev.tools) {
+          lastStatus = {
+            ...lastStatus,
+            tools: ev.tools,
+          };
+        }
+        if (ev.tools) {
+          syncToolsFromDaemon(ev.tools);
+        }
       } else if (ev.event === "error") {
         setError(ev.message);
       }
@@ -671,6 +888,7 @@ async function init() {
   }
 
   updateBargeInReadouts();
+  updateToolsUiState();
 
   if (invoke) {
     invoke("app_build_info")

@@ -2,6 +2,15 @@ const invoke = window.__TAURI__?.core?.invoke;
 const listen = window.__TAURI__?.event?.listen;
 
 // Mini-Bar elements
+const miniBar = document.getElementById("mini-bar");
+const miniConfirmBar = document.getElementById("mini-confirm-bar");
+const miniConfirmTool = document.getElementById("mini-confirm-tool");
+const miniConfirmSummary = document.getElementById("mini-confirm-summary");
+const miniConfirmCountdown = document.getElementById("mini-confirm-countdown");
+const miniConfirmProgress = document.getElementById("mini-confirm-progress");
+const miniConfirmApprove = document.getElementById("mini-confirm-approve");
+const miniConfirmCancel = document.getElementById("mini-confirm-cancel");
+const miniCaptureBadge = document.getElementById("mini-capture-badge");
 const miniStateBtn = document.getElementById("mini-state-btn");
 const miniStateGlyph = document.getElementById("mini-state-glyph");
 const miniForm = document.getElementById("mini-form");
@@ -13,16 +22,25 @@ const miniExpandBtn = document.getElementById("mini-expand");
 const miniHideBtn = document.getElementById("mini-hide");
 
 // Full HUD elements
+const fullHud = document.getElementById("full-hud");
 const hudOrb = document.getElementById("hud-orb");
 const hudState = document.getElementById("hud-state");
 const hudPhase = document.getElementById("hud-phase");
 const hudBackend = document.getElementById("hud-backend");
+const hudCaptureBadge = document.getElementById("hud-capture-badge");
 const hudDetail = document.getElementById("hud-detail");
 const hudLevelBar = document.getElementById("hud-level-bar");
 const hudSetupBanner = document.getElementById("hud-setup-banner");
 const hudSetupTitle = document.getElementById("hud-setup-title");
 const hudSetupDetail = document.getElementById("hud-setup-detail");
 const hudFeed = document.getElementById("hud-feed");
+const hudConfirmCard = document.getElementById("hud-confirm-card");
+const hudConfirmTool = document.getElementById("hud-confirm-tool");
+const hudConfirmCountdown = document.getElementById("hud-confirm-countdown");
+const hudConfirmSummary = document.getElementById("hud-confirm-summary");
+const hudConfirmProgress = document.getElementById("hud-confirm-progress");
+const hudConfirmApprove = document.getElementById("hud-confirm-approve");
+const hudConfirmCancel = document.getElementById("hud-confirm-cancel");
 const hudTextForm = document.getElementById("hud-text-form");
 const hudTextInput = document.getElementById("hud-text-input");
 const hudTextSend = document.getElementById("hud-text-send");
@@ -37,6 +55,9 @@ const btnHide = document.getElementById("hud-hide");
 const btnControls = document.getElementById("hud-controls");
 
 const MAX_FEED_ITEMS = 40;
+const CONFIRM_TICK_MS = 250;
+const SCREEN_CAPTURE_MIN_MS = 1400;
+const SCREEN_CAPTURE_SAFETY_MS = 10000;
 
 const GLYPH_SLEEP = `
   <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -103,10 +124,194 @@ let userDirty = false;
 let showingLiveTranscript = false;
 let lastTurnCompleted = false;
 
+// Tier 2 tool confirmation banner state
+let activeConfirm = null;
+let confirmTimer = null;
+let confirmSubmitting = false;
+
+// Phase 2b on-demand screen capture flash state
+let captureFlashUntil = 0;
+let captureFlashTimer = null;
+let captureFlashSafetyTimer = null;
+
+function syncMiniConfirmExpansion(expanded) {
+  if (!invoke || currentMode !== "mini") return;
+  invoke("set_hud_confirm_expanded", { expanded: Boolean(expanded) }).catch(
+    () => {},
+  );
+}
+
 function setMode(mode) {
   const normalized = mode === "full" ? "full" : "mini";
   currentMode = normalized;
   document.body.dataset.mode = normalized;
+  if (normalized === "mini" && activeConfirm) {
+    syncMiniConfirmExpansion(true);
+  }
+}
+
+function setConfirmButtonsDisabled(disabled) {
+  miniConfirmApprove.disabled = disabled;
+  miniConfirmCancel.disabled = disabled;
+  hudConfirmApprove.disabled = disabled;
+  hudConfirmCancel.disabled = disabled;
+}
+
+function updateConfirmCountdown() {
+  if (!activeConfirm) return;
+  const remainingMs = Math.max(0, activeConfirm.deadlineMs - Date.now());
+  const remainingSecs = Math.ceil(remainingMs / 1000);
+  const pct =
+    activeConfirm.timeoutMs > 0
+      ? Math.max(0, Math.min(100, (remainingMs / activeConfirm.timeoutMs) * 100))
+      : 0;
+  const label = `${remainingSecs}s`;
+
+  miniConfirmCountdown.textContent = label;
+  hudConfirmCountdown.textContent = label;
+  miniConfirmProgress.style.width = `${pct.toFixed(1)}%`;
+  hudConfirmProgress.style.width = `${pct.toFixed(1)}%`;
+}
+
+function stopConfirmTimer() {
+  if (confirmTimer !== null) {
+    clearInterval(confirmTimer);
+    confirmTimer = null;
+  }
+}
+
+function showPendingConfirm(req) {
+  if (!req || !req.call_id) return;
+  if (activeConfirm && activeConfirm.callId === req.call_id) {
+    miniConfirmBar.hidden = false;
+    hudConfirmCard.hidden = false;
+    if (currentMode === "mini") {
+      syncMiniConfirmExpansion(true);
+    }
+    return;
+  }
+
+  stopConfirmTimer();
+  const timeoutMs = Math.max(1000, Number(req.timeout_ms) || 20000);
+  activeConfirm = {
+    callId: String(req.call_id),
+    toolName: String(req.tool_name || "tool"),
+    summary: String(req.summary || "Confirm tool action"),
+    timeoutMs,
+    deadlineMs: Date.now() + timeoutMs,
+  };
+  confirmSubmitting = false;
+
+  miniConfirmTool.textContent = activeConfirm.toolName;
+  miniConfirmTool.title = activeConfirm.toolName;
+  miniConfirmSummary.textContent = activeConfirm.summary;
+  miniConfirmSummary.title = activeConfirm.summary;
+
+  hudConfirmTool.textContent = activeConfirm.toolName;
+  hudConfirmSummary.textContent = activeConfirm.summary;
+
+  setConfirmButtonsDisabled(false);
+  updateConfirmCountdown();
+
+  miniConfirmBar.hidden = false;
+  hudConfirmCard.hidden = false;
+  syncMiniConfirmExpansion(true);
+
+  confirmTimer = setInterval(updateConfirmCountdown, CONFIRM_TICK_MS);
+}
+
+function clearPendingConfirm(expectedCallId = null) {
+  if (expectedCallId && activeConfirm && activeConfirm.callId !== expectedCallId) {
+    return;
+  }
+  const hadConfirm = activeConfirm !== null || !miniConfirmBar.hidden || !hudConfirmCard.hidden;
+  stopConfirmTimer();
+  activeConfirm = null;
+  confirmSubmitting = false;
+  setConfirmButtonsDisabled(false);
+  miniConfirmBar.hidden = true;
+  hudConfirmCard.hidden = true;
+  miniConfirmProgress.style.width = "100%";
+  hudConfirmProgress.style.width = "100%";
+  if (hadConfirm) {
+    syncMiniConfirmExpansion(false);
+  }
+}
+
+async function respondToConfirm(approved) {
+  if (!activeConfirm || confirmSubmitting || !invoke) return;
+  const callId = activeConfirm.callId;
+  confirmSubmitting = true;
+  setConfirmButtonsDisabled(true);
+  try {
+    const status = await invoke("respond_tool_confirm", { callId, approved });
+    applyStatus(status);
+  } catch (err) {
+    const message = String(err);
+    hudDetail.textContent = message;
+    appendBubble("error", message);
+    if (activeConfirm && activeConfirm.callId === callId) {
+      confirmSubmitting = false;
+      setConfirmButtonsDisabled(false);
+    }
+  }
+}
+
+function clearScreenCaptureFlashNow() {
+  if (captureFlashTimer !== null) {
+    clearTimeout(captureFlashTimer);
+    captureFlashTimer = null;
+  }
+  if (captureFlashSafetyTimer !== null) {
+    clearTimeout(captureFlashSafetyTimer);
+    captureFlashSafetyTimer = null;
+  }
+  captureFlashUntil = 0;
+  miniBar.classList.remove("capture-flash");
+  fullHud.classList.remove("capture-flash");
+  miniCaptureBadge.hidden = true;
+  hudCaptureBadge.hidden = true;
+}
+
+function triggerScreenCaptureFlash() {
+  if (captureFlashTimer !== null) {
+    clearTimeout(captureFlashTimer);
+    captureFlashTimer = null;
+  }
+  if (captureFlashSafetyTimer !== null) {
+    clearTimeout(captureFlashSafetyTimer);
+    captureFlashSafetyTimer = null;
+  }
+  captureFlashUntil = Date.now() + SCREEN_CAPTURE_MIN_MS;
+
+  miniBar.classList.remove("capture-flash");
+  fullHud.classList.remove("capture-flash");
+  void miniBar.offsetWidth;
+  miniBar.classList.add("capture-flash");
+  fullHud.classList.add("capture-flash");
+  miniCaptureBadge.hidden = false;
+  hudCaptureBadge.hidden = false;
+
+  captureFlashSafetyTimer = setTimeout(() => {
+    captureFlashSafetyTimer = null;
+    clearScreenCaptureFlashNow();
+  }, SCREEN_CAPTURE_SAFETY_MS);
+}
+
+function endScreenCaptureFlash() {
+  if (captureFlashTimer !== null) {
+    clearTimeout(captureFlashTimer);
+    captureFlashTimer = null;
+  }
+  const remaining = captureFlashUntil - Date.now();
+  if (remaining > 0) {
+    captureFlashTimer = setTimeout(() => {
+      captureFlashTimer = null;
+      clearScreenCaptureFlashNow();
+    }, remaining);
+  } else {
+    clearScreenCaptureFlashNow();
+  }
 }
 
 function clearLiveTranscriptIfUnedited() {
@@ -290,6 +495,11 @@ function applyStatus(status) {
   } else if (!status.capture_running) {
     applyAudioLevel(0, false);
   }
+  if (status.pending_confirm && currentState === "awake") {
+    showPendingConfirm(status.pending_confirm);
+  } else if (!status.pending_confirm || currentState !== "awake") {
+    clearPendingConfirm();
+  }
   updateControls();
 }
 
@@ -336,6 +546,7 @@ function handleDaemonEvent(ev) {
       if (currentState !== "awake") {
         activeAssistantBubble = null;
         clearLiveTranscriptIfUnedited();
+        clearPendingConfirm();
       }
       if (!ev.capture_running) {
         applyAudioLevel(0, false);
@@ -406,6 +617,44 @@ function handleDaemonEvent(ev) {
       clearLiveTranscriptIfUnedited();
       hudDetail.textContent = "Barge-in interrupted speech";
       appendBubble("system", "Interrupted (barge-in)");
+      break;
+
+    case "tool_confirm_requested":
+      showPendingConfirm(ev);
+      hudDetail.textContent = `Confirm ${ev.tool_name || "tool"}?`;
+      break;
+
+    case "tool_confirm_resolved": {
+      clearPendingConfirm(ev.call_id);
+      const outcome = ev.approved ? "approved" : "cancelled";
+      const reason = ev.reason ? ` (${ev.reason})` : "";
+      appendBubble("system", `Tool confirmation ${outcome}${reason}`);
+      break;
+    }
+
+    case "tool_execution_started": {
+      const tierLabel = ev.tier === "read_only" ? "Tier 1" : "Tier 2";
+      const name = ev.tool_name || "tool";
+      hudDetail.textContent = `Running ${name}…`;
+      appendBubble("tool", `Running ${name} (${tierLabel})…`);
+      break;
+    }
+
+    case "tool_execution_finished": {
+      const name = ev.tool_name || "tool";
+      const summary = ev.summary || (ev.ok ? "completed" : "failed");
+      hudDetail.textContent = ev.ok ? `${name} done` : `${name} failed`;
+      appendBubble(ev.ok ? "tool" : "error", `${ev.ok ? "✓" : "✕"} ${name}: ${summary}`);
+      break;
+    }
+
+    case "screen_capture_indicator":
+      if (ev.active) {
+        triggerScreenCaptureFlash();
+        hudDetail.textContent = ev.detail || "Capturing single screen frame…";
+      } else {
+        endScreenCaptureFlash();
+      }
       break;
 
     case "error":
@@ -505,6 +754,16 @@ miniHideBtn.addEventListener("click", () => {
   if (invoke) invoke("hide_hud").catch(() => {});
 });
 
+miniConfirmApprove.addEventListener("click", () => respondToConfirm(true));
+miniConfirmCancel.addEventListener("click", () => respondToConfirm(false));
+hudConfirmApprove.addEventListener("click", () => respondToConfirm(true));
+hudConfirmCancel.addEventListener("click", () => respondToConfirm(false));
+
+window.addEventListener("beforeunload", () => {
+  stopConfirmTimer();
+  clearScreenCaptureFlashNow();
+});
+
 // Full HUD interactions
 btnWake.addEventListener("click", () => runCmd("wake"));
 btnSleep.addEventListener("click", () => runCmd("sleep"));
@@ -553,6 +812,8 @@ async function init() {
       connected = false;
       hudDetail.textContent = "Daemon unreachable — waiting…";
       applyAudioLevel(0, false);
+      clearPendingConfirm();
+      clearScreenCaptureFlashNow();
       updateControls();
     });
   }
