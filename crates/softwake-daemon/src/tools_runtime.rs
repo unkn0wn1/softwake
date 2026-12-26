@@ -1,0 +1,689 @@
+//! Guarded Phase 2 tool runtime (`ToolsRuntime`) wiring `softwake-tools` into
+//! both xAI S2S and local `LocalConversationEngine` execution paths.
+//!
+//! Hard invariants enforced here:
+//! - **Zero tools / zero MCP in Sleep or Hibernate:** `is_awake` is synchronized
+//!   strictly with `softwake_state::Machine::permit_tool_dispatch().is_ok()`.
+//!   MCP stdio subprocesses are NEVER spawned during boot (`Sleep`) or while
+//!   `is_awake == false`, and [`ToolsRuntime::shutdown_mcp_servers`] tears down
+//!   every active MCP client synchronously inside `Effect::ReleaseActingResources`.
+//! - **Zero locks held across tool execution or confirmation waits:** tool
+//!   dispatch snapshots `Arc<ToolRegistry>` under a brief read lock and releases
+//!   it immediately before calling `ToolRegistry::execute`.
+//! - **Fail-closed Tier 2 confirmation:** [`ConfirmationHub`] notifies the
+//!   Supervisor via [`SupervisorConfirmNotifier`] and unblocks immediately on
+//!   UI approval/denial, typed/spoken confirmation, timeout, barge-in, or `Sleep`.
+
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
+
+use softwake_tools::{
+    CaptureScreenTool, ClipboardBackend, ConfirmNotifier, ConfirmOutcome, ConfirmationHub,
+    ExecutionContext, LauncherBackend, LauncherConfig, McpClient, McpToolHandler, OrcaBridgeConfig,
+    OrcaCommandRunner, OsClipboard, OsLauncher, OsOrcaRunner, OsScreenCapturer, PendingConfirmInfo,
+    ScreenCaptureConfig, ScreenCapturer, ToolError, ToolHandler, ToolOutput, ToolRegistry,
+    ToolSpec, ToolTier, VisionAnalyzer, register_clipboard_tools, register_launcher_tools,
+    register_orca_tools,
+};
+use softwake_voice::{
+    CancelToken, LocalVisionConfig, OpenAiVisionClient, ToolDefinition, ToolTurnDispatcher,
+    VisionBackendConfig, XaiVisionConfig,
+};
+
+use crate::config::{PersistedToolsConfig, PersistedVisionConfig, tool_tier_to_wire};
+use crate::setup::DEFAULT_LLM_URL;
+use crate::supervisor::SupervisorMsg;
+
+/// Injectable OS/tool backends for [`ToolsRuntime`].
+///
+/// Production uses [`ToolsBackends::default`] (real OS clipboard, launcher,
+/// `orca` CLI runner, single-frame screen capturer, and [`OpenAiVisionClient`]).
+/// Integration tests inject deterministic mocks and short confirmation timeouts.
+pub struct ToolsBackends {
+    /// Runner for built-in `orca_status` and `orca_send_message` tools.
+    pub orca_runner: Arc<dyn OrcaCommandRunner>,
+    /// Backend for built-in `clipboard_read` and `clipboard_write` tools.
+    pub clipboard: Arc<dyn ClipboardBackend>,
+    /// Backend for built-in `open_url`, `launch_app`, and `media_control` tools.
+    pub launcher: Arc<dyn LauncherBackend>,
+    /// Backend for single-frame `capture_screen` capture.
+    pub screen_capturer: Arc<dyn ScreenCapturer>,
+    /// Optional mock vision analyzer overriding [`OpenAiVisionClient`].
+    pub vision_analyzer_override: Option<Arc<dyn VisionAnalyzer>>,
+    /// Extra registered tool handlers (primarily for deterministic E2E tests).
+    pub extra_tools: Vec<Arc<dyn ToolHandler>>,
+    /// Optional sub-second confirmation timeout override (for fast timeout tests).
+    pub confirm_timeout_override: Option<Duration>,
+}
+
+impl Default for ToolsBackends {
+    fn default() -> Self {
+        Self {
+            orca_runner: Arc::new(OsOrcaRunner),
+            clipboard: Arc::new(OsClipboard),
+            launcher: Arc::new(OsLauncher),
+            screen_capturer: Arc::new(OsScreenCapturer),
+            vision_analyzer_override: None,
+            extra_tools: Vec::new(),
+            confirm_timeout_override: None,
+        }
+    }
+}
+
+impl fmt::Debug for ToolsBackends {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ToolsBackends")
+            .field(
+                "has_vision_override",
+                &self.vision_analyzer_override.is_some(),
+            )
+            .field("extra_tools_count", &self.extra_tools.len())
+            .field("confirm_timeout_override", &self.confirm_timeout_override)
+            .finish_non_exhaustive()
+    }
+}
+
+/// [`ConfirmNotifier`] forwarding Tier 2 confirmation lifecycle events into the
+/// Supervisor actor channel.
+struct SupervisorConfirmNotifier {
+    supervisor_tx: SyncSender<SupervisorMsg>,
+}
+
+impl ConfirmNotifier for SupervisorConfirmNotifier {
+    fn on_requested(&self, info: &PendingConfirmInfo) {
+        let _ = self
+            .supervisor_tx
+            .send(SupervisorMsg::ToolConfirmRequested(info.clone()));
+    }
+
+    fn on_resolved(&self, call_id: &str, tool_name: &str, outcome: ConfirmOutcome) {
+        let _ = self.supervisor_tx.send(SupervisorMsg::ToolConfirmResolved {
+            call_id: call_id.to_owned(),
+            tool_name: tool_name.to_owned(),
+            outcome,
+        });
+    }
+}
+
+/// RAII guard clearing the screen-capture UI flash indicator once `capture_screen` finishes.
+struct ScreenCaptureFlashGuard<'a> {
+    fired: &'a AtomicBool,
+    supervisor_tx: &'a SyncSender<SupervisorMsg>,
+}
+
+impl Drop for ScreenCaptureFlashGuard<'_> {
+    fn drop(&mut self) {
+        if self.fired.load(Ordering::Acquire) {
+            let _ = self
+                .supervisor_tx
+                .try_send(SupervisorMsg::ScreenCaptureIndicator {
+                    active: false,
+                    detail: None,
+                });
+        }
+    }
+}
+
+struct RuntimeSnapshot {
+    generation: u64,
+    config: PersistedToolsConfig,
+    registry: Arc<ToolRegistry>,
+    mcp_clients: Vec<Arc<McpClient>>,
+    mcp_discovered: bool,
+}
+
+/// Thread-safe guarded tool runtime shared across Supervisor, Worker, and S2S threads.
+pub struct ToolsRuntime {
+    is_awake: Arc<AtomicBool>,
+    confirm_hub: Arc<ConfirmationHub>,
+    supervisor_tx: SyncSender<SupervisorMsg>,
+    backends: ToolsBackends,
+    state: RwLock<RuntimeSnapshot>,
+}
+
+impl fmt::Debug for ToolsRuntime {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ToolsRuntime")
+            .field("is_awake", &self.is_awake())
+            .field("enabled", &self.is_enabled())
+            .field("has_pending_confirm", &self.confirm_hub.has_pending())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ToolsRuntime {
+    /// Construct a new [`ToolsRuntime`] strictly in passive mode (zero MCP
+    /// subprocesses spawned and zero network calls).
+    #[must_use]
+    pub fn new(
+        config: PersistedToolsConfig,
+        is_awake: Arc<AtomicBool>,
+        supervisor_tx: SyncSender<SupervisorMsg>,
+        backends: ToolsBackends,
+    ) -> Self {
+        let notifier = Arc::new(SupervisorConfirmNotifier {
+            supervisor_tx: supervisor_tx.clone(),
+        });
+        let confirm_hub = Arc::new(ConfirmationHub::with_notifier(notifier));
+        let registry = Arc::new(build_base_registry(&config, &backends));
+        let mcp_clients = build_lazy_mcp_clients(&config);
+
+        Self {
+            is_awake,
+            confirm_hub,
+            supervisor_tx,
+            backends,
+            state: RwLock::new(RuntimeSnapshot {
+                generation: 1,
+                config,
+                registry,
+                mcp_clients,
+                mcp_discovered: false,
+            }),
+        }
+    }
+
+    /// Return whether the hard `Awake` gate currently permits tool dispatch.
+    #[must_use]
+    pub fn is_awake(&self) -> bool {
+        self.is_awake.load(Ordering::Acquire)
+    }
+
+    /// Return whether tool execution is enabled by configuration.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .config
+            .enabled
+    }
+
+    /// Return the configured maximum multi-step tool loop iterations (`1..=8`).
+    #[must_use]
+    pub fn max_tool_steps(&self) -> usize {
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .config
+            .max_tool_steps
+    }
+
+    /// Access the shared Tier 2 [`ConfirmationHub`].
+    #[must_use]
+    pub const fn confirmation_hub(&self) -> &Arc<ConfirmationHub> {
+        &self.confirm_hub
+    }
+
+    /// Reconfigure built-in tools and lazy MCP clients after `SetToolsSettings`.
+    ///
+    /// Never spawns MCP subprocesses here (connection remains strictly lazy
+    /// while `Awake`) and shuts down replaced MCP clients outside the lock.
+    pub fn reconfigure(&self, next_config: PersistedToolsConfig) {
+        let next_registry = Arc::new(build_base_registry(&next_config, &self.backends));
+        let next_mcp_clients = build_lazy_mcp_clients(&next_config);
+
+        let old_clients = {
+            let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.config = next_config;
+            guard.registry = next_registry;
+            guard.mcp_discovered = false;
+            std::mem::replace(&mut guard.mcp_clients, next_mcp_clients)
+        };
+
+        for client in old_clients {
+            client.shutdown();
+        }
+    }
+
+    /// Lazily connect enabled MCP servers and register their discovered tools.
+    ///
+    /// Strictly refuses to spawn or connect when `!self.is_awake()` or tools are disabled.
+    pub fn ensure_mcp_connected(&self) {
+        if !self.is_awake() {
+            return;
+        }
+
+        let (generation, clients) = {
+            let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+            if !guard.config.enabled || guard.mcp_discovered || guard.mcp_clients.is_empty() {
+                return;
+            }
+            (guard.generation, guard.mcp_clients.clone())
+        };
+
+        let mut discovered = Vec::new();
+        for client in &clients {
+            if !self.is_awake() {
+                for c in &clients {
+                    c.shutdown();
+                }
+                return;
+            }
+            match client.list_tools() {
+                Ok(tools) => {
+                    tracing::info!(
+                        server = client.server_id(),
+                        tool_count = tools.len(),
+                        "connected MCP server and discovered tools"
+                    );
+                    discovered.push((Arc::clone(client), tools));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        server = client.server_id(),
+                        error = %err,
+                        "failed to connect/discover tools from MCP server"
+                    );
+                }
+            }
+        }
+
+        if !self.is_awake() {
+            for c in &clients {
+                c.shutdown();
+            }
+            return;
+        }
+
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        if guard.generation != generation || !self.is_awake() {
+            drop(guard);
+            for c in &clients {
+                c.shutdown();
+            }
+            return;
+        }
+
+        let mut next_registry = build_base_registry(&guard.config, &self.backends);
+        for (client, tools) in discovered {
+            for info in tools {
+                next_registry.register(Arc::new(McpToolHandler::new(Arc::clone(&client), info)));
+            }
+        }
+        guard.registry = Arc::new(next_registry);
+        guard.mcp_discovered = true;
+    }
+
+    /// Tear down every active MCP client/subprocess synchronously and strip MCP
+    /// handlers from the registry.
+    ///
+    /// Called inside `Effect::ReleaseActingResources` (`Sleep` / `Hibernate`) and
+    /// on daemon exit so zero MCP child processes ever survive outside `Awake`.
+    pub fn shutdown_mcp_servers(&self) {
+        let clients = {
+            let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+            guard.generation = guard.generation.wrapping_add(1);
+            if guard.mcp_discovered {
+                guard.registry = Arc::new(build_base_registry(&guard.config, &self.backends));
+                guard.mcp_discovered = false;
+            }
+            guard.mcp_clients.clone()
+        };
+
+        for client in clients {
+            client.shutdown();
+        }
+    }
+
+    /// Return model-visible [`ToolSpec`] definitions for currently enabled tools.
+    ///
+    /// Returns an empty list when `!self.is_awake()` or `!tools.enabled`.
+    /// Omits `capture_screen` from advertised specs while `screen_capture_enabled` is `false`.
+    #[must_use]
+    pub fn tool_specs(&self) -> Vec<ToolSpec> {
+        if !self.is_awake() {
+            return Vec::new();
+        }
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        if !guard.config.enabled {
+            return Vec::new();
+        }
+        let screen_enabled = guard.config.screen_capture_enabled;
+        guard
+            .registry
+            .specs()
+            .into_iter()
+            .filter(|spec| screen_enabled || spec.name != "capture_screen")
+            .collect()
+    }
+
+    /// Execute one guarded tool call, returning structured `Result<ToolOutput, ToolError>`.
+    ///
+    /// Never holds any internal lock across confirmation waits or tool execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError::NotAwake`], [`ToolError::Disabled`],
+    /// [`ToolError::ConfirmationDenied`], [`ToolError::ConfirmationTimedOut`],
+    /// [`ToolError::Cancelled`], or handler errors.
+    pub fn execute_checked(
+        &self,
+        call_id: &str,
+        name: &str,
+        arguments_json: &str,
+        cancel: &CancelToken,
+    ) -> Result<ToolOutput, ToolError> {
+        // Hard Awake Gate: fail closed immediately before touching anything.
+        if !self.is_awake() {
+            tracing::warn!(call_id, tool = name, "blocked tool dispatch outside Awake");
+            return Err(ToolError::NotAwake);
+        }
+
+        let (registry, enabled, confirm_timeout) = {
+            let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+            let timeout = self
+                .backends
+                .confirm_timeout_override
+                .unwrap_or_else(|| Duration::from_secs(guard.config.confirm_timeout_secs));
+            (Arc::clone(&guard.registry), guard.config.enabled, timeout)
+        };
+
+        if !enabled {
+            return Err(ToolError::Disabled(
+                "tools are disabled in configuration".to_owned(),
+            ));
+        }
+
+        let effective_tier = registry.get(name).map_or(ToolTier::ConfirmRequired, |h| {
+            registry.policy().effective_tier(name, h.spec().tier)
+        });
+
+        let _ = self
+            .supervisor_tx
+            .send(SupervisorMsg::ToolExecutionStarted {
+                call_id: call_id.to_owned(),
+                tool_name: name.to_owned(),
+                tier: tool_tier_to_wire(effective_tier),
+            });
+
+        let flash_fired = AtomicBool::new(false);
+        let _flash_guard = ScreenCaptureFlashGuard {
+            fired: &flash_fired,
+            supervisor_tx: &self.supervisor_tx,
+        };
+        let flash_detail = format!("Capturing screen for {name}");
+        let on_screen_capture = || {
+            flash_fired.store(true, Ordering::Release);
+            let _ = self
+                .supervisor_tx
+                .send(SupervisorMsg::ScreenCaptureIndicator {
+                    active: true,
+                    detail: Some(flash_detail.clone()),
+                });
+        };
+
+        let is_awake = || self.is_awake.load(Ordering::Acquire);
+        let is_cancelled = || cancel.is_cancelled();
+        let ctx = ExecutionContext::new(&is_awake, &is_cancelled, &self.confirm_hub)
+            .with_confirm_timeout(confirm_timeout)
+            .with_screen_capture_hook(&on_screen_capture);
+
+        let result = registry.execute(call_id, name, arguments_json, &ctx);
+
+        let (ok, summary) = match &result {
+            Ok(out) => (out.ok, out.summary.clone()),
+            Err(err) => (false, err.to_string()),
+        };
+        let _ = self
+            .supervisor_tx
+            .send(SupervisorMsg::ToolExecutionFinished {
+                call_id: call_id.to_owned(),
+                tool_name: name.to_owned(),
+                ok,
+                summary,
+            });
+
+        result
+    }
+
+    /// Execute one guarded tool call and convert errors into structured model-facing
+    /// [`ToolOutput::failure`] payloads (never panicking or crashing the voice loop).
+    #[must_use]
+    pub fn execute_for_model(
+        &self,
+        call_id: &str,
+        name: &str,
+        arguments_json: &str,
+        cancel: &CancelToken,
+    ) -> ToolOutput {
+        match self.execute_checked(call_id, name, arguments_json, cancel) {
+            Ok(output) => output,
+            Err(err) => {
+                let msg = err.to_string();
+                ToolOutput::failure(msg.clone(), msg)
+            }
+        }
+    }
+}
+
+/// [`ToolTurnDispatcher`] adapter allowing `LocalConversationEngine` to dispatch
+/// local LLM tool calls through [`ToolsRuntime`].
+#[derive(Debug, Clone)]
+pub struct DaemonToolDispatcher {
+    runtime: Arc<ToolsRuntime>,
+}
+
+impl DaemonToolDispatcher {
+    /// Wrap a shared [`ToolsRuntime`] as a [`ToolTurnDispatcher`].
+    #[must_use]
+    pub const fn new(runtime: Arc<ToolsRuntime>) -> Self {
+        Self { runtime }
+    }
+}
+
+impl ToolTurnDispatcher for DaemonToolDispatcher {
+    fn tool_definitions(&self) -> Vec<ToolDefinition> {
+        if !self.runtime.is_awake() || !self.runtime.is_enabled() {
+            return Vec::new();
+        }
+        self.runtime.ensure_mcp_connected();
+        self.runtime
+            .tool_specs()
+            .iter()
+            .map(ToolDefinition::from_tool_spec)
+            .collect()
+    }
+
+    fn execute_tool(
+        &self,
+        call_id: &str,
+        name: &str,
+        arguments: &str,
+        cancel: &CancelToken,
+    ) -> ToolOutput {
+        self.runtime
+            .execute_for_model(call_id, name, arguments, cancel)
+    }
+}
+
+fn build_vision_analyzer(
+    cfg: &PersistedVisionConfig,
+    override_analyzer: Option<&Arc<dyn VisionAnalyzer>>,
+) -> Arc<dyn VisionAnalyzer> {
+    if let Some(custom) = override_analyzer {
+        return Arc::clone(custom);
+    }
+
+    let xai_cfg = XaiVisionConfig {
+        model: cfg.xai_model.clone(),
+        ..XaiVisionConfig::default()
+    };
+
+    let build_local = || {
+        let endpoint = cfg
+            .local_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_LLM_URL);
+        let model = cfg
+            .local_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("local-model");
+        LocalVisionConfig::new(endpoint, model)
+    };
+
+    let backend_cfg = match cfg.provider.trim().to_ascii_lowercase().as_str() {
+        "xai" => VisionBackendConfig::Xai(xai_cfg),
+        "local" => VisionBackendConfig::Local(build_local()),
+        _ => {
+            let local_opt = cfg
+                .local_endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|ep| {
+                    let model = cfg
+                        .local_model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("local-model");
+                    LocalVisionConfig::new(ep, model)
+                });
+            VisionBackendConfig::Auto {
+                xai: xai_cfg,
+                local: local_opt,
+            }
+        }
+    };
+
+    Arc::new(OpenAiVisionClient::new(backend_cfg))
+}
+
+fn build_base_registry(cfg: &PersistedToolsConfig, backends: &ToolsBackends) -> ToolRegistry {
+    let mut registry = ToolRegistry::new();
+
+    if cfg.orca.enabled {
+        let orca_cfg = OrcaBridgeConfig {
+            enabled: true,
+            binary: cfg.orca.binary.clone(),
+            environment: cfg.orca.environment.clone(),
+        };
+        register_orca_tools(&mut registry, orca_cfg, Arc::clone(&backends.orca_runner));
+    }
+
+    register_clipboard_tools(&mut registry, Arc::clone(&backends.clipboard));
+
+    let launcher_cfg = LauncherConfig {
+        allowed_apps: cfg.allowed_apps.clone(),
+        ..LauncherConfig::default()
+    };
+    register_launcher_tools(&mut registry, launcher_cfg, Arc::clone(&backends.launcher));
+
+    let screen_cfg = ScreenCaptureConfig {
+        screen_capture_enabled: cfg.screen_capture_enabled,
+        tier: ToolTier::ConfirmRequired,
+        max_dimension: cfg.vision.max_dimension,
+        jpeg_quality: cfg.vision.jpeg_quality,
+        ..ScreenCaptureConfig::default()
+    };
+    let analyzer = build_vision_analyzer(&cfg.vision, backends.vision_analyzer_override.as_ref());
+    registry.register(Arc::new(CaptureScreenTool::new(
+        screen_cfg,
+        Arc::clone(&backends.screen_capturer),
+        analyzer,
+    )));
+
+    for extra in &backends.extra_tools {
+        registry.register(Arc::clone(extra));
+    }
+
+    registry
+}
+
+fn build_lazy_mcp_clients(cfg: &PersistedToolsConfig) -> Vec<Arc<McpClient>> {
+    let mut clients = Vec::new();
+    for server in &cfg.mcp_servers {
+        if !server.enabled {
+            continue;
+        }
+        match McpClient::from_config(server.clone()) {
+            Ok(client) => clients.push(Arc::new(client)),
+            Err(err) => {
+                tracing::warn!(
+                    server = %server.id,
+                    error = %err,
+                    "ignoring invalid MCP server configuration"
+                );
+            }
+        }
+    }
+    clients
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    use softwake_tools::{McpServerConfig, McpTransport, ToolError, ToolTier};
+    use softwake_voice::CancelToken;
+
+    use super::{ToolsBackends, ToolsRuntime};
+    use crate::config::PersistedToolsConfig;
+
+    #[test]
+    fn mcp_servers_never_spawn_in_sleep_and_disabled_tools_refuse() {
+        let (tx, _rx) = mpsc::sync_channel(32);
+        let awake = Arc::new(AtomicBool::new(false));
+
+        // Configure a bogus stdio command that would fail if ever spawned at boot or in Sleep.
+        let cfg = PersistedToolsConfig {
+            enabled: true,
+            mcp_servers: vec![McpServerConfig {
+                id: "never-in-sleep".to_owned(),
+                enabled: true,
+                transport: McpTransport::Stdio {
+                    command: "/nonexistent/softwake-mcp-should-not-spawn".to_owned(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                },
+                default_tier: ToolTier::ConfirmRequired,
+                tool_tiers: BTreeMap::new(),
+            }],
+            ..PersistedToolsConfig::default()
+        };
+
+        let rt = ToolsRuntime::new(
+            cfg.clone(),
+            Arc::clone(&awake),
+            tx,
+            ToolsBackends::default(),
+        );
+        assert!(!rt.is_awake());
+        assert_eq!(rt.tool_specs(), Vec::new());
+
+        // ensure_mcp_connected() MUST remain a strict no-op while Sleep.
+        rt.ensure_mcp_connected();
+        let cancel = CancelToken::new();
+        assert_eq!(
+            rt.execute_checked("c1", "clipboard_read", "{}", &cancel),
+            Err(ToolError::NotAwake)
+        );
+
+        // Even while Awake, master tools.enabled = false refuses cleanly.
+        awake.store(true, Ordering::Release);
+        let mut disabled_cfg = cfg;
+        disabled_cfg.enabled = false;
+        rt.reconfigure(disabled_cfg);
+        assert_eq!(rt.tool_specs(), Vec::new());
+        assert!(matches!(
+            rt.execute_checked("c2", "clipboard_read", "{}", &cancel),
+            Err(ToolError::Disabled(_))
+        ));
+
+        rt.shutdown_mcp_servers();
+    }
+}

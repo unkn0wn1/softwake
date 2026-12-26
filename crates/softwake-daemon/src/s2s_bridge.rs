@@ -12,6 +12,7 @@
 //! - Tears down synchronously on `Sleep` / `Hibernate` (`response.cancel`, WS close,
 //!   and thread join before returning control to the Supervisor).
 
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,18 +20,56 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 
 use softwake_audio::{SAMPLE_RATE_HZ, StreamingResampler};
+use softwake_tools::parse_confirmation_utterance;
 use softwake_voice::{
-    AudioSink, S2sConnector, S2sSocket, UreqXaiTransport, VoiceAgentEvent, VoiceError,
-    XAI_API_BASE, XAI_S2S_OUTPUT_RATE_HZ, XaiS2sClient, XaiS2sSession, env_xai_api_key,
-    is_benign_cancel_error, now_unix_ms, pcm16_le_to_f32, resolve_valid_bearer, xai_auth_path,
-    xai_auth_status,
+    AudioSink, CancelToken, RealtimeToolDef, S2sConnector, S2sSocket, UreqXaiTransport,
+    VoiceAgentEvent, VoiceError, XAI_API_BASE, XAI_S2S_OUTPUT_RATE_HZ, XaiS2sClient, XaiS2sSession,
+    env_xai_api_key, is_benign_cancel_error, now_unix_ms, pcm16_le_to_f32, resolve_valid_bearer,
+    xai_auth_path, xai_auth_status,
 };
 
 use crate::audio_sink::PlaybackAudioSink;
 use crate::supervisor::SupervisorMsg;
+use crate::tools_runtime::ToolsRuntime;
 
-const S2S_CONTROL_CAP: usize = 32;
+const S2S_CONTROL_CAP: usize = 64;
 const MAX_MIC_CHUNKS_PER_TICK: usize = 16;
+const MAX_SEEN_CALL_IDS: usize = 256;
+
+/// Fixed-capacity FIFO-evicting set for deduplicating xAI S2S `FunctionCall` IDs
+/// without unbounded memory growth over long awake sessions.
+struct BoundedIdSet {
+    capacity: usize,
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl BoundedIdSet {
+    fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            set: HashSet::with_capacity(cap),
+            order: VecDeque::with_capacity(cap),
+        }
+    }
+
+    /// Insert `id`, returning `true` if newly seen or `false` if already present.
+    /// Evicts the oldest tracked ID (FIFO) once capacity is reached.
+    fn insert(&mut self, id: String) -> bool {
+        if self.set.contains(&id) {
+            return false;
+        }
+        if self.order.len() >= self.capacity
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.set.remove(&oldest);
+        }
+        self.order.push_back(id.clone());
+        self.set.insert(id);
+        true
+    }
+}
 
 /// Abstraction supplying xAI credentials and WebSocket connections.
 ///
@@ -111,6 +150,8 @@ pub struct S2sSessionConfig {
     /// Whether server-side `SpeechStarted` events may interrupt active playback (`--no-barge-in` sets `false`).
     /// Shared atomically with the Supervisor so live IPC barge-in toggles take effect immediately.
     pub allow_server_barge_in: Arc<AtomicBool>,
+    /// Shared guarded tool runtime for advertising tools and executing `FunctionCall`s off-loop.
+    pub tools_runtime: Option<Arc<ToolsRuntime>>,
 }
 
 /// Events emitted by the S2S bridge thread back to the Supervisor actor.
@@ -141,12 +182,15 @@ pub enum S2sBridgeEvent {
 enum S2sControl {
     LocalBargeIn { generation: u64 },
     SendTextTurn { text: String },
+    ToolResult { call_id: String, output: String },
+    RefreshTools,
     Shutdown,
 }
 
 /// Active handle for an open awake S2S session thread, owned by the Worker actor.
 pub struct S2sBridgeHandle {
     ctrl_tx: SyncSender<S2sControl>,
+    shutdown_flag: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -165,6 +209,9 @@ impl S2sBridgeHandle {
         supervisor_tx: SyncSender<SupervisorMsg>,
     ) -> Self {
         let (ctrl_tx, ctrl_rx) = mpsc::sync_channel(S2S_CONTROL_CAP);
+        let tool_ctrl_tx = ctrl_tx.clone();
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let thread_shutdown = Arc::clone(&shutdown_flag);
         let thread = thread::Builder::new()
             .name("softwaked-xai-s2s".to_owned())
             .spawn(move || {
@@ -173,6 +220,8 @@ impl S2sBridgeHandle {
                     &cfg,
                     &mic_rx,
                     &ctrl_rx,
+                    &tool_ctrl_tx,
+                    &thread_shutdown,
                     audio_sink,
                     &supervisor_tx,
                 );
@@ -180,6 +229,7 @@ impl S2sBridgeHandle {
             .expect("spawn softwaked-xai-s2s thread");
         Self {
             ctrl_tx,
+            shutdown_flag,
             thread: Some(thread),
         }
     }
@@ -196,9 +246,16 @@ impl S2sBridgeHandle {
         let _ = self.ctrl_tx.try_send(S2sControl::SendTextTurn { text });
     }
 
-    /// Synchronously send `response.cancel`, close the WebSocket, and join the thread.
+    /// Re-send `session.update` with refreshed tool definitions after live settings changes.
+    pub fn refresh_tools(&self) {
+        let _ = self.ctrl_tx.try_send(S2sControl::RefreshTools);
+    }
+
+    /// Synchronously send `response.cancel`, close the WebSocket, cancel and join
+    /// any pending tool threads, and join the session thread.
     pub fn shutdown_sync(mut self) {
-        let _ = self.ctrl_tx.send(S2sControl::Shutdown);
+        self.shutdown_flag.store(true, Ordering::Release);
+        let _ = self.ctrl_tx.try_send(S2sControl::Shutdown);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -207,6 +264,7 @@ impl S2sBridgeHandle {
 
 impl Drop for S2sBridgeHandle {
     fn drop(&mut self) {
+        self.shutdown_flag.store(true, Ordering::Release);
         let _ = self.ctrl_tx.try_send(S2sControl::Shutdown);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -214,12 +272,42 @@ impl Drop for S2sBridgeHandle {
     }
 }
 
-#[allow(clippy::too_many_lines)]
+fn collect_realtime_tools(tools_runtime: Option<&Arc<ToolsRuntime>>) -> Vec<RealtimeToolDef> {
+    let Some(rt) = tools_runtime else {
+        return Vec::new();
+    };
+    if !rt.is_enabled() || !rt.is_awake() {
+        return Vec::new();
+    }
+    rt.ensure_mcp_connected();
+    rt.tool_specs()
+        .iter()
+        .map(RealtimeToolDef::from_tool_spec)
+        .collect()
+}
+
+fn join_tool_threads(
+    session_cancel: &CancelToken,
+    tools_runtime: Option<&Arc<ToolsRuntime>>,
+    tool_threads: &mut Vec<JoinHandle<()>>,
+) {
+    session_cancel.cancel();
+    if let Some(rt) = tools_runtime {
+        rt.confirmation_hub().cancel_all();
+    }
+    for handle in tool_threads.drain(..) {
+        let _ = handle.join();
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn run_s2s_thread(
     provider: &dyn S2sProvider,
     cfg: &S2sSessionConfig,
     mic_rx: &Receiver<Vec<i16>>,
     ctrl_rx: &Receiver<S2sControl>,
+    tool_ctrl_tx: &SyncSender<S2sControl>,
+    shutdown_flag: &Arc<AtomicBool>,
     mut audio_sink: PlaybackAudioSink,
     supervisor_tx: &SyncSender<SupervisorMsg>,
 ) {
@@ -229,12 +317,19 @@ fn run_s2s_thread(
     };
 
     // Abort early if Shutdown was already queued before connect starts.
+    if shutdown_flag.load(Ordering::Acquire) {
+        return;
+    }
     let mut queued_text_turns: Vec<String> = Vec::new();
     loop {
         match ctrl_rx.try_recv() {
             Ok(S2sControl::Shutdown) | Err(TryRecvError::Disconnected) => return,
             Ok(S2sControl::SendTextTurn { text }) => queued_text_turns.push(text),
-            Ok(S2sControl::LocalBargeIn { .. }) => {}
+            Ok(
+                S2sControl::LocalBargeIn { .. }
+                | S2sControl::ToolResult { .. }
+                | S2sControl::RefreshTools,
+            ) => {}
             Err(TryRecvError::Empty) => break,
         }
     }
@@ -249,11 +344,18 @@ fn run_s2s_thread(
     };
 
     // Abort before opening any WebSocket if Shutdown arrived during OAuth refresh.
+    if shutdown_flag.load(Ordering::Acquire) {
+        return;
+    }
     loop {
         match ctrl_rx.try_recv() {
             Ok(S2sControl::Shutdown) | Err(TryRecvError::Disconnected) => return,
             Ok(S2sControl::SendTextTurn { text }) => queued_text_turns.push(text),
-            Ok(S2sControl::LocalBargeIn { .. }) => {}
+            Ok(
+                S2sControl::LocalBargeIn { .. }
+                | S2sControl::ToolResult { .. }
+                | S2sControl::RefreshTools,
+            ) => {}
             Err(TryRecvError::Empty) => break,
         }
     }
@@ -268,7 +370,13 @@ fn run_s2s_thread(
     };
 
     let mut session = XaiS2sSession::new(socket);
-    if let Err(err) = session.send_session_update(&cfg.voice, &cfg.instructions, cfg.speed) {
+    let realtime_tools = collect_realtime_tools(cfg.tools_runtime.as_ref());
+    if let Err(err) = session.send_session_update_with_tools(
+        &cfg.voice,
+        &cfg.instructions,
+        cfg.speed,
+        &realtime_tools,
+    ) {
         tracing::warn!(error = %err, "xAI S2S session.update failed");
         emit(S2sBridgeEvent::Error(err.to_string()));
         session.close();
@@ -277,6 +385,7 @@ fn run_s2s_thread(
     tracing::info!(
         model = %cfg.model,
         voice = %cfg.voice,
+        tool_count = realtime_tools.len(),
         "xAI S2S session connected and configured"
     );
 
@@ -296,6 +405,9 @@ fn run_s2s_thread(
     let mut suppressing_cancelled = false;
     let mut reply_buf = String::new();
     let mut mic_disconnected = false;
+    let mut seen_call_ids = BoundedIdSet::new(MAX_SEEN_CALL_IDS);
+    let session_cancel = CancelToken::new();
+    let mut tool_threads: Vec<JoinHandle<()>> = Vec::new();
 
     for text in queued_text_turns {
         if let Err(err) = session.send_text_turn(&text) {
@@ -306,12 +418,29 @@ fn run_s2s_thread(
     }
 
     'session: loop {
-        // 1. Drain urgent control messages (Shutdown, LocalBargeIn, SendTextTurn).
+        // 1. Drain urgent control messages (Shutdown, ToolResult, LocalBargeIn, SendTextTurn, RefreshTools).
+        if shutdown_flag.load(Ordering::Acquire) {
+            session.cancel_response();
+            session.close();
+            join_tool_threads(
+                &session_cancel,
+                cfg.tools_runtime.as_ref(),
+                &mut tool_threads,
+            );
+            tracing::info!(session_id, "xAI S2S session closed synchronously");
+            return;
+        }
+
         loop {
             match ctrl_rx.try_recv() {
                 Ok(S2sControl::Shutdown) | Err(TryRecvError::Disconnected) => {
                     session.cancel_response();
                     session.close();
+                    join_tool_threads(
+                        &session_cancel,
+                        cfg.tools_runtime.as_ref(),
+                        &mut tool_threads,
+                    );
                     tracing::info!(session_id, "xAI S2S session closed synchronously");
                     return;
                 }
@@ -338,6 +467,25 @@ fn run_s2s_thread(
                     speaking = false;
                     reply_buf.clear();
                     if let Err(err) = session.send_text_turn(&text) {
+                        emit(S2sBridgeEvent::Error(err.to_string()));
+                        break 'session;
+                    }
+                }
+                Ok(S2sControl::ToolResult { call_id, output }) => {
+                    suppressing_cancelled = false;
+                    if let Err(err) = session.send_function_call_output(&call_id, &output) {
+                        emit(S2sBridgeEvent::Error(err.to_string()));
+                        break 'session;
+                    }
+                }
+                Ok(S2sControl::RefreshTools) => {
+                    let refreshed = collect_realtime_tools(cfg.tools_runtime.as_ref());
+                    if let Err(err) = session.send_session_update_with_tools(
+                        &cfg.voice,
+                        &cfg.instructions,
+                        cfg.speed,
+                        &refreshed,
+                    ) {
                         emit(S2sBridgeEvent::Error(err.to_string()));
                         break 'session;
                     }
@@ -372,6 +520,24 @@ fn run_s2s_thread(
                     tracing::debug!(session_id, "xAI S2S session.updated acknowledged");
                 }
                 VoiceAgentEvent::InputTranscript(text) => {
+                    if let Some(rt) = &cfg.tools_runtime
+                        && rt.confirmation_hub().has_pending()
+                        && let Some(approved) = parse_confirmation_utterance(&text)
+                    {
+                        tracing::info!(
+                            session_id,
+                            approved,
+                            transcript = %text,
+                            "resolved pending Tier 2 confirmation via spoken S2S utterance"
+                        );
+                        rt.confirmation_hub().resolve_current(approved);
+                        session.cancel_response();
+                        suppressing_cancelled = true;
+                        speaking = false;
+                        reply_buf.clear();
+                        emit(S2sBridgeEvent::Transcript(text));
+                        continue;
+                    }
                     suppressing_cancelled = false;
                     emit(S2sBridgeEvent::Transcript(text));
                 }
@@ -461,24 +627,84 @@ fn run_s2s_thread(
                         emit(S2sBridgeEvent::Error(message));
                     }
                 }
-                VoiceAgentEvent::FunctionCall { call_id, name, .. } => {
-                    tracing::debug!(
-                        session_id,
-                        %call_id,
-                        %name,
-                        "received xAI S2S function call event (handled when tool dispatcher is wired)"
-                    );
+                VoiceAgentEvent::FunctionCall {
+                    call_id,
+                    name,
+                    arguments,
+                } => {
+                    if !seen_call_ids.insert(call_id.clone()) {
+                        tracing::debug!(
+                            session_id,
+                            %call_id,
+                            %name,
+                            "ignoring duplicate xAI S2S FunctionCall"
+                        );
+                        continue;
+                    }
+                    // Prune completed tool worker threads before spawning another.
+                    let mut still_running = Vec::with_capacity(tool_threads.len());
+                    for handle in tool_threads.drain(..) {
+                        if handle.is_finished() {
+                            let _ = handle.join();
+                        } else {
+                            still_running.push(handle);
+                        }
+                    }
+                    tool_threads = still_running;
+
+                    let Some(rt) = cfg.tools_runtime.as_ref().map(Arc::clone) else {
+                        if let Err(err) =
+                            session.send_function_call_output(&call_id, "tools are disabled")
+                        {
+                            emit(S2sBridgeEvent::Error(err.to_string()));
+                            break 'session;
+                        }
+                        continue;
+                    };
+
+                    // Never block run_s2s_thread: execute tool (and any Tier 2 confirmation wait)
+                    // on a short-lived worker thread so mic_rx, InputTranscript, and Shutdown stay live.
+                    let cancel = session_cancel.clone();
+                    let tx = tool_ctrl_tx.clone();
+                    let stop = Arc::clone(shutdown_flag);
+                    let worker_call_id = call_id.clone();
+                    let spawned = thread::Builder::new()
+                        .name("softwaked-s2s-tool".to_owned())
+                        .spawn(move || {
+                            let out =
+                                rt.execute_for_model(&worker_call_id, &name, &arguments, &cancel);
+                            if !stop.load(Ordering::Acquire) && !cancel.is_cancelled() {
+                                let _ = tx.try_send(S2sControl::ToolResult {
+                                    call_id: worker_call_id,
+                                    output: out.content,
+                                });
+                            }
+                        });
+                    match spawned {
+                        Ok(handle) => tool_threads.push(handle),
+                        Err(err) => {
+                            let msg = format!("failed to spawn tool worker thread: {err}");
+                            let _ = session.send_function_call_output(&call_id, &msg);
+                        }
+                    }
                 }
                 VoiceAgentEvent::OutputAudioDone | VoiceAgentEvent::Ignored => {}
             },
             Ok(None) => {}
             Err(err) => {
                 // If Shutdown raced with socket close, exit cleanly without an error event.
-                if matches!(
-                    ctrl_rx.try_recv(),
-                    Ok(S2sControl::Shutdown) | Err(TryRecvError::Disconnected)
-                ) {
+                if shutdown_flag.load(Ordering::Acquire)
+                    || matches!(
+                        ctrl_rx.try_recv(),
+                        Ok(S2sControl::Shutdown) | Err(TryRecvError::Disconnected)
+                    )
+                {
                     session.close();
+                    join_tool_threads(
+                        &session_cancel,
+                        cfg.tools_runtime.as_ref(),
+                        &mut tool_threads,
+                    );
                     return;
                 }
                 tracing::warn!(error = %err, "xAI S2S socket read terminated");
@@ -489,4 +715,51 @@ fn run_s2s_thread(
     }
 
     session.close();
+    join_tool_threads(
+        &session_cancel,
+        cfg.tools_runtime.as_ref(),
+        &mut tool_threads,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BoundedIdSet, MAX_SEEN_CALL_IDS};
+
+    #[test]
+    fn bounded_id_set_deduplicates_and_evicts_fifo_at_capacity() {
+        let mut ids = BoundedIdSet::new(3);
+        assert!(ids.insert("c1".to_owned()));
+        assert!(ids.insert("c2".to_owned()));
+        assert!(ids.insert("c3".to_owned()));
+
+        // Duplicates are rejected without evicting existing entries.
+        assert!(!ids.insert("c1".to_owned()));
+        assert!(!ids.insert("c2".to_owned()));
+        assert!(!ids.insert("c3".to_owned()));
+        assert_eq!(ids.set.len(), 3);
+        assert_eq!(ids.order.len(), 3);
+
+        // Inserting a 4th distinct ID evicts the oldest ("c1") FIFO.
+        assert!(ids.insert("c4".to_owned()));
+        assert_eq!(ids.set.len(), 3);
+        assert_eq!(ids.order.len(), 3);
+        assert!(!ids.insert("c2".to_owned()));
+        assert!(!ids.insert("c3".to_owned()));
+        assert!(!ids.insert("c4".to_owned()));
+        // "c1" was evicted, so re-inserting it succeeds and evicts "c2".
+        assert!(ids.insert("c1".to_owned()));
+        assert!(ids.insert("c2".to_owned()));
+
+        // Verify configured MAX_SEEN_CALL_IDS cap stays strictly bounded.
+        let mut full = BoundedIdSet::new(MAX_SEEN_CALL_IDS);
+        for i in 0..(MAX_SEEN_CALL_IDS + 32) {
+            assert!(full.insert(format!("call-{i}")));
+        }
+        assert_eq!(full.set.len(), MAX_SEEN_CALL_IDS);
+        assert_eq!(full.order.len(), MAX_SEEN_CALL_IDS);
+        // Oldest 32 were evicted; newest MAX_SEEN_CALL_IDS remain deduplicated.
+        assert!(!full.insert(format!("call-{}", MAX_SEEN_CALL_IDS + 31)));
+        assert!(full.insert("call-0".to_owned()));
+    }
 }

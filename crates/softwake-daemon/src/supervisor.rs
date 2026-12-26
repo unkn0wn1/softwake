@@ -20,12 +20,14 @@ use std::time::{Duration, Instant};
 use softwake_audio::{AudioDuplex, Earcon, PlaybackControl};
 use softwake_ipc::{
     BargeInSettings, Command, DaemonEvent, IpcError, ServerMessage, SetupStatus, SoulReport,
-    Status, TurnPhase, VoiceBackend, VoiceState as IpcVoiceState, WakePhrasesSettings,
+    Status, ToolConfirmRequest, ToolTierWire, ToolsSettings, TurnPhase, VoiceBackend,
+    VoiceState as IpcVoiceState, WakePhrasesSettings,
 };
 use softwake_soul::{SoulDir, SoulPack, SoulStatus};
 use softwake_state::{
     CooldownConfig, Effect, Event as StateEvent, Machine, StateError, VoiceState,
 };
+use softwake_tools::{ConfirmOutcome, PendingConfirmInfo, parse_confirmation_utterance};
 use softwake_voice::{
     TurnDetector, TurnEvent, XAI_S2S_DEFAULT_SPEED, XAI_S2S_DEFAULT_VOICE, XAI_S2S_MODEL_DEFAULT,
     clamp_s2s_speed, validate_xai_voice,
@@ -36,13 +38,14 @@ use crate::audio_loop::{BargeInConfig, spawn_audio_loop};
 use crate::audio_sink::{ActiveCancel, AudioControl, AwakeAudioMode, PlaybackAudioSink};
 use crate::build_stamp;
 use crate::config::{
-    PersistedBargeInConfig, PersistedPhrasesConfig, USER_CONFIG_VERSION, UserConfig, save_to,
-    validate_barge_in, validate_phrases,
+    PersistedBargeInConfig, PersistedPhrasesConfig, PersistedToolsConfig, USER_CONFIG_VERSION,
+    UserConfig, save_to, validate_barge_in, validate_phrases, validate_tools,
 };
 use crate::s2s_bridge::{LiveS2sProvider, S2sBridgeEvent, S2sProvider, S2sSessionConfig};
 use crate::serve::{build_barge_in_vad, build_wake_detector_strict};
 use crate::setup::{DEFAULT_LLM_URL, check_setup_status};
-use crate::worker::{DaemonConversationEngine, WorkerCmd, spawn_worker};
+use crate::tools_runtime::{ToolsBackends, ToolsRuntime};
+use crate::worker::{ConfirmationTranscriber, DaemonConversationEngine, WorkerCmd, spawn_worker};
 
 /// Factory invoked off the audio thread to rebuild the KWS [`WakeDetector`]
 /// when wake, sleep, or hibernate phrases change at runtime.
@@ -56,6 +59,7 @@ const SUPERVISOR_CHANNEL_CAP: usize = 512;
 const AUDIO_CHANNEL_CAP: usize = 256;
 const WORKER_CHANNEL_CAP: usize = 64;
 const S2S_MIC_STREAM_CAP: usize = 64;
+const CONFIRM_PCM_CHANNEL_CAP: usize = 8;
 const SHUTDOWN_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -82,6 +86,8 @@ pub struct SupervisorConfig {
     pub barge_in: BargeInConfig,
     /// Validated wake, sleep, and hibernate phrases active in `SleepGate`.
     pub phrases: DefaultPhrases,
+    /// Guarded Phase 2 tools, Orca bridge, allowlisted apps, MCP, and vision config.
+    pub tools: PersistedToolsConfig,
     /// Optional path to `config.json` for persisting live IPC setting updates.
     pub config_path: Option<PathBuf>,
 }
@@ -101,6 +107,7 @@ impl SupervisorConfig {
             xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
             barge_in: BargeInConfig::default(),
             phrases: DefaultPhrases::default(),
+            tools: PersistedToolsConfig::default(),
             config_path: None,
         }
     }
@@ -152,6 +159,62 @@ pub enum SupervisorMsg {
         /// One-shot reply channel.
         reply: SyncSender<Result<Status, IpcError>>,
     },
+    /// IPC client response to a pending Tier 2 tool confirmation (`RespondToolConfirm`).
+    RespondToolConfirm {
+        /// Tool call identifier being approved or denied.
+        call_id: String,
+        /// `true` to approve execution; `false` to deny.
+        approved: bool,
+        /// One-shot reply channel.
+        reply: SyncSender<Result<Status, IpcError>>,
+    },
+    /// IPC client live tools settings update (`SetToolsSettings`).
+    SetToolsSettings {
+        /// Requested editable tools settings.
+        tools: ToolsSettings,
+        /// One-shot reply channel.
+        reply: SyncSender<Result<Status, IpcError>>,
+    },
+    /// Guarded tool runtime registered a pending Tier 2 confirmation request.
+    ToolConfirmRequested(PendingConfirmInfo),
+    /// Guarded tool runtime resolved a pending Tier 2 confirmation request.
+    ToolConfirmResolved {
+        /// Unique tool call identifier.
+        call_id: String,
+        /// Registered tool name.
+        tool_name: String,
+        /// Final fail-closed outcome.
+        outcome: ConfirmOutcome,
+    },
+    /// Guarded tool execution started while `Awake`.
+    ToolExecutionStarted {
+        /// Unique tool call identifier.
+        call_id: String,
+        /// Registered tool name.
+        tool_name: String,
+        /// Effective execution tier.
+        tier: ToolTierWire,
+    },
+    /// Guarded tool execution completed.
+    ToolExecutionFinished {
+        /// Unique tool call identifier.
+        call_id: String,
+        /// Registered tool name.
+        tool_name: String,
+        /// Whether the tool succeeded.
+        ok: bool,
+        /// Concise result summary.
+        summary: String,
+    },
+    /// On-demand single-frame screen capture UI indicator update.
+    ScreenCaptureIndicator {
+        /// `true` while capturing; `false` when complete.
+        active: bool,
+        /// Optional capture detail text.
+        detail: Option<String>,
+    },
+    /// Spoken confirmation utterance transcribed by the side-channel STT helper.
+    ConfirmUtteranceTranscript(String),
     /// Register an IPC client's push-event writer channel.
     Subscribe {
         /// Unique per-connection client ID.
@@ -361,6 +424,47 @@ impl DaemonHandle {
             .map_err(|_| IpcError::io("daemon supervisor closed reply channel"))?
     }
 
+    /// Approve or deny a pending Tier 2 tool confirmation request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] if the supervisor is stopped.
+    pub fn respond_tool_confirm(
+        &self,
+        call_id: String,
+        approved: bool,
+    ) -> Result<Status, IpcError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(SupervisorMsg::RespondToolConfirm {
+                call_id,
+                approved,
+                reply: reply_tx,
+            })
+            .map_err(|_| IpcError::io("daemon supervisor stopped"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| IpcError::io("daemon supervisor closed reply channel"))?
+    }
+
+    /// Merge, validate, apply live, and persist editable tools settings to `config.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] if validation fails, persistence fails, or the daemon is stopped.
+    pub fn set_tools_settings(&self, tools: ToolsSettings) -> Result<Status, IpcError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(SupervisorMsg::SetToolsSettings {
+                tools,
+                reply: reply_tx,
+            })
+            .map_err(|_| IpcError::io("daemon supervisor stopped"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| IpcError::io("daemon supervisor closed reply channel"))?
+    }
+
     /// Register a push-event subscriber channel for `client_id`.
     ///
     /// # Errors
@@ -400,12 +504,14 @@ impl DaemonHandle {
     }
 }
 
-/// Running three-thread Phase-1 actor daemon (`audio_loop`, `supervisor`, `worker`).
+/// Running actor daemon (`audio_loop`, `supervisor`, `worker`, plus optional `confirm-stt`).
 pub struct ActorDaemon {
     handle: DaemonHandle,
+    tools_runtime: Arc<ToolsRuntime>,
     supervisor_thread: Option<JoinHandle<()>>,
     audio_thread: Option<JoinHandle<()>>,
     worker_thread: Option<JoinHandle<()>>,
+    confirm_stt_thread: Option<JoinHandle<()>>,
 }
 
 impl ActorDaemon {
@@ -541,10 +647,71 @@ impl ActorDaemon {
         T: TurnDetector + Send + 'static,
         E: DaemonConversationEngine,
     {
+        Self::spawn_with_tools(
+            config,
+            duplex,
+            playback_ctrl,
+            sleep_gate,
+            turn_detector,
+            engine,
+            barge_in_vad,
+            s2s_provider,
+            wake_detector_factory,
+            ToolsBackends::default(),
+        )
+    }
+
+    /// Spawn all daemon actor threads with injectable [`ToolsBackends`] (used for
+    /// deterministic Phase 2 tool/confirmation/screen-capture integration tests).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OS refuses to spawn a daemon thread.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_tools<D, V, K, T, E>(
+        config: SupervisorConfig,
+        duplex: D,
+        playback_ctrl: PlaybackControl,
+        sleep_gate: SleepGate<V, K>,
+        turn_detector: T,
+        engine: E,
+        barge_in_vad: Option<Box<dyn VadEngine + Send>>,
+        s2s_provider: Arc<dyn S2sProvider>,
+        wake_detector_factory: WakeDetectorFactory,
+        tools_backends: ToolsBackends,
+    ) -> Self
+    where
+        D: AudioDuplex + Send + 'static,
+        V: VadEngine + Send + 'static,
+        K: WakeDetector + Send + 'static,
+        T: TurnDetector + Send + 'static,
+        E: DaemonConversationEngine,
+    {
         let (supervisor_tx, supervisor_rx) = mpsc::sync_channel(SUPERVISOR_CHANNEL_CAP);
         let (audio_tx, audio_rx) = mpsc::sync_channel(AUDIO_CHANNEL_CAP);
         let (worker_tx, worker_rx) = mpsc::sync_channel(WORKER_CHANNEL_CAP);
+        let (confirm_pcm_tx, confirm_pcm_rx) = mpsc::sync_channel(CONFIRM_PCM_CHANNEL_CAP);
         let active_cancel = ActiveCancel::new();
+
+        // Boot invariant: strictly asleep -> zero tools / zero MCP at startup.
+        let tools_awake = Arc::new(AtomicBool::new(false));
+        let tools_runtime = Arc::new(ToolsRuntime::new(
+            config.tools.clone(),
+            Arc::clone(&tools_awake),
+            supervisor_tx.clone(),
+            tools_backends,
+        ));
+
+        let confirm_stt_thread = engine.confirmation_transcriber().map(|transcribe| {
+            spawn_confirm_stt_thread(
+                transcribe,
+                confirm_pcm_rx,
+                Arc::clone(&tools_runtime),
+                active_cancel.clone(),
+                supervisor_tx.clone(),
+            )
+        });
 
         let audio_thread = spawn_audio_loop(
             duplex,
@@ -561,6 +728,7 @@ impl ActorDaemon {
         let worker_thread = spawn_worker(
             engine,
             Arc::clone(&s2s_provider),
+            Arc::clone(&tools_runtime),
             worker_rx,
             supervisor_tx.clone(),
             audio_sink,
@@ -571,17 +739,22 @@ impl ActorDaemon {
             supervisor_rx,
             audio_tx,
             worker_tx,
+            confirm_pcm_tx,
             playback_ctrl,
             active_cancel,
             s2s_provider,
             wake_detector_factory,
+            tools_awake,
+            Arc::clone(&tools_runtime),
         );
 
         Self {
             handle: DaemonHandle { tx: supervisor_tx },
+            tools_runtime,
             supervisor_thread: Some(supervisor_thread),
             audio_thread: Some(audio_thread),
             worker_thread: Some(worker_thread),
+            confirm_stt_thread,
         }
     }
 
@@ -591,7 +764,13 @@ impl ActorDaemon {
         self.handle.clone()
     }
 
-    /// Gracefully stop and join all three actor threads.
+    /// Access the shared guarded [`ToolsRuntime`] (useful for Sleep-gate tests).
+    #[must_use]
+    pub fn tools_runtime(&self) -> Arc<ToolsRuntime> {
+        Arc::clone(&self.tools_runtime)
+    }
+
+    /// Gracefully stop and join all actor threads.
     pub fn shutdown(mut self) {
         self.shutdown_inner();
     }
@@ -601,6 +780,9 @@ impl ActorDaemon {
         if let Some(t) = self.supervisor_thread.take() {
             let _ = t.join();
         }
+        if let Some(t) = self.confirm_stt_thread.take() {
+            let _ = t.join();
+        }
         if let Some(t) = self.audio_thread.take() {
             let _ = t.join();
         }
@@ -608,6 +790,50 @@ impl ActorDaemon {
             let _ = t.join();
         }
     }
+}
+
+fn spawn_confirm_stt_thread(
+    transcribe: ConfirmationTranscriber,
+    confirm_pcm_rx: Receiver<Vec<f32>>,
+    tools_runtime: Arc<ToolsRuntime>,
+    active_cancel: ActiveCancel,
+    supervisor_tx: SyncSender<SupervisorMsg>,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("softwaked-confirm-stt".to_owned())
+        .spawn(move || {
+            while let Ok(pcm) = confirm_pcm_rx.recv() {
+                if !tools_runtime.is_awake() || !tools_runtime.confirmation_hub().has_pending() {
+                    continue;
+                }
+                let cancel = active_cancel.current();
+                match transcribe(&pcm, &cancel) {
+                    Ok(text) => {
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty()
+                            && tools_runtime.is_awake()
+                            && tools_runtime.confirmation_hub().has_pending()
+                            && let Some(approved) = parse_confirmation_utterance(trimmed)
+                        {
+                            tracing::info!(
+                                approved,
+                                transcript = %trimmed,
+                                "resolved pending Tier 2 confirmation via spoken local utterance"
+                            );
+                            let _ = supervisor_tx.try_send(
+                                SupervisorMsg::ConfirmUtteranceTranscript(trimmed.to_owned()),
+                            );
+                            tools_runtime.confirmation_hub().resolve_current(approved);
+                        }
+                    }
+                    Err(softwake_voice::VoiceError::Cancelled) => {}
+                    Err(err) => {
+                        tracing::warn!(error = %err, "confirmation utterance STT failed");
+                    }
+                }
+            }
+        })
+        .expect("spawn softwaked-confirm-stt thread")
 }
 
 impl Drop for ActorDaemon {
@@ -622,10 +848,13 @@ fn spawn_supervisor(
     rx: Receiver<SupervisorMsg>,
     audio_tx: SyncSender<AudioControl>,
     worker_tx: SyncSender<WorkerCmd>,
+    confirm_pcm_tx: SyncSender<Vec<f32>>,
     playback_ctrl: PlaybackControl,
     active_cancel: ActiveCancel,
     s2s_provider: Arc<dyn S2sProvider>,
     wake_detector_factory: WakeDetectorFactory,
+    tools_awake: Arc<AtomicBool>,
+    tools_runtime: Arc<ToolsRuntime>,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("softwaked-supervisor".to_owned())
@@ -634,10 +863,13 @@ fn spawn_supervisor(
                 config,
                 audio_tx,
                 worker_tx,
+                confirm_pcm_tx,
                 playback_ctrl,
                 active_cancel,
                 s2s_provider,
                 wake_detector_factory,
+                tools_awake,
+                tools_runtime,
             );
             actor.run(&rx);
         })
@@ -658,6 +890,10 @@ struct SupervisorActor {
     xai_model: String,
     barge_in: BargeInConfig,
     phrases: DefaultPhrases,
+    tools_config: PersistedToolsConfig,
+    tools_awake: Arc<AtomicBool>,
+    tools_runtime: Arc<ToolsRuntime>,
+    pending_confirm: Option<ToolConfirmRequest>,
     allow_server_barge_in: Arc<AtomicBool>,
     s2s_provider: Arc<dyn S2sProvider>,
     wake_detector_factory: WakeDetectorFactory,
@@ -673,6 +909,7 @@ struct SupervisorActor {
     subscribers: HashMap<u64, SyncSender<ServerMessage>>,
     audio_tx: SyncSender<AudioControl>,
     worker_tx: SyncSender<WorkerCmd>,
+    confirm_pcm_tx: SyncSender<Vec<f32>>,
     playback_ctrl: PlaybackControl,
     active_cancel: ActiveCancel,
     turn_seq: u64,
@@ -680,20 +917,25 @@ struct SupervisorActor {
 }
 
 impl SupervisorActor {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         config: SupervisorConfig,
         audio_tx: SyncSender<AudioControl>,
         worker_tx: SyncSender<WorkerCmd>,
+        confirm_pcm_tx: SyncSender<Vec<f32>>,
         playback_ctrl: PlaybackControl,
         active_cancel: ActiveCancel,
         s2s_provider: Arc<dyn S2sProvider>,
         wake_detector_factory: WakeDetectorFactory,
+        tools_awake: Arc<AtomicBool>,
+        tools_runtime: Arc<ToolsRuntime>,
     ) -> Self {
         let machine = Machine::new(config.cooldowns);
         debug_assert_eq!(machine.state(), VoiceState::Sleep);
+        tools_awake.store(machine.permit_tool_dispatch().is_ok(), Ordering::Release);
 
         // Strict boot invariant: local-only soul read, start local audio capture,
-        // ZERO network calls, ZERO LLM/STT/TTS/S2S invocations.
+        // ZERO network calls, ZERO LLM/STT/TTS/S2S/MCP invocations.
         let initial_load = config.soul_dir.load();
         let soul_status = SoulStatus::from_result(&initial_load);
         let loaded_pack = initial_load.ok();
@@ -716,6 +958,10 @@ impl SupervisorActor {
             xai_model: config.xai_model,
             barge_in: config.barge_in,
             phrases: config.phrases,
+            tools_config: config.tools,
+            tools_awake,
+            tools_runtime,
+            pending_confirm: None,
             allow_server_barge_in,
             s2s_provider,
             wake_detector_factory,
@@ -731,6 +977,7 @@ impl SupervisorActor {
             subscribers: HashMap::new(),
             audio_tx,
             worker_tx,
+            confirm_pcm_tx,
             playback_ctrl,
             active_cancel,
             turn_seq: 0,
@@ -744,10 +991,14 @@ impl SupervisorActor {
                 break;
             }
         }
+        self.tools_awake.store(false, Ordering::Release);
+        self.tools_runtime.confirmation_hub().cancel_all();
+        self.pending_confirm = None;
         self.active_cancel.cancel_current();
         let _ = self.playback_ctrl.flush();
         let _ = self.worker_tx.send(WorkerCmd::Stop);
         let _ = self.audio_tx.send(AudioControl::Shutdown);
+        self.tools_runtime.shutdown_mcp_servers();
     }
 
     fn advance_wall_clock(&mut self) {
@@ -793,6 +1044,108 @@ impl SupervisorActor {
                 self.advance_wall_clock();
                 let result = self.handle_set_phrases(&phrases);
                 let _ = reply.send(result);
+            }
+            SupervisorMsg::RespondToolConfirm {
+                call_id,
+                approved,
+                reply,
+            } => {
+                self.advance_wall_clock();
+                let status = self.handle_respond_tool_confirm(&call_id, approved);
+                let _ = reply.send(Ok(status));
+            }
+            SupervisorMsg::SetToolsSettings { tools, reply } => {
+                self.advance_wall_clock();
+                let result = self.handle_set_tools_settings(&tools);
+                let _ = reply.send(result);
+            }
+            SupervisorMsg::ToolConfirmRequested(info) => {
+                if self.machine.state() != VoiceState::Awake
+                    || !self.tools_awake.load(Ordering::Acquire)
+                {
+                    return true;
+                }
+                let req = ToolConfirmRequest {
+                    call_id: info.call_id.clone(),
+                    tool_name: info.tool_name.clone(),
+                    summary: info.summary.clone(),
+                    timeout_ms: info.timeout_ms,
+                };
+                self.pending_confirm = Some(req);
+                self.last_detail = Some(format!("awaiting confirmation: {}", info.tool_name));
+                let _ = self
+                    .audio_tx
+                    .send(AudioControl::SetAwaitingConfirmation(true));
+                self.broadcast(&DaemonEvent::ToolConfirmRequested {
+                    call_id: info.call_id,
+                    tool_name: info.tool_name,
+                    summary: info.summary,
+                    timeout_ms: info.timeout_ms,
+                });
+            }
+            SupervisorMsg::ToolConfirmResolved {
+                call_id,
+                tool_name,
+                outcome,
+            } => {
+                if self
+                    .pending_confirm
+                    .as_ref()
+                    .is_some_and(|p| p.call_id == call_id)
+                {
+                    self.pending_confirm = None;
+                }
+                let _ = self
+                    .audio_tx
+                    .send(AudioControl::SetAwaitingConfirmation(false));
+                let (approved, reason) = match outcome {
+                    ConfirmOutcome::Approved => (true, "approved".to_owned()),
+                    ConfirmOutcome::Denied => (false, "denied".to_owned()),
+                    ConfirmOutcome::TimedOut => (false, "timed_out".to_owned()),
+                    ConfirmOutcome::Cancelled => (false, "cancelled".to_owned()),
+                };
+                self.last_detail = Some(format!("tool {tool_name} confirmation {reason}"));
+                self.broadcast(&DaemonEvent::ToolConfirmResolved {
+                    call_id,
+                    approved,
+                    reason,
+                });
+            }
+            SupervisorMsg::ToolExecutionStarted {
+                call_id,
+                tool_name,
+                tier,
+            } => {
+                self.last_detail = Some(format!("running tool: {tool_name}"));
+                self.broadcast(&DaemonEvent::ToolExecutionStarted {
+                    call_id,
+                    tool_name,
+                    tier,
+                });
+            }
+            SupervisorMsg::ToolExecutionFinished {
+                call_id,
+                tool_name,
+                ok,
+                summary,
+            } => {
+                self.last_detail = Some(if ok {
+                    format!("tool finished: {tool_name}")
+                } else {
+                    format!("tool failed: {tool_name}")
+                });
+                self.broadcast(&DaemonEvent::ToolExecutionFinished {
+                    call_id,
+                    tool_name,
+                    ok,
+                    summary,
+                });
+            }
+            SupervisorMsg::ScreenCaptureIndicator { active, detail } => {
+                self.broadcast(&DaemonEvent::ScreenCaptureIndicator { active, detail });
+            }
+            SupervisorMsg::ConfirmUtteranceTranscript(text) => {
+                self.broadcast(&DaemonEvent::Transcript { text });
             }
             SupervisorMsg::Subscribe {
                 client_id,
@@ -866,6 +1219,7 @@ impl SupervisorActor {
             SupervisorMsg::BargeIn { generation } => {
                 if self.machine.state() == VoiceState::Awake {
                     tracing::info!(generation, backend = %self.backend, "AEC-clean barge-in triggered");
+                    self.tools_runtime.confirmation_hub().cancel_all();
                     self.active_cancel.cancel_current();
                     self.turn_seq = self.turn_seq.wrapping_add(1);
                     if self.backend == VoiceBackend::XaiS2s {
@@ -878,7 +1232,13 @@ impl SupervisorActor {
             }
             SupervisorMsg::UtteranceFinalized { pcm } => {
                 if self.machine.state() == VoiceState::Awake {
-                    self.dispatch_audio_turn(pcm);
+                    if self.tools_runtime.confirmation_hub().has_pending() {
+                        // Do NOT queue WorkerCmd::RunAudioTurn while the worker is waiting
+                        // on ConfirmationHub; route PCM to the dedicated confirmation STT side channel.
+                        let _ = self.confirm_pcm_tx.try_send(pcm);
+                    } else {
+                        self.dispatch_audio_turn(pcm);
+                    }
                 }
             }
             SupervisorMsg::PlaybackDrained => {
@@ -963,9 +1323,31 @@ impl SupervisorActor {
         if trimmed.is_empty() {
             return Err(IpcError::protocol("text turn cannot be empty"));
         }
+
+        // Typed confirmation / cancellation while a Tier 2 tool is pending resolves
+        // ConfirmationHub directly without interrupting the active turn or starting a new LLM turn.
+        if self.tools_runtime.confirmation_hub().has_pending()
+            && let Some(approved) = parse_confirmation_utterance(trimmed)
+        {
+            self.tools_runtime
+                .confirmation_hub()
+                .resolve_current(approved);
+            self.pending_confirm = None;
+            let _ = self
+                .audio_tx
+                .send(AudioControl::SetAwaitingConfirmation(false));
+            self.last_detail = Some(if approved {
+                "tool confirmed".to_owned()
+            } else {
+                "tool cancelled".to_owned()
+            });
+            return Ok(self.status(None));
+        }
+
         let system_prompt = self.active_instructions.clone().unwrap_or_default();
 
-        // Cancel any in-flight turn and flush queued playback once before starting the new turn.
+        // Cancel any pending confirmation and in-flight turn before starting a brand-new turn.
+        self.tools_runtime.confirmation_hub().cancel_all();
         let cancel = self.active_cancel.replace_fresh();
         let (flush_tx, flush_rx) = mpsc::sync_channel(1);
         let _ = self.audio_tx.send(AudioControl::Flush {
@@ -1064,7 +1446,7 @@ impl SupervisorActor {
             None
         };
 
-        self.persist_user_config(&next_runtime, &self.phrases)?;
+        self.persist_user_config(&next_runtime, &self.phrases, &self.tools_config)?;
 
         self.barge_in = next_runtime.clone();
         self.allow_server_barge_in
@@ -1102,7 +1484,7 @@ impl SupervisorActor {
             (self.wake_detector_factory)(&self.data_dir, &validated).map_err(IpcError::protocol)?;
 
         // Persist ONLY AFTER validation and detector build succeed.
-        self.persist_user_config(&self.barge_in, &validated)?;
+        self.persist_user_config(&self.barge_in, &validated, &self.tools_config)?;
 
         if let Some(detector) = maybe_detector {
             let _ = self
@@ -1122,10 +1504,75 @@ impl SupervisorActor {
         Ok(self.status(None))
     }
 
+    fn handle_respond_tool_confirm(&mut self, call_id: &str, approved: bool) -> Status {
+        let resolved = self
+            .tools_runtime
+            .confirmation_hub()
+            .resolve(call_id, approved);
+        if resolved {
+            if self
+                .pending_confirm
+                .as_ref()
+                .is_some_and(|p| p.call_id == call_id)
+            {
+                self.pending_confirm = None;
+            }
+            let _ = self
+                .audio_tx
+                .send(AudioControl::SetAwaitingConfirmation(false));
+            self.last_detail = Some(if approved {
+                format!("approved tool call {call_id}")
+            } else {
+                format!("denied tool call {call_id}")
+            });
+        } else {
+            self.last_detail = Some(format!("no pending confirmation for {call_id}"));
+        }
+        self.status(None)
+    }
+
+    fn handle_set_tools_settings(&mut self, incoming: &ToolsSettings) -> Result<Status, IpcError> {
+        let merged = self.tools_config.merge_ipc(incoming);
+        validate_tools(&merged).map_err(IpcError::protocol)?;
+
+        self.persist_user_config(&self.barge_in, &self.phrases, &merged)?;
+
+        self.tools_config = merged.clone();
+        self.tools_runtime.reconfigure(merged.clone());
+        let _ = self
+            .worker_tx
+            .send(WorkerCmd::UpdateMaxToolSteps(merged.max_tool_steps));
+
+        if self.machine.state() == VoiceState::Awake && self.backend == VoiceBackend::XaiS2s {
+            let _ = self.worker_tx.send(WorkerCmd::S2sRefreshTools);
+        }
+
+        self.last_detail = Some(format!(
+            "tools settings updated (enabled={} screen_capture={} timeout={}s)",
+            self.tools_config.enabled,
+            self.tools_config.screen_capture_enabled,
+            self.tools_config.confirm_timeout_secs
+        ));
+        tracing::info!(
+            enabled = self.tools_config.enabled,
+            screen_capture_enabled = self.tools_config.screen_capture_enabled,
+            confirm_timeout_secs = self.tools_config.confirm_timeout_secs,
+            vision_provider = %self.tools_config.vision.provider,
+            orca_enabled = self.tools_config.orca.enabled,
+            mcp_servers = self.tools_config.mcp_servers.len(),
+            "tools settings updated live"
+        );
+        self.broadcast(&DaemonEvent::ToolsSettingsChanged {
+            tools: self.tools_config.to_ipc(),
+        });
+        Ok(self.status(None))
+    }
+
     fn persist_user_config(
         &self,
         barge_in: &BargeInConfig,
         phrases: &DefaultPhrases,
+        tools: &PersistedToolsConfig,
     ) -> Result<(), IpcError> {
         let Some(path) = &self.config_path else {
             return Ok(());
@@ -1134,6 +1581,7 @@ impl SupervisorActor {
             version: USER_CONFIG_VERSION,
             barge_in: PersistedBargeInConfig::from_runtime(barge_in),
             phrases: PersistedPhrasesConfig::from_validated(phrases),
+            tools: tools.clone(),
         };
         save_to(path, &cfg).map_err(IpcError::io)
     }
@@ -1252,6 +1700,11 @@ impl SupervisorActor {
         for effect in effects {
             match effect {
                 Effect::OpenSession => {
+                    // Synchronize hard Awake gate strictly with Machine::permit_tool_dispatch().
+                    self.tools_awake.store(
+                        self.machine.permit_tool_dispatch().is_ok(),
+                        Ordering::Release,
+                    );
                     let instructions = wake_pack
                         .map(SoulPack::render_instructions)
                         .unwrap_or_default();
@@ -1269,17 +1722,28 @@ impl SupervisorActor {
                     });
                 }
                 Effect::ReleaseActingResources => {
+                    // Hard Sleep/Hibernate invariant: flip tools_awake to false and cancel
+                    // any pending Tier 2 confirmation IMMEDIATELY before tearing down backends
+                    // and shutting down active MCP subprocesses.
+                    let teardown_start = Instant::now();
+                    self.tools_awake.store(false, Ordering::Release);
+                    self.tools_runtime.confirmation_hub().cancel_all();
+                    self.pending_confirm = None;
+                    let _ = self
+                        .audio_tx
+                        .send(AudioControl::SetAwaitingConfirmation(false));
+
                     // Synchronous teardown: detach S2S stream sender, cancel active turn,
                     // flush speaker, play local chime, and wait for WorkerCmd::Shutdown
                     // (which sends response.cancel, closes WS, joins S2S thread, and stops
                     // any managed llama-server).
-                    let teardown_start = Instant::now();
                     let chime = if target_state == VoiceState::Hibernate {
                         Earcon::Hibernate
                     } else {
                         Earcon::Sleep
                     };
                     self.teardown_awake_backend_with_chime(Some(chime));
+                    self.tools_runtime.shutdown_mcp_servers();
 
                     self.active_instructions = None;
                     self.turn_phase = TurnPhase::Idle;
@@ -1352,6 +1816,7 @@ impl SupervisorActor {
                     instructions: instructions.to_owned(),
                     speed: self.xai_speed,
                     allow_server_barge_in: Arc::clone(&self.allow_server_barge_in),
+                    tools_runtime: Some(Arc::clone(&self.tools_runtime)),
                 };
                 let _ = self.worker_tx.send(WorkerCmd::StartS2sSession {
                     config,
@@ -1366,6 +1831,12 @@ impl SupervisorActor {
     }
 
     fn teardown_awake_backend_with_chime(&mut self, chime: Option<Earcon>) {
+        self.tools_runtime.confirmation_hub().cancel_all();
+        self.pending_confirm = None;
+        let _ = self
+            .audio_tx
+            .send(AudioControl::SetAwaitingConfirmation(false));
+
         self.active_cancel.cancel_current();
         self.turn_seq = self.turn_seq.wrapping_add(1);
         self.s2s_session_seq = self.s2s_session_seq.wrapping_add(1);
@@ -1579,6 +2050,8 @@ impl SupervisorActor {
             soul_dir: Some(self.soul_dir.path().display().to_string()),
             barge_in: Some(self.current_barge_in_settings()),
             phrases: Some(self.current_phrases_settings()),
+            tools: Some(self.tools_config.to_ipc()),
+            pending_confirm: self.pending_confirm.clone(),
         }
     }
 }

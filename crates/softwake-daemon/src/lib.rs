@@ -22,6 +22,7 @@ pub mod s2s_bridge;
 pub mod serve;
 pub mod setup;
 pub mod supervisor;
+pub mod tools_runtime;
 pub mod worker;
 
 pub use audio_loop::BargeInConfig;
@@ -30,10 +31,12 @@ pub use audio_sink::{
 };
 pub use cli::execute;
 pub use config::{
-    CONFIG_FILE_NAME, PersistedBargeInConfig, PersistedPhrasesConfig, USER_CONFIG_VERSION,
-    UserConfig, default_config_dir, default_config_path, load as load_config,
-    load_from as load_config_from, save as save_config, save_to as save_config_to,
-    validate_barge_in, validate_phrases,
+    CONFIG_FILE_NAME, DEFAULT_CONFIRM_TIMEOUT_SECS, MAX_CONFIRM_TIMEOUT_SECS,
+    MIN_CONFIRM_TIMEOUT_SECS, PersistedBargeInConfig, PersistedOrcaConfig, PersistedPhrasesConfig,
+    PersistedToolsConfig, PersistedVisionConfig, USER_CONFIG_VERSION, UserConfig,
+    default_config_dir, default_config_path, load as load_config, load_from as load_config_from,
+    save as save_config, save_to as save_config_to, tool_tier_to_wire, validate_barge_in,
+    validate_phrases, validate_tools,
 };
 pub use doctor::{DoctorOptions, DoctorReport, format_doctor_report, run_doctor};
 pub use s2s_bridge::{
@@ -48,9 +51,10 @@ pub use setup::{
 pub use supervisor::{
     ActorDaemon, DaemonHandle, SupervisorConfig, SupervisorMsg, WakeDetectorFactory,
 };
+pub use tools_runtime::{DaemonToolDispatcher, ToolsBackends, ToolsRuntime};
 pub use worker::{
-    BoxLlm, BoxStt, BoxTts, DaemonConversationEngine, LocalEngineAdapter, MissingStt, SilentTts,
-    TextOverrideStt, WorkerCmd,
+    BoxLlm, BoxStt, BoxTts, ConfirmationTranscriber, DaemonConversationEngine, LocalEngineAdapter,
+    MissingStt, SharedStt, SilentTts, TextOverrideStt, WorkerCmd,
 };
 
 /// Compile-time daemon build stamp (`0.1.0 · abc1234 · stamp`).

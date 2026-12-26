@@ -29,7 +29,7 @@ use softwake_wake::{
 };
 
 use crate::audio_loop::BargeInConfig;
-use crate::config::default_config_path;
+use crate::config::{PersistedToolsConfig, default_config_path};
 use crate::doctor::{find_on_path, llama_server_binary_name};
 use crate::s2s_bridge::LiveS2sProvider;
 use crate::setup::{DEFAULT_LLM_URL, detect_installed_gguf};
@@ -83,6 +83,8 @@ pub struct ServeOptions {
     pub barge_in: BargeInConfig,
     /// Validated wake, sleep, and hibernate phrases loaded into the Sleep Gate KWS.
     pub phrases: DefaultPhrases,
+    /// Guarded Phase 2 tools, Orca bridge, allowlisted apps, MCP, and vision config.
+    pub tools: PersistedToolsConfig,
     /// Optional path to `config.json` for persisting live IPC setting updates.
     pub config_path: Option<PathBuf>,
 }
@@ -115,6 +117,7 @@ impl ServeOptions {
             xai_voice: XAI_S2S_DEFAULT_VOICE.to_owned(),
             barge_in: BargeInConfig::default(),
             phrases: DefaultPhrases::default(),
+            tools: PersistedToolsConfig::default(),
             config_path: default_config_path(),
         }
     }
@@ -194,6 +197,7 @@ pub fn serve_with_handle(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn handle_client(client_id: u64, stream: IpcStream, handle: &DaemonHandle) {
     let Ok(conn) = ServerConnection::handshake(stream) else {
         return;
@@ -268,6 +272,24 @@ fn handle_client(client_id: u64, stream: IpcStream, handle: &DaemonHandle) {
             }
             ClientMessage::SetPhrases { id, phrases } => {
                 let body = match handle.set_phrases(phrases) {
+                    Ok(status) => ResponseBody::ok(status),
+                    Err(error) => ResponseBody::Err { error },
+                };
+                ServerMessage::Response { id, body }
+            }
+            ClientMessage::RespondToolConfirm {
+                id,
+                call_id,
+                approved,
+            } => {
+                let body = match handle.respond_tool_confirm(call_id, approved) {
+                    Ok(status) => ResponseBody::ok(status),
+                    Err(error) => ResponseBody::Err { error },
+                };
+                ServerMessage::Response { id, body }
+            }
+            ClientMessage::SetToolsSettings { id, tools } => {
+                let body = match handle.set_tools_settings(tools) {
                     Ok(status) => ResponseBody::ok(status),
                     Err(error) => ResponseBody::Err { error },
                 };
@@ -439,6 +461,7 @@ fn build_production_daemon(options: &ServeOptions) -> ActorDaemon {
         xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
         barge_in: options.barge_in.clone(),
         phrases: options.phrases.clone(),
+        tools: options.tools.clone(),
         config_path: options.config_path.clone(),
     };
 
@@ -937,6 +960,7 @@ mod tests {
                 xai_model: softwake_voice::XAI_S2S_MODEL_DEFAULT.to_owned(),
                 barge_in: BargeInConfig::default(),
                 phrases: softwake_wake::DefaultPhrases::default(),
+                tools: crate::config::PersistedToolsConfig::default(),
                 config_path: None,
             },
             duplex,

@@ -417,6 +417,112 @@ impl Default for WakePhrasesSettings {
     }
 }
 
+/// Wire representation of a tool's execution safety tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolTierWire {
+    /// Tier 1: executes automatically while `Awake`.
+    ReadOnly,
+    /// Tier 2: requires explicit user confirmation while `Awake`.
+    #[default]
+    ConfirmRequired,
+}
+
+impl ToolTierWire {
+    /// Stable protocol spelling (`"read_only"` or `"confirm_required"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::ConfirmRequired => "confirm_required",
+        }
+    }
+}
+
+impl std::fmt::Display for ToolTierWire {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Pending Tier 2 tool confirmation snapshot carried on [`Status`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolConfirmRequest {
+    /// Unique tool call identifier.
+    pub call_id: String,
+    /// Registered tool name awaiting confirmation.
+    pub tool_name: String,
+    /// Concise human-readable description of what the tool will do.
+    pub summary: String,
+    /// Maximum confirmation window in milliseconds.
+    pub timeout_ms: u64,
+}
+
+/// Secret-redacted summary of one configured MCP server carried over IPC.
+///
+/// Detailed `command`, `args`, `env`, `url`, and `headers` stay in `config.json`
+/// so secrets never cross the IPC wire.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpServerSummary {
+    /// Stable server identifier (`mcp__<id>__<tool>`).
+    pub id: String,
+    /// Whether this MCP server is enabled.
+    pub enabled: bool,
+    /// Transport kind (`"stdio"` or `"http"`).
+    pub transport: String,
+    /// Default safety tier for tools discovered from this server.
+    pub default_tier: ToolTierWire,
+}
+
+/// Editable tools, vision, Orca bridge, and MCP summary settings carried over IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolsSettings {
+    /// Master switch enabling tool calling while `Awake` (default `true`).
+    pub enabled: bool,
+    /// Tier 2 confirmation timeout in seconds (`5..=120`, default `20`).
+    pub confirm_timeout_secs: u64,
+    /// Explicit privacy opt-in for single-frame `capture_screen` (default `false`).
+    pub screen_capture_enabled: bool,
+    /// Vision backend selection (`"auto"`, `"xai"`, or `"local"`, default `"auto"`).
+    pub vision_provider: String,
+    /// xAI Vision model identifier (default `"grok-2-vision-latest"`).
+    pub vision_xai_model: String,
+    /// Optional local OpenAI-compatible multimodal endpoint URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_local_endpoint: Option<String>,
+    /// Optional local multimodal model identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_local_model: Option<String>,
+    /// Whether built-in Orca CLI bridge tools are enabled (default `true`).
+    pub orca_enabled: bool,
+    /// Optional saved Orca environment selector (`--environment`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orca_environment: Option<String>,
+    /// Configured MCP server summaries (read/toggle `enabled` state over IPC).
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerSummary>,
+}
+
+impl Default for ToolsSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            confirm_timeout_secs: 20,
+            screen_capture_enabled: false,
+            vision_provider: "auto".to_owned(),
+            vision_xai_model: "grok-2-vision-latest".to_owned(),
+            vision_local_endpoint: None,
+            vision_local_model: None,
+            orca_enabled: true,
+            orca_environment: None,
+            mcp_servers: Vec::new(),
+        }
+    }
+}
+
 /// Daemon status snapshot returned by a successful command.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[allow(
@@ -469,6 +575,12 @@ pub struct Status {
     /// Active wake, sleep, and hibernate phrase lists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phrases: Option<WakePhrasesSettings>,
+    /// Active guarded tools, vision, Orca bridge, and MCP settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<ToolsSettings>,
+    /// Currently pending Tier 2 tool confirmation request, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_confirm: Option<ToolConfirmRequest>,
 }
 
 fn default_xai_voice() -> String {
@@ -601,6 +713,59 @@ pub enum DaemonEvent {
         /// Active wake, sleep, and hibernate phrases.
         phrases: WakePhrasesSettings,
     },
+    /// A Tier 2 tool call is waiting for explicit user confirmation.
+    ToolConfirmRequested {
+        /// Unique tool call identifier.
+        call_id: String,
+        /// Registered tool name awaiting confirmation.
+        tool_name: String,
+        /// Concise human-readable description of what the tool will do.
+        summary: String,
+        /// Maximum confirmation window in milliseconds.
+        timeout_ms: u64,
+    },
+    /// A pending Tier 2 tool confirmation resolved (`approved`, `denied`, `timed_out`, `cancelled`).
+    ToolConfirmResolved {
+        /// Unique tool call identifier.
+        call_id: String,
+        /// `true` only when the user explicitly approved the tool call.
+        approved: bool,
+        /// Machine-readable resolution reason (`"approved"`, `"denied"`, `"timed_out"`, `"cancelled"`).
+        reason: String,
+    },
+    /// A guarded tool invocation began executing while `Awake`.
+    ToolExecutionStarted {
+        /// Unique tool call identifier.
+        call_id: String,
+        /// Registered tool name.
+        tool_name: String,
+        /// Effective execution safety tier.
+        tier: ToolTierWire,
+    },
+    /// A guarded tool invocation completed.
+    ToolExecutionFinished {
+        /// Unique tool call identifier.
+        call_id: String,
+        /// Registered tool name.
+        tool_name: String,
+        /// Whether the tool completed cleanly.
+        ok: bool,
+        /// Concise human-readable result summary.
+        summary: String,
+    },
+    /// Unmistakable UI flash indicator for single-frame on-demand screen capture.
+    ScreenCaptureIndicator {
+        /// `true` while capturing a single frame; `false` once finished.
+        active: bool,
+        /// Optional human-readable capture context.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    /// Persisted tools settings were updated live.
+    ToolsSettingsChanged {
+        /// Updated active tools settings.
+        tools: ToolsSettings,
+    },
     /// Asynchronous daemon or pipeline error.
     Error {
         /// Operator-facing error description.
@@ -665,6 +830,22 @@ pub enum ClientMessage {
         /// Requested wake, sleep, and hibernate phrases.
         phrases: WakePhrasesSettings,
     },
+    /// Approve or deny a currently pending Tier 2 tool confirmation request.
+    RespondToolConfirm {
+        /// Client-chosen id. The daemon echoes it and does not interpret it.
+        id: u64,
+        /// Tool call identifier being confirmed or denied.
+        call_id: String,
+        /// `true` to approve execution; `false` to deny.
+        approved: bool,
+    },
+    /// Merge, validate, apply live, and persist editable tools settings to `config.json`.
+    SetToolsSettings {
+        /// Client-chosen id. The daemon echoes it and does not interpret it.
+        id: u64,
+        /// Requested tools settings.
+        tools: ToolsSettings,
+    },
 }
 
 /// Daemon messages after a client connects.
@@ -708,9 +889,10 @@ pub enum ServerMessage {
 #[cfg(test)]
 mod tests {
     use super::{
-        BargeInSettings, ClientMessage, Command, DaemonEvent, IpcError, ModelCheckStatus,
-        PROTOCOL_VERSION, ResponseBody, ServerMessage, SetupStatus, SoulReport, Status, TurnPhase,
-        VoiceBackend, VoiceState, WakePhrasesSettings,
+        BargeInSettings, ClientMessage, Command, DaemonEvent, IpcError, McpServerSummary,
+        ModelCheckStatus, PROTOCOL_VERSION, ResponseBody, ServerMessage, SetupStatus, SoulReport,
+        Status, ToolConfirmRequest, ToolTierWire, ToolsSettings, TurnPhase, VoiceBackend,
+        VoiceState, WakePhrasesSettings,
     };
 
     fn assert_round_trip<T>(value: &T)
@@ -747,6 +929,8 @@ mod tests {
             soul_dir: Some("/home/user/.config/softwake/soul".to_owned()),
             barge_in: Some(BargeInSettings::default()),
             phrases: Some(WakePhrasesSettings::default()),
+            tools: Some(ToolsSettings::default()),
+            pending_confirm: None,
         }
     }
 
@@ -807,6 +991,39 @@ mod tests {
         assert_round_trip(&set_phrases);
         let encoded_phrases = serde_json::to_string(&set_phrases).expect("encode");
         assert!(encoded_phrases.contains("\"type\":\"set_phrases\""));
+
+        let respond_confirm = ClientMessage::RespondToolConfirm {
+            id: 13,
+            call_id: "call-42".to_owned(),
+            approved: true,
+        };
+        assert_round_trip(&respond_confirm);
+        let encoded_confirm = serde_json::to_string(&respond_confirm).expect("encode");
+        assert!(encoded_confirm.contains("\"type\":\"respond_tool_confirm\""));
+
+        let set_tools = ClientMessage::SetToolsSettings {
+            id: 14,
+            tools: ToolsSettings {
+                enabled: true,
+                confirm_timeout_secs: 30,
+                screen_capture_enabled: true,
+                vision_provider: "local".to_owned(),
+                vision_xai_model: "grok-2-vision-latest".to_owned(),
+                vision_local_endpoint: Some("http://127.0.0.1:8080/v1/chat/completions".to_owned()),
+                vision_local_model: Some("qwen2.5-vl".to_owned()),
+                orca_enabled: false,
+                orca_environment: Some("prod".to_owned()),
+                mcp_servers: vec![McpServerSummary {
+                    id: "fs".to_owned(),
+                    enabled: true,
+                    transport: "stdio".to_owned(),
+                    default_tier: ToolTierWire::ConfirmRequired,
+                }],
+            },
+        };
+        assert_round_trip(&set_tools);
+        let encoded_tools = serde_json::to_string(&set_tools).expect("encode");
+        assert!(encoded_tools.contains("\"type\":\"set_tools_settings\""));
     }
 
     #[test]
@@ -861,6 +1078,35 @@ mod tests {
                     sleep: vec!["go to sleep".to_owned()],
                     hibernate: vec!["softwake hibernate".to_owned()],
                 },
+            },
+            DaemonEvent::ToolConfirmRequested {
+                call_id: "call-1".to_owned(),
+                tool_name: "open_url".to_owned(),
+                summary: "Open https://example.com".to_owned(),
+                timeout_ms: 20_000,
+            },
+            DaemonEvent::ToolConfirmResolved {
+                call_id: "call-1".to_owned(),
+                approved: true,
+                reason: "approved".to_owned(),
+            },
+            DaemonEvent::ToolExecutionStarted {
+                call_id: "call-1".to_owned(),
+                tool_name: "open_url".to_owned(),
+                tier: ToolTierWire::ConfirmRequired,
+            },
+            DaemonEvent::ToolExecutionFinished {
+                call_id: "call-1".to_owned(),
+                tool_name: "open_url".to_owned(),
+                ok: true,
+                summary: "Opened URL".to_owned(),
+            },
+            DaemonEvent::ScreenCaptureIndicator {
+                active: true,
+                detail: Some("Capturing screen".to_owned()),
+            },
+            DaemonEvent::ToolsSettingsChanged {
+                tools: ToolsSettings::default(),
             },
             DaemonEvent::Error {
                 message: "llm unreachable".to_owned(),
@@ -937,6 +1183,8 @@ mod tests {
         assert!(decoded.soul_dir.is_none());
         assert!(decoded.barge_in.is_none());
         assert!(decoded.phrases.is_none());
+        assert!(decoded.tools.is_none());
+        assert!(decoded.pending_confirm.is_none());
 
         // Partial settings structs also decode cleanly with defaults.
         let partial_barge: BargeInSettings =
@@ -952,5 +1200,26 @@ mod tests {
         assert_eq!(partial_phrases.wake, vec!["hey nova"]);
         assert_eq!(partial_phrases.sleep, vec!["softwake sleep", "go to sleep"]);
         assert_eq!(partial_phrases.hibernate, vec!["softwake hibernate"]);
+
+        let partial_tools: ToolsSettings =
+            serde_json::from_str(r#"{"confirm_timeout_secs":35}"#).expect("partial tools");
+        assert!(partial_tools.enabled);
+        assert_eq!(partial_tools.confirm_timeout_secs, 35);
+        assert!(!partial_tools.screen_capture_enabled);
+        assert_eq!(partial_tools.vision_provider, "auto");
+        assert_eq!(partial_tools.vision_xai_model, "grok-2-vision-latest");
+        assert!(partial_tools.orca_enabled);
+        assert_eq!(partial_tools.mcp_servers, Vec::<McpServerSummary>::new());
+
+        let confirm_req = ToolConfirmRequest {
+            call_id: "c9".to_owned(),
+            tool_name: "clipboard_write".to_owned(),
+            summary: "Write clipboard".to_owned(),
+            timeout_ms: 20_000,
+        };
+        assert_round_trip(&confirm_req);
+        let mut st = status();
+        st.pending_confirm = Some(confirm_req);
+        assert_round_trip(&st);
     }
 }

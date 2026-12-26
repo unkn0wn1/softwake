@@ -218,6 +218,8 @@ mod tests {
                     soul_dir: None,
                     barge_in: None,
                     phrases: None,
+                    tools: None,
+                    pending_confirm: None,
                 }),
             }),
             line(&ServerMessage::Event {

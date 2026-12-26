@@ -35,7 +35,7 @@ use serde::de::DeserializeOwned;
 use crate::framing::{TransportError, read_message, write_message};
 use crate::{
     BargeInSettings, ClientMessage, Command, DaemonEvent, IpcError, PROTOCOL_VERSION,
-    ServerMessage, SetupStatus, Status, VoiceBackend, WakePhrasesSettings,
+    ServerMessage, SetupStatus, Status, ToolsSettings, VoiceBackend, WakePhrasesSettings,
 };
 
 /// File name inside the softwake runtime directory.
@@ -479,7 +479,9 @@ impl ServerConnection {
             | ClientMessage::SendTextTurn { .. }
             | ClientMessage::SetBackend { .. }
             | ClientMessage::SetBargeIn { .. }
-            | ClientMessage::SetPhrases { .. } => {
+            | ClientMessage::SetPhrases { .. }
+            | ClientMessage::RespondToolConfirm { .. }
+            | ClientMessage::SetToolsSettings { .. } => {
                 let message = "expected a hello message".to_owned();
                 endpoint.write(&ServerMessage::HelloRejected {
                     protocol_version: PROTOCOL_VERSION,
@@ -705,6 +707,37 @@ impl Client {
     pub fn set_phrases(&mut self, phrases: WakePhrasesSettings) -> Result<Status, CallError> {
         let id = self.allocate_id();
         self.round_trip(&ClientMessage::SetPhrases { id, phrases }, id)
+    }
+
+    /// Approve or deny a pending Tier 2 tool confirmation request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallError`] on transport failure or a rejected request.
+    pub fn respond_tool_confirm(
+        &mut self,
+        call_id: impl Into<String>,
+        approved: bool,
+    ) -> Result<Status, CallError> {
+        let id = self.allocate_id();
+        self.round_trip(
+            &ClientMessage::RespondToolConfirm {
+                id,
+                call_id: call_id.into(),
+                approved,
+            },
+            id,
+        )
+    }
+
+    /// Merge, validate, apply live, and persist editable tools settings to `config.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallError`] on transport failure or a rejected request.
+    pub fn set_tools_settings(&mut self, tools: ToolsSettings) -> Result<Status, CallError> {
+        let id = self.allocate_id();
+        self.round_trip(&ClientMessage::SetToolsSettings { id, tools }, id)
     }
 
     /// Inspect local model and soul-pack setup status.
@@ -962,6 +995,8 @@ mod tests {
                         soul_dir: None,
                         barge_in: None,
                         phrases: None,
+                        tools: None,
+                        pending_confirm: None,
                     }),
                 })
                 .expect("response");

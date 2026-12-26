@@ -171,6 +171,7 @@ where
                 active_cancel,
                 state: VoiceState::Sleep,
                 turn_phase: TurnPhase::Idle,
+                awaiting_confirmation: false,
                 awake_mode: AwakeAudioMode::Utterance,
                 stream_tx: None,
                 stream_batch: Vec::with_capacity(STREAM_BATCH_SAMPLES),
@@ -209,6 +210,7 @@ struct AudioActor<D, V, T> {
     active_cancel: ActiveCancel,
     state: VoiceState,
     turn_phase: TurnPhase,
+    awaiting_confirmation: bool,
     awake_mode: AwakeAudioMode,
     stream_tx: Option<SyncSender<Vec<i16>>>,
     stream_batch: Vec<i16>,
@@ -318,6 +320,7 @@ where
                 let _ = self.duplex.stop();
                 self.dsp.reset();
                 self.sleep_gate.reset();
+                self.awaiting_confirmation = false;
                 self.clear_utterance_and_barge_in();
                 self.tts_playback_gen = None;
                 if let Some(reply) = ack {
@@ -327,6 +330,7 @@ where
             AudioControl::SetVoiceState(next) => {
                 if next != self.state {
                     self.state = next;
+                    self.awaiting_confirmation = false;
                     self.clear_utterance_and_barge_in();
                     self.sleep_gate.reset();
                     match next {
@@ -349,6 +353,12 @@ where
                     self.barge_in_streak = 0;
                     self.barge_in_preroll.clear();
                 }
+            }
+            AudioControl::SetAwaitingConfirmation(awaiting) => {
+                self.awaiting_confirmation = awaiting;
+                self.utterance_buf.clear();
+                self.utterance_active = false;
+                self.trailing_silence_ms = 0;
             }
             AudioControl::SetAwakeAudioMode(mode) => {
                 self.awake_mode = mode;
@@ -780,8 +790,9 @@ where
             return;
         }
 
-        // 4. Do not start overlapping utterances while the worker is thinking.
-        if self.turn_phase == TurnPhase::Thinking {
+        // 4. Do not start overlapping utterances while the worker is thinking,
+        //    unless a Tier 2 tool confirmation is actively awaiting spoken "confirm"/"cancel".
+        if self.turn_phase == TurnPhase::Thinking && !self.awaiting_confirmation {
             return;
         }
 
@@ -845,7 +856,9 @@ where
             samples = pcm.len(),
             "turn finalized; dispatching utterance"
         );
-        self.turn_phase = TurnPhase::Thinking;
+        if !self.awaiting_confirmation {
+            self.turn_phase = TurnPhase::Thinking;
+        }
         let _ = self
             .supervisor_tx
             .try_send(SupervisorMsg::UtteranceFinalized { pcm });
