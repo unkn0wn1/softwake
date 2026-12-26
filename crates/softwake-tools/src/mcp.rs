@@ -530,6 +530,10 @@ impl ChildStdioTransport {
         })
     }
 
+    fn has_exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
+    }
+
     fn shutdown_child(&mut self) {
         // Drop stdin first so well-behaved stdio servers exit cleanly on EOF.
         let _ = self.framed.take();
@@ -662,19 +666,37 @@ impl StdioMcpClient {
 
     /// Connect if needed and call `tools/list`.
     ///
+    /// Clears the cached session if the stdio subprocess crashes or closes its pipe
+    /// so the next awake call respawns cleanly.
+    ///
     /// # Errors
     ///
     /// Returns [`ToolError`] on connection or protocol failure.
     pub fn list_tools(&self) -> Result<Vec<McpToolInfo>, ToolError> {
         self.ensure_connected()?;
         let mut guard = self.session.lock().unwrap_or_else(PoisonError::into_inner);
-        let session = guard.as_mut().ok_or_else(|| {
-            ToolError::McpError("MCP stdio session disconnected unexpectedly".to_owned())
-        })?;
-        session.list_tools()
+        let result = {
+            let session = guard.as_mut().ok_or_else(|| {
+                ToolError::McpError("MCP stdio session disconnected unexpectedly".to_owned())
+            })?;
+            let res = session.list_tools();
+            let dead = res
+                .as_ref()
+                .is_err_and(|err| is_stdio_transport_broken(err) || session.transport.has_exited());
+            (res, dead)
+        };
+        if result.1
+            && let Some(mut dead_session) = guard.take()
+        {
+            dead_session.close();
+        }
+        result.0
     }
 
     /// Connect if needed and call `tools/call`.
+    ///
+    /// Clears the cached session if the stdio subprocess crashes or closes its pipe
+    /// so the next awake call respawns cleanly.
     ///
     /// # Errors
     ///
@@ -686,10 +708,22 @@ impl StdioMcpClient {
     ) -> Result<ToolOutput, ToolError> {
         self.ensure_connected()?;
         let mut guard = self.session.lock().unwrap_or_else(PoisonError::into_inner);
-        let session = guard.as_mut().ok_or_else(|| {
-            ToolError::McpError("MCP stdio session disconnected unexpectedly".to_owned())
-        })?;
-        session.call_tool(raw_tool_name, arguments)
+        let result = {
+            let session = guard.as_mut().ok_or_else(|| {
+                ToolError::McpError("MCP stdio session disconnected unexpectedly".to_owned())
+            })?;
+            let res = session.call_tool(raw_tool_name, arguments);
+            let dead = res
+                .as_ref()
+                .is_err_and(|err| is_stdio_transport_broken(err) || session.transport.has_exited());
+            (res, dead)
+        };
+        if result.1
+            && let Some(mut dead_session) = guard.take()
+        {
+            dead_session.close();
+        }
+        result.0
     }
 
     /// Gracefully close stdin, wait briefly, and kill/reap the child process.
@@ -699,6 +733,16 @@ impl StdioMcpClient {
             session.close();
         }
     }
+}
+
+fn is_stdio_transport_broken(err: &ToolError) -> bool {
+    let ToolError::McpError(msg) = err else {
+        return false;
+    };
+    msg.contains("closed stdout unexpectedly")
+        || msg.contains("failed to write MCP stdio frame")
+        || msg.contains("failed reading MCP stdio response")
+        || msg.contains("already been shut down")
 }
 
 /// Validate a Streamable HTTP MCP endpoint URL (`http://` or `https://` only).
@@ -1389,6 +1433,22 @@ mod tests {
         );
         let err2 = session2.initialize().expect_err("jsonrpc error must fail");
         assert!(err2.to_string().contains("-32601"));
+    }
+
+    #[test]
+    fn stdio_broken_transport_classifier_distinguishes_eof_and_pipe_errors() {
+        assert!(is_stdio_transport_broken(&ToolError::McpError(
+            "MCP stdio server closed stdout unexpectedly".to_owned()
+        )));
+        assert!(is_stdio_transport_broken(&ToolError::McpError(
+            "failed to write MCP stdio frame: Broken pipe (os error 32)".to_owned()
+        )));
+        assert!(is_stdio_transport_broken(&ToolError::McpError(
+            "failed reading MCP stdio response: connection reset".to_owned()
+        )));
+        assert!(!is_stdio_transport_broken(&ToolError::McpError(
+            "MCP JSON-RPC error (-32601): method not found".to_owned()
+        )));
     }
 
     struct MockHttpTransport {

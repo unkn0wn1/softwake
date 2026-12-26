@@ -63,6 +63,34 @@ struct PendingConfirm {
     resolution: Option<ConfirmOutcome>,
 }
 
+/// RAII guard ensuring a pending confirmation slot is always cleared and waiters
+/// are woken even if a notifier or cancellation callback panics.
+struct PendingSlotGuard<'a> {
+    hub: &'a ConfirmationHub,
+    call_id: &'a str,
+    armed: bool,
+}
+
+impl Drop for PendingSlotGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut guard = self
+            .hub
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard
+            .as_ref()
+            .is_some_and(|p| p.info.call_id == self.call_id)
+        {
+            *guard = None;
+            self.hub.cvar.notify_all();
+        }
+    }
+}
+
 /// Thread-safe gate coordinating Tier 2 tool confirmations across voice and UI threads.
 pub struct ConfirmationHub {
     state: Mutex<Option<PendingConfirm>>,
@@ -156,6 +184,12 @@ impl ConfirmationHub {
             });
         }
 
+        let mut slot_guard = PendingSlotGuard {
+            hub: self,
+            call_id,
+            armed: true,
+        };
+
         // Notify outside the lock so callbacks can safely inspect pending_snapshot().
         self.notifier.on_requested(&info);
 
@@ -166,14 +200,17 @@ impl ConfirmationHub {
                     if pending.info.call_id == call_id {
                         if let Some(resolved) = pending.resolution {
                             *guard = None;
+                            slot_guard.armed = false;
                             self.cvar.notify_all();
                             break resolved;
                         }
                     } else {
                         // Defensive fail-closed: slot was unexpectedly replaced.
+                        slot_guard.armed = false;
                         break ConfirmOutcome::Cancelled;
                     }
                 } else {
+                    slot_guard.armed = false;
                     break ConfirmOutcome::Cancelled;
                 }
 
@@ -182,6 +219,7 @@ impl ConfirmationHub {
                         *guard = None;
                         self.cvar.notify_all();
                     }
+                    slot_guard.armed = false;
                     break ConfirmOutcome::Cancelled;
                 }
 
@@ -191,6 +229,7 @@ impl ConfirmationHub {
                         *guard = None;
                         self.cvar.notify_all();
                     }
+                    slot_guard.armed = false;
                     break ConfirmOutcome::TimedOut;
                 }
 
@@ -203,6 +242,7 @@ impl ConfirmationHub {
             }
         };
 
+        drop(slot_guard);
         self.notifier.on_resolved(call_id, tool_name, outcome);
         outcome
     }
@@ -528,5 +568,32 @@ mod tests {
         token_thread.join().expect("join");
         assert_eq!(outcome, ConfirmOutcome::Cancelled);
         assert!(!hub.has_pending());
+    }
+
+    #[test]
+    fn confirmation_hub_clears_slot_on_panic() {
+        struct PanickingNotifier;
+
+        impl ConfirmNotifier for PanickingNotifier {
+            fn on_requested(&self, _info: &PendingConfirmInfo) {
+                panic!("simulated notifier panic");
+            }
+
+            fn on_resolved(&self, _call_id: &str, _tool_name: &str, _outcome: ConfirmOutcome) {}
+        }
+
+        let hub = ConfirmationHub::with_notifier(Arc::new(PanickingNotifier));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = hub.request_confirmation(
+                "call-panic",
+                "open_url",
+                "Open URL",
+                Duration::from_secs(1),
+                &|| false,
+            );
+        }));
+        assert!(panicked.is_err());
+        assert!(!hub.has_pending());
+        assert!(hub.pending_snapshot().is_none());
     }
 }

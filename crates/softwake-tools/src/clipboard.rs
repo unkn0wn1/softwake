@@ -52,6 +52,10 @@ enum ExecAttempt {
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn run_clipboard_cmd(program: &str, args: &[&str], stdin_text: Option<&str>) -> ExecAttempt {
+    // On Linux writers (wl-copy / xclip), forked clipboard daemons inherit open pipes;
+    // keep both stdout and stderr null so joining reader threads can never hang.
+    let suppress_stderr = stdin_text.is_some() && cfg!(target_os = "linux");
+
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(if stdin_text.is_some() {
@@ -60,12 +64,15 @@ fn run_clipboard_cmd(program: &str, args: &[&str], stdin_text: Option<&str>) -> 
             Stdio::null()
         })
         .stdout(if stdin_text.is_some() {
-            // Keep stdout null on writers (e.g. wl-copy forks a daemon that inherits pipes).
             Stdio::null()
         } else {
             Stdio::piped()
         })
-        .stderr(Stdio::piped());
+        .stderr(if suppress_stderr {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        });
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -92,13 +99,17 @@ fn run_clipboard_cmd(program: &str, args: &[&str], stdin_text: Option<&str>) -> 
         })
     });
 
-    let stderr_handle = child.stderr.take().map(|mut stderr| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stderr.by_ref().take(4096).read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).into_owned()
+    let stderr_handle = if suppress_stderr {
+        None
+    } else {
+        child.stderr.take().map(|mut stderr| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stderr.by_ref().take(4096).read_to_end(&mut buf);
+                String::from_utf8_lossy(&buf).into_owned()
+            })
         })
-    });
+    };
 
     let deadline = Instant::now() + CLIPBOARD_CMD_TIMEOUT;
     let status = loop {

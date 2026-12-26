@@ -481,6 +481,18 @@ impl LaunchAppTool {
 impl ToolHandler for LaunchAppTool {
     fn spec(&self) -> ToolSpec {
         let aliases: Vec<&str> = self.allowed_apps.iter().map(|a| a.alias.as_str()).collect();
+        let app_schema = if aliases.is_empty() {
+            json!({
+                "type": "string",
+                "description": "Allowlisted application alias (none currently configured)"
+            })
+        } else {
+            json!({
+                "type": "string",
+                "description": "Allowlisted application alias",
+                "enum": aliases
+            })
+        };
         ToolSpec {
             name: "launch_app".to_owned(),
             description:
@@ -490,11 +502,7 @@ impl ToolHandler for LaunchAppTool {
                 "type": "object",
                 "required": ["app"],
                 "properties": {
-                    "app": {
-                        "type": "string",
-                        "description": "Allowlisted application alias",
-                        "enum": aliases
-                    }
+                    "app": app_schema
                 }
             }),
             tier: ToolTier::ConfirmRequired,
@@ -679,6 +687,35 @@ mod tests {
                 "expected URL rejection for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn launch_app_spec_omits_empty_enum_and_includes_non_empty_enum() {
+        let backend = Arc::new(MockLauncher::new());
+
+        let empty_spec = LaunchAppTool::new(vec![], backend.clone()).spec();
+        let empty_app_prop = &empty_spec.parameters["properties"]["app"];
+        assert!(empty_app_prop.get("enum").is_none());
+        assert_eq!(
+            empty_app_prop["description"],
+            "Allowlisted application alias (none currently configured)"
+        );
+
+        let configured_spec = LaunchAppTool::new(
+            vec![AllowedAppConfig {
+                alias: "Firefox".to_owned(),
+                binary: "/usr/bin/firefox".to_owned(),
+                args: vec![],
+            }],
+            backend,
+        )
+        .spec();
+        let configured_app_prop = &configured_spec.parameters["properties"]["app"];
+        assert_eq!(configured_app_prop["enum"], json!(["Firefox"]));
+        assert_eq!(
+            configured_app_prop["description"],
+            "Allowlisted application alias"
+        );
     }
 
     #[test]
