@@ -281,11 +281,14 @@ fn handle_client(client_id: u64, stream: IpcStream, handle: &DaemonHandle) {
                 id,
                 call_id,
                 approved,
+                always_allow,
             } => {
-                let body = match handle.respond_tool_confirm(call_id, approved) {
-                    Ok(status) => ResponseBody::ok(status),
-                    Err(error) => ResponseBody::Err { error },
-                };
+                let body =
+                    match handle.respond_tool_confirm_with_options(call_id, approved, always_allow)
+                    {
+                        Ok(status) => ResponseBody::ok(status),
+                        Err(error) => ResponseBody::Err { error },
+                    };
                 ServerMessage::Response { id, body }
             }
             ClientMessage::SetToolsSettings { id, tools } => {

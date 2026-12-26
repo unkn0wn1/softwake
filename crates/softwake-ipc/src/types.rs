@@ -8,6 +8,8 @@
 //! Subscribed clients receive newline-delimited [`DaemonEvent`] push frames
 //! instead of polling status on a timer.
 
+use std::collections::BTreeMap;
+
 use serde::de::Error as DeserializeError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -445,6 +447,67 @@ impl std::fmt::Display for ToolTierWire {
     }
 }
 
+/// Wire representation of a per-tool policy override (`read_only`, `confirm_required`, `disabled`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolPolicyOverrideWire {
+    /// Auto-run while `Awake` (never applied to `run_shell`).
+    ReadOnly,
+    /// Require Tier 2 confirmation before executing.
+    ConfirmRequired,
+    /// Block execution entirely.
+    Disabled,
+}
+
+impl ToolPolicyOverrideWire {
+    /// Stable protocol spelling (`"read_only"`, `"confirm_required"`, or `"disabled"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::ConfirmRequired => "confirm_required",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+impl std::fmt::Display for ToolPolicyOverrideWire {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Wire representation of the 3-way confirmation mode for opt-in `run_shell`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellModeWire {
+    /// Always require Tier 2 confirmation for `run_shell`.
+    #[default]
+    Ask,
+    /// Auto-run `run_shell` on clean awake sessions; downgrade to confirmation once tainted.
+    TaintAwareYolo,
+    /// Auto-run `run_shell` unconditionally while `Awake` and `shell_enabled == true`.
+    FullYolo,
+}
+
+impl ShellModeWire {
+    /// Stable protocol spelling (`"ask"`, `"taint_aware_yolo"`, or `"full_yolo"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::TaintAwareYolo => "taint_aware_yolo",
+            Self::FullYolo => "full_yolo",
+        }
+    }
+}
+
+impl std::fmt::Display for ShellModeWire {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// Pending Tier 2 tool confirmation snapshot carried on [`Status`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -457,6 +520,13 @@ pub struct ToolConfirmRequest {
     pub summary: String,
     /// Maximum confirmation window in milliseconds.
     pub timeout_ms: u64,
+    /// Whether the UI may offer an `"Always allow"` action (`false` fail-closed default,
+    /// always `false` for `run_shell` and tainted sessions).
+    #[serde(default)]
+    pub allow_always_allowed: bool,
+    /// Optional banner explanation when untrusted external tool output tainted the awake session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taint_reason: Option<String>,
 }
 
 /// Secret-redacted summary of one configured MCP server carried over IPC.
@@ -476,7 +546,10 @@ pub struct McpServerSummary {
     pub default_tier: ToolTierWire,
 }
 
-/// Editable tools, vision, Orca bridge, and MCP summary settings carried over IPC.
+/// Editable tools, vision, Orca bridge, policy overrides, shell, and MCP summary settings carried over IPC.
+///
+/// Phase 2.5 policy and shell fields are `Option<T>` so legacy clients that omit
+/// them preserve persisted `config.json` values during `merge_ipc`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolsSettings {
@@ -504,6 +577,24 @@ pub struct ToolsSettings {
     /// Configured MCP server summaries (read/toggle `enabled` state over IPC).
     #[serde(default)]
     pub mcp_servers: Vec<McpServerSummary>,
+    /// Explicit per-tool policy overrides (`read_only`, `confirm_required`, `disabled`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_tool_overrides: Option<BTreeMap<String, ToolPolicyOverrideWire>>,
+    /// Auto-approve standard built-in and MCP tools unless overridden (never affects `run_shell`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_all_standard_tools: Option<bool>,
+    /// Explicit opt-in switch for `run_shell`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_enabled: Option<bool>,
+    /// Three-way confirmation policy for `run_shell`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_mode: Option<ShellModeWire>,
+    /// Automatically disarm `ShellModeWire::FullYolo -> ShellModeWire::Ask` on `Sleep`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_yolo_on_sleep: Option<bool>,
+    /// Maximum shell command timeout in seconds (`1..=300`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_timeout_secs: Option<u64>,
 }
 
 impl Default for ToolsSettings {
@@ -519,6 +610,12 @@ impl Default for ToolsSettings {
             orca_enabled: true,
             orca_environment: None,
             mcp_servers: Vec::new(),
+            per_tool_overrides: None,
+            allow_all_standard_tools: None,
+            shell_enabled: None,
+            shell_mode: None,
+            reset_yolo_on_sleep: None,
+            shell_timeout_secs: None,
         }
     }
 }
@@ -723,6 +820,12 @@ pub enum DaemonEvent {
         summary: String,
         /// Maximum confirmation window in milliseconds.
         timeout_ms: u64,
+        /// Whether the UI may offer an `"Always allow"` button (`false` fail-closed default).
+        #[serde(default)]
+        allow_always_allowed: bool,
+        /// Optional banner explanation when untrusted external tool output tainted the awake session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        taint_reason: Option<String>,
     },
     /// A pending Tier 2 tool confirmation resolved (`approved`, `denied`, `timed_out`, `cancelled`).
     ToolConfirmResolved {
@@ -838,6 +941,10 @@ pub enum ClientMessage {
         call_id: String,
         /// `true` to approve execution; `false` to deny.
         approved: bool,
+        /// Optional `"Always allow"` persistence flag (valid only when `approved == true`
+        /// and permitted for the pending tool).
+        #[serde(default)]
+        always_allow: bool,
     },
     /// Merge, validate, apply live, and persist editable tools settings to `config.json`.
     SetToolsSettings {
@@ -888,11 +995,13 @@ pub enum ServerMessage {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::{
         BargeInSettings, ClientMessage, Command, DaemonEvent, IpcError, McpServerSummary,
-        ModelCheckStatus, PROTOCOL_VERSION, ResponseBody, ServerMessage, SetupStatus, SoulReport,
-        Status, ToolConfirmRequest, ToolTierWire, ToolsSettings, TurnPhase, VoiceBackend,
-        VoiceState, WakePhrasesSettings,
+        ModelCheckStatus, PROTOCOL_VERSION, ResponseBody, ServerMessage, SetupStatus,
+        ShellModeWire, SoulReport, Status, ToolConfirmRequest, ToolPolicyOverrideWire,
+        ToolTierWire, ToolsSettings, TurnPhase, VoiceBackend, VoiceState, WakePhrasesSettings,
     };
 
     fn assert_round_trip<T>(value: &T)
@@ -996,10 +1105,12 @@ mod tests {
             id: 13,
             call_id: "call-42".to_owned(),
             approved: true,
+            always_allow: true,
         };
         assert_round_trip(&respond_confirm);
         let encoded_confirm = serde_json::to_string(&respond_confirm).expect("encode");
         assert!(encoded_confirm.contains("\"type\":\"respond_tool_confirm\""));
+        assert!(encoded_confirm.contains("\"always_allow\":true"));
 
         let set_tools = ClientMessage::SetToolsSettings {
             id: 14,
@@ -1019,11 +1130,22 @@ mod tests {
                     transport: "stdio".to_owned(),
                     default_tier: ToolTierWire::ConfirmRequired,
                 }],
+                per_tool_overrides: Some(BTreeMap::from([
+                    ("open_url".to_owned(), ToolPolicyOverrideWire::ReadOnly),
+                    ("launch_app".to_owned(), ToolPolicyOverrideWire::Disabled),
+                ])),
+                allow_all_standard_tools: Some(true),
+                shell_enabled: Some(true),
+                shell_mode: Some(ShellModeWire::TaintAwareYolo),
+                reset_yolo_on_sleep: Some(false),
+                shell_timeout_secs: Some(45),
             },
         };
         assert_round_trip(&set_tools);
         let encoded_tools = serde_json::to_string(&set_tools).expect("encode");
         assert!(encoded_tools.contains("\"type\":\"set_tools_settings\""));
+        assert!(encoded_tools.contains("\"shell_mode\":\"taint_aware_yolo\""));
+        assert!(encoded_tools.contains("\"open_url\":\"read_only\""));
     }
 
     #[test]
@@ -1084,6 +1206,8 @@ mod tests {
                 tool_name: "open_url".to_owned(),
                 summary: "Open https://example.com".to_owned(),
                 timeout_ms: 20_000,
+                allow_always_allowed: true,
+                taint_reason: Some("External data read in this awake session".to_owned()),
             },
             DaemonEvent::ToolConfirmResolved {
                 call_id: "call-1".to_owned(),
@@ -1210,16 +1334,80 @@ mod tests {
         assert_eq!(partial_tools.vision_xai_model, "grok-2-vision-latest");
         assert!(partial_tools.orca_enabled);
         assert_eq!(partial_tools.mcp_servers, Vec::<McpServerSummary>::new());
+        assert!(partial_tools.per_tool_overrides.is_none());
+        assert!(partial_tools.allow_all_standard_tools.is_none());
+        assert!(partial_tools.shell_enabled.is_none());
+        assert!(partial_tools.shell_mode.is_none());
+        assert!(partial_tools.reset_yolo_on_sleep.is_none());
+        assert!(partial_tools.shell_timeout_secs.is_none());
 
         let confirm_req = ToolConfirmRequest {
             call_id: "c9".to_owned(),
             tool_name: "clipboard_write".to_owned(),
             summary: "Write clipboard".to_owned(),
             timeout_ms: 20_000,
+            allow_always_allowed: true,
+            taint_reason: None,
         };
         assert_round_trip(&confirm_req);
         let mut st = status();
         st.pending_confirm = Some(confirm_req);
         assert_round_trip(&st);
+    }
+
+    #[test]
+    fn legacy_phase25_tool_confirm_and_policy_wire_defaults() {
+        // Legacy ToolConfirmRequest, ToolConfirmRequested, and RespondToolConfirm JSON without new fields decode fail-closed.
+        let legacy_req: ToolConfirmRequest = serde_json::from_str(
+            r#"{"call_id":"c-old","tool_name":"open_url","summary":"Open","timeout_ms":5000}"#,
+        )
+        .expect("legacy ToolConfirmRequest");
+        assert!(!legacy_req.allow_always_allowed);
+        assert_eq!(legacy_req.taint_reason, None);
+
+        let legacy_ev: DaemonEvent = serde_json::from_str(
+            r#"{"event":"tool_confirm_requested","call_id":"c-old","tool_name":"open_url","summary":"Open","timeout_ms":5000}"#,
+        )
+        .expect("legacy ToolConfirmRequested");
+        assert_eq!(
+            legacy_ev,
+            DaemonEvent::ToolConfirmRequested {
+                call_id: "c-old".to_owned(),
+                tool_name: "open_url".to_owned(),
+                summary: "Open".to_owned(),
+                timeout_ms: 5000,
+                allow_always_allowed: false,
+                taint_reason: None,
+            }
+        );
+
+        let legacy_resp: ClientMessage = serde_json::from_str(
+            r#"{"type":"respond_tool_confirm","id":5,"call_id":"c-old","approved":true}"#,
+        )
+        .expect("legacy RespondToolConfirm");
+        assert_eq!(
+            legacy_resp,
+            ClientMessage::RespondToolConfirm {
+                id: 5,
+                call_id: "c-old".to_owned(),
+                approved: true,
+                always_allow: false,
+            }
+        );
+
+        for mode in [
+            ShellModeWire::Ask,
+            ShellModeWire::TaintAwareYolo,
+            ShellModeWire::FullYolo,
+        ] {
+            assert_round_trip(&mode);
+        }
+        for ov in [
+            ToolPolicyOverrideWire::ReadOnly,
+            ToolPolicyOverrideWire::ConfirmRequired,
+            ToolPolicyOverrideWire::Disabled,
+        ] {
+            assert_round_trip(&ov);
+        }
     }
 }

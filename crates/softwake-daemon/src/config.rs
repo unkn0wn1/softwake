@@ -8,6 +8,7 @@
 //! partial JSON files upgrade cleanly via `#[serde(default)]` on every struct
 //! and field.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -15,12 +16,13 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use softwake_ipc::{
-    BargeInSettings, McpServerSummary, ToolTierWire, ToolsSettings, WakePhrasesSettings,
+    BargeInSettings, McpServerSummary, ShellModeWire, ToolPolicyOverrideWire, ToolTierWire,
+    ToolsSettings, WakePhrasesSettings,
 };
 use softwake_soul::resolve_config_dir;
 use softwake_tools::{
     AllowedAppConfig, DEFAULT_JPEG_QUALITY, DEFAULT_MAX_DIMENSION, McpServerConfig, McpTransport,
-    ToolTier,
+    SHELL_TOOL_NAME, ShellMode, ToolPolicy, ToolPolicyOverride, ToolTier,
 };
 use softwake_voice::{
     DEFAULT_MAX_TOOL_STEPS, DEFAULT_XAI_VISION_MODEL, MAX_TOOL_STEPS, MIN_TOOL_STEPS,
@@ -59,6 +61,23 @@ pub const MAX_CONFIRM_TIMEOUT_SECS: u64 = 120;
 /// Default Tier 2 confirmation timeout in seconds.
 pub const DEFAULT_CONFIRM_TIMEOUT_SECS: u64 = 20;
 
+/// Minimum allowed `run_shell` command timeout in seconds.
+pub const MIN_SHELL_TIMEOUT_SECS: u64 = 1;
+
+/// Maximum allowed `run_shell` command timeout in seconds.
+pub const MAX_SHELL_TIMEOUT_SECS: u64 = softwake_tools::MAX_SHELL_TIMEOUT_SECS;
+
+/// Default `run_shell` command timeout in seconds.
+pub const DEFAULT_SHELL_TIMEOUT_SECS: u64 = softwake_tools::DEFAULT_SHELL_TIMEOUT_SECS;
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_shell_timeout_secs() -> u64 {
+    DEFAULT_SHELL_TIMEOUT_SECS
+}
+
 /// Top-level persisted user settings (`config.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -91,6 +110,46 @@ pub const fn tool_tier_to_wire(tier: ToolTier) -> ToolTierWire {
     match tier {
         ToolTier::ReadOnly => ToolTierWire::ReadOnly,
         ToolTier::ConfirmRequired => ToolTierWire::ConfirmRequired,
+    }
+}
+
+/// Convert [`ToolPolicyOverride`] to wire [`ToolPolicyOverrideWire`].
+#[must_use]
+pub const fn tool_policy_override_to_wire(value: ToolPolicyOverride) -> ToolPolicyOverrideWire {
+    match value {
+        ToolPolicyOverride::ReadOnly => ToolPolicyOverrideWire::ReadOnly,
+        ToolPolicyOverride::ConfirmRequired => ToolPolicyOverrideWire::ConfirmRequired,
+        ToolPolicyOverride::Disabled => ToolPolicyOverrideWire::Disabled,
+    }
+}
+
+/// Convert wire [`ToolPolicyOverrideWire`] to [`ToolPolicyOverride`].
+#[must_use]
+pub const fn tool_policy_override_from_wire(value: ToolPolicyOverrideWire) -> ToolPolicyOverride {
+    match value {
+        ToolPolicyOverrideWire::ReadOnly => ToolPolicyOverride::ReadOnly,
+        ToolPolicyOverrideWire::ConfirmRequired => ToolPolicyOverride::ConfirmRequired,
+        ToolPolicyOverrideWire::Disabled => ToolPolicyOverride::Disabled,
+    }
+}
+
+/// Convert [`ShellMode`] to wire [`ShellModeWire`].
+#[must_use]
+pub const fn shell_mode_to_wire(mode: ShellMode) -> ShellModeWire {
+    match mode {
+        ShellMode::Ask => ShellModeWire::Ask,
+        ShellMode::TaintAwareYolo => ShellModeWire::TaintAwareYolo,
+        ShellMode::FullYolo => ShellModeWire::FullYolo,
+    }
+}
+
+/// Convert wire [`ShellModeWire`] to [`ShellMode`].
+#[must_use]
+pub const fn shell_mode_from_wire(mode: ShellModeWire) -> ShellMode {
+    match mode {
+        ShellModeWire::Ask => ShellMode::Ask,
+        ShellModeWire::TaintAwareYolo => ShellMode::TaintAwareYolo,
+        ShellModeWire::FullYolo => ShellMode::FullYolo,
     }
 }
 
@@ -151,9 +210,13 @@ impl Default for PersistedVisionConfig {
     }
 }
 
-/// Persisted Phase 2 guarded tools configuration inside `config.json`.
+/// Persisted Phase 2 / 2.5 guarded tools configuration inside `config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "PersistedToolsConfig is a flat config.json DTO with independent boolean feature switches"
+)]
 pub struct PersistedToolsConfig {
     /// Master switch enabling tool calling while `Awake` (default `true`).
     pub enabled: bool,
@@ -173,6 +236,24 @@ pub struct PersistedToolsConfig {
     pub mcp_servers: Vec<McpServerConfig>,
     /// Multimodal vision settings for `capture_screen`.
     pub vision: PersistedVisionConfig,
+    /// Explicit per-tool policy overrides (`read_only`, `confirm_required`, `disabled`).
+    #[serde(default)]
+    pub per_tool_overrides: BTreeMap<String, ToolPolicyOverride>,
+    /// Auto-approve standard built-in and MCP tools unless overridden (never affects `run_shell`).
+    #[serde(default)]
+    pub allow_all_standard_tools: bool,
+    /// Explicit opt-in switch for `run_shell` (default `false`).
+    #[serde(default)]
+    pub shell_enabled: bool,
+    /// Three-way confirmation policy for `run_shell` (default `ShellMode::Ask`).
+    #[serde(default)]
+    pub shell_mode: ShellMode,
+    /// Disarm `ShellMode::FullYolo -> ShellMode::Ask` on `Sleep` (default `true`).
+    #[serde(default = "default_true")]
+    pub reset_yolo_on_sleep: bool,
+    /// Maximum `run_shell` command timeout in seconds (`1..=300`, default `30`).
+    #[serde(default = "default_shell_timeout_secs")]
+    pub shell_timeout_secs: u64,
 }
 
 impl Default for PersistedToolsConfig {
@@ -186,6 +267,12 @@ impl Default for PersistedToolsConfig {
             allowed_apps: Vec::new(),
             mcp_servers: Vec::new(),
             vision: PersistedVisionConfig::default(),
+            per_tool_overrides: BTreeMap::new(),
+            allow_all_standard_tools: false,
+            shell_enabled: false,
+            shell_mode: ShellMode::Ask,
+            reset_yolo_on_sleep: true,
+            shell_timeout_secs: DEFAULT_SHELL_TIMEOUT_SECS,
         }
     }
 }
@@ -198,6 +285,21 @@ fn trim_nonempty_opt(value: Option<&str>) -> Option<String> {
 }
 
 impl PersistedToolsConfig {
+    /// Build a runtime [`ToolPolicy`] reflecting every policy and shell setting.
+    #[must_use]
+    pub fn to_tool_policy(&self) -> ToolPolicy {
+        ToolPolicy {
+            tier_overrides: BTreeMap::new(),
+            disabled_tools: BTreeSet::new(),
+            confirm_timeout_ms: self.confirm_timeout_secs.saturating_mul(1_000),
+            per_tool_overrides: self.per_tool_overrides.clone(),
+            allow_all_standard_tools: self.allow_all_standard_tools,
+            shell_enabled: self.shell_enabled,
+            shell_mode: self.shell_mode,
+            reset_yolo_on_sleep: self.reset_yolo_on_sleep,
+        }
+    }
+
     /// Convert to secret-redacted wire [`ToolsSettings`].
     #[must_use]
     pub fn to_ipc(&self) -> ToolsSettings {
@@ -215,6 +317,12 @@ impl PersistedToolsConfig {
             })
             .collect();
 
+        let per_tool_overrides = self
+            .per_tool_overrides
+            .iter()
+            .map(|(name, &ov)| (name.clone(), tool_policy_override_to_wire(ov)))
+            .collect();
+
         ToolsSettings {
             enabled: self.enabled,
             confirm_timeout_secs: self.confirm_timeout_secs,
@@ -226,12 +334,19 @@ impl PersistedToolsConfig {
             orca_enabled: self.orca.enabled,
             orca_environment: self.orca.environment.clone(),
             mcp_servers,
+            per_tool_overrides: Some(per_tool_overrides),
+            allow_all_standard_tools: Some(self.allow_all_standard_tools),
+            shell_enabled: Some(self.shell_enabled),
+            shell_mode: Some(shell_mode_to_wire(self.shell_mode)),
+            reset_yolo_on_sleep: Some(self.reset_yolo_on_sleep),
+            shell_timeout_secs: Some(self.shell_timeout_secs),
         }
     }
 
     /// Merge editable UI [`ToolsSettings`] fields onto a clone of `self` WITHOUT
     /// wiping `allowed_apps`, `orca.binary`, `max_tool_steps`, `vision.max_dimension`,
-    /// `vision.jpeg_quality`, or MCP `command`/`args`/`env`/`url`/`headers`.
+    /// `vision.jpeg_quality`, MCP `command`/`args`/`env`/`url`/`headers`, or any
+    /// omitted (`None`) Phase 2.5 policy/shell fields from legacy clients.
     #[must_use]
     pub fn merge_ipc(&self, incoming: &ToolsSettings) -> Self {
         let mut next = self.clone();
@@ -256,6 +371,32 @@ impl PersistedToolsConfig {
             if let Some(existing) = next.mcp_servers.iter_mut().find(|s| s.id == summary.id) {
                 existing.enabled = summary.enabled;
             }
+        }
+
+        if let Some(overrides) = &incoming.per_tool_overrides {
+            next.per_tool_overrides = overrides
+                .iter()
+                .map(|(name, &ov)| (name.clone(), tool_policy_override_from_wire(ov)))
+                .collect();
+        }
+        if let Some(allow_all) = incoming.allow_all_standard_tools {
+            next.allow_all_standard_tools = allow_all;
+        }
+        if let Some(shell_enabled) = incoming.shell_enabled {
+            next.shell_enabled = shell_enabled;
+        }
+        if let Some(shell_mode) = incoming.shell_mode {
+            next.shell_mode = shell_mode_from_wire(shell_mode);
+        }
+        if incoming.shell_enabled == Some(false) {
+            // Safety normalization: explicitly disabling run_shell disarms YOLO modes.
+            next.shell_mode = ShellMode::Ask;
+        }
+        if let Some(reset_yolo) = incoming.reset_yolo_on_sleep {
+            next.reset_yolo_on_sleep = reset_yolo;
+        }
+        if let Some(timeout_secs) = incoming.shell_timeout_secs {
+            next.shell_timeout_secs = timeout_secs;
         }
 
         next
@@ -570,6 +711,27 @@ pub fn validate_tools(cfg: &PersistedToolsConfig) -> Result<(), String> {
             cfg.vision.jpeg_quality
         ));
     }
+    for key in cfg.per_tool_overrides.keys() {
+        if key.trim().is_empty() || key.chars().any(char::is_control) {
+            return Err(format!(
+                "tools per_tool_overrides contains invalid tool name `{key}`"
+            ));
+        }
+    }
+    if cfg.per_tool_overrides.get(SHELL_TOOL_NAME) == Some(&ToolPolicyOverride::ReadOnly) {
+        return Err(format!(
+            "tools per_tool_overrides cannot set `{SHELL_TOOL_NAME}` to read_only"
+        ));
+    }
+    if cfg.shell_mode != ShellMode::Ask && !cfg.shell_enabled {
+        return Err("tools shell_mode requires shell_enabled = true".to_owned());
+    }
+    if !(MIN_SHELL_TIMEOUT_SECS..=MAX_SHELL_TIMEOUT_SECS).contains(&cfg.shell_timeout_secs) {
+        return Err(format!(
+            "tools shell_timeout_secs `{}` out of range (expected {MIN_SHELL_TIMEOUT_SECS}..={MAX_SHELL_TIMEOUT_SECS})",
+            cfg.shell_timeout_secs
+        ));
+    }
     Ok(())
 }
 
@@ -671,8 +833,13 @@ mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use softwake_ipc::{McpServerSummary, ToolTierWire, ToolsSettings};
-    use softwake_tools::{AllowedAppConfig, McpServerConfig, McpTransport, ToolTier};
+    use softwake_ipc::{
+        McpServerSummary, ShellModeWire, ToolPolicyOverrideWire, ToolTierWire, ToolsSettings,
+    };
+    use softwake_tools::{
+        AllowedAppConfig, McpServerConfig, McpTransport, SHELL_TOOL_NAME, ShellMode,
+        ToolPolicyOverride, ToolTier,
+    };
 
     use super::{
         PersistedBargeInConfig, PersistedOrcaConfig, PersistedPhrasesConfig, PersistedToolsConfig,
@@ -715,6 +882,12 @@ mod tests {
         assert_eq!(cfg.tools.vision.xai_model, "grok-2-vision-latest");
         assert_eq!(cfg.tools.vision.max_dimension, 1280);
         assert_eq!(cfg.tools.vision.jpeg_quality, 80);
+        assert!(cfg.tools.per_tool_overrides.is_empty());
+        assert!(!cfg.tools.allow_all_standard_tools);
+        assert!(!cfg.tools.shell_enabled);
+        assert_eq!(cfg.tools.shell_mode, ShellMode::Ask);
+        assert!(cfg.tools.reset_yolo_on_sleep);
+        assert_eq!(cfg.tools.shell_timeout_secs, 30);
     }
 
     #[test]
@@ -773,13 +946,30 @@ mod tests {
                     max_dimension: 1024,
                     jpeg_quality: 75,
                 },
+                per_tool_overrides: BTreeMap::from([
+                    ("open_url".to_owned(), ToolPolicyOverride::ReadOnly),
+                    ("launch_app".to_owned(), ToolPolicyOverride::Disabled),
+                ]),
+                allow_all_standard_tools: true,
+                shell_enabled: true,
+                shell_mode: ShellMode::TaintAwareYolo,
+                reset_yolo_on_sleep: false,
+                shell_timeout_secs: 60,
             },
         };
 
         save_to(&path, &custom).expect("save");
         assert!(path.is_file());
         assert!(!root.join("config.json.tmp").exists());
-        assert_eq!(load_from(&path).expect("load"), custom);
+        let loaded = load_from(&path).expect("load");
+        assert_eq!(loaded, custom);
+        let policy = loaded.tools.to_tool_policy();
+        assert_eq!(policy.confirm_timeout_ms, 35_000);
+        assert_eq!(policy.per_tool_overrides, custom.tools.per_tool_overrides);
+        assert!(policy.allow_all_standard_tools);
+        assert!(policy.shell_enabled);
+        assert_eq!(policy.shell_mode, ShellMode::TaintAwareYolo);
+        assert!(!policy.reset_yolo_on_sleep);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -852,6 +1042,42 @@ mod tests {
                     jpeg_quality: 5,
                     ..base.vision.clone()
                 },
+                ..base.clone()
+            },
+            PersistedToolsConfig {
+                per_tool_overrides: BTreeMap::from([(String::new(), ToolPolicyOverride::ReadOnly)]),
+                ..base.clone()
+            },
+            PersistedToolsConfig {
+                per_tool_overrides: BTreeMap::from([(
+                    "bad\nkey".to_owned(),
+                    ToolPolicyOverride::ReadOnly,
+                )]),
+                ..base.clone()
+            },
+            PersistedToolsConfig {
+                per_tool_overrides: BTreeMap::from([(
+                    SHELL_TOOL_NAME.to_owned(),
+                    ToolPolicyOverride::ReadOnly,
+                )]),
+                ..base.clone()
+            },
+            PersistedToolsConfig {
+                shell_enabled: false,
+                shell_mode: ShellMode::TaintAwareYolo,
+                ..base.clone()
+            },
+            PersistedToolsConfig {
+                shell_enabled: false,
+                shell_mode: ShellMode::FullYolo,
+                ..base.clone()
+            },
+            PersistedToolsConfig {
+                shell_timeout_secs: 0,
+                ..base.clone()
+            },
+            PersistedToolsConfig {
+                shell_timeout_secs: 301,
                 ..base
             },
         ] {
@@ -911,6 +1137,12 @@ mod tests {
                 max_dimension: 1024,
                 jpeg_quality: 72,
             },
+            per_tool_overrides: BTreeMap::new(),
+            allow_all_standard_tools: false,
+            shell_enabled: false,
+            shell_mode: ShellMode::Ask,
+            reset_yolo_on_sleep: true,
+            shell_timeout_secs: 30,
         };
 
         // Wire summary must never leak env vars, auth headers, commands, or URLs.
@@ -954,6 +1186,15 @@ mod tests {
                     default_tier: ToolTierWire::ConfirmRequired,
                 },
             ],
+            per_tool_overrides: Some(BTreeMap::from([(
+                "open_url".to_owned(),
+                ToolPolicyOverrideWire::ReadOnly,
+            )])),
+            allow_all_standard_tools: Some(true),
+            shell_enabled: Some(true),
+            shell_mode: Some(ShellModeWire::TaintAwareYolo),
+            reset_yolo_on_sleep: Some(false),
+            shell_timeout_secs: Some(45),
         };
         let merged = original.merge_ipc(&incoming);
         assert_eq!(merged.confirm_timeout_secs, 45);
@@ -984,6 +1225,94 @@ mod tests {
             merged.mcp_servers[1].transport,
             original.mcp_servers[1].transport
         );
+        assert_eq!(
+            merged.per_tool_overrides.get("open_url"),
+            Some(&ToolPolicyOverride::ReadOnly)
+        );
+        assert!(merged.allow_all_standard_tools);
+        assert!(merged.shell_enabled);
+        assert_eq!(merged.shell_mode, ShellMode::TaintAwareYolo);
+        assert!(!merged.reset_yolo_on_sleep);
+        assert_eq!(merged.shell_timeout_secs, 45);
+
+        // Safety normalization: explicitly disabling shell_enabled forces shell_mode back to Ask.
+        let mut disable_shell = incoming;
+        disable_shell.shell_enabled = Some(false);
+        disable_shell.shell_mode = Some(ShellModeWire::FullYolo);
+        let normalized = merged.merge_ipc(&disable_shell);
+        assert!(!normalized.shell_enabled);
+        assert_eq!(normalized.shell_mode, ShellMode::Ask);
+        validate_tools(&normalized).expect("normalized shell_disabled config is valid");
+    }
+
+    #[test]
+    fn legacy_app_js_tools_settings_json_preserves_all_phase25_policy_and_shell_fields() {
+        let persisted = PersistedToolsConfig {
+            enabled: true,
+            confirm_timeout_secs: 20,
+            screen_capture_enabled: false,
+            per_tool_overrides: BTreeMap::from([
+                ("open_url".to_owned(), ToolPolicyOverride::ReadOnly),
+                ("launch_app".to_owned(), ToolPolicyOverride::Disabled),
+            ]),
+            allow_all_standard_tools: true,
+            shell_enabled: true,
+            shell_mode: ShellMode::TaintAwareYolo,
+            reset_yolo_on_sleep: false,
+            shell_timeout_secs: 90,
+            ..PersistedToolsConfig::default()
+        };
+
+        // Exact payload shape emitted by pre-Phase-2.5 app.js (lacking all 6 new fields).
+        let legacy_json = r#"{
+            "enabled": true,
+            "confirm_timeout_secs": 35,
+            "screen_capture_enabled": true,
+            "vision_provider": "auto",
+            "vision_xai_model": "grok-2-vision-latest",
+            "vision_local_endpoint": null,
+            "vision_local_model": null,
+            "orca_enabled": true,
+            "orca_environment": "prod",
+            "mcp_servers": []
+        }"#;
+        let legacy_incoming: ToolsSettings =
+            serde_json::from_str(legacy_json).expect("deserialize legacy app.js ToolsSettings");
+        assert!(legacy_incoming.per_tool_overrides.is_none());
+        assert!(legacy_incoming.allow_all_standard_tools.is_none());
+        assert!(legacy_incoming.shell_enabled.is_none());
+        assert!(legacy_incoming.shell_mode.is_none());
+        assert!(legacy_incoming.reset_yolo_on_sleep.is_none());
+        assert!(legacy_incoming.shell_timeout_secs.is_none());
+
+        let merged = persisted.merge_ipc(&legacy_incoming);
+        // Updated legacy fields apply cleanly.
+        assert_eq!(merged.confirm_timeout_secs, 35);
+        assert!(merged.screen_capture_enabled);
+        assert_eq!(merged.orca.environment.as_deref(), Some("prod"));
+        // All 6 Phase 2.5 fields remain completely untouched.
+        assert_eq!(merged.per_tool_overrides, persisted.per_tool_overrides);
+        assert!(merged.allow_all_standard_tools);
+        assert!(merged.shell_enabled);
+        assert_eq!(merged.shell_mode, ShellMode::TaintAwareYolo);
+        assert!(!merged.reset_yolo_on_sleep);
+        assert_eq!(merged.shell_timeout_secs, 90);
+        validate_tools(&merged).expect("merged legacy update remains valid");
+
+        // to_ipc() always emits concrete Some(...) values for new UIs.
+        let wire = merged.to_ipc();
+        assert_eq!(
+            wire.per_tool_overrides,
+            Some(BTreeMap::from([
+                ("open_url".to_owned(), ToolPolicyOverrideWire::ReadOnly),
+                ("launch_app".to_owned(), ToolPolicyOverrideWire::Disabled),
+            ]))
+        );
+        assert_eq!(wire.allow_all_standard_tools, Some(true));
+        assert_eq!(wire.shell_enabled, Some(true));
+        assert_eq!(wire.shell_mode, Some(ShellModeWire::TaintAwareYolo));
+        assert_eq!(wire.reset_yolo_on_sleep, Some(false));
+        assert_eq!(wire.shell_timeout_secs, Some(90));
     }
 
     #[test]

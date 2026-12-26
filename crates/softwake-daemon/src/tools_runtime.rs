@@ -23,10 +23,11 @@ use std::time::Duration;
 use softwake_tools::{
     CaptureScreenTool, ClipboardBackend, ConfirmNotifier, ConfirmOutcome, ConfirmationHub,
     ExecutionContext, LauncherBackend, LauncherConfig, McpClient, McpToolHandler, OrcaBridgeConfig,
-    OrcaCommandRunner, OsClipboard, OsLauncher, OsOrcaRunner, OsScreenCapturer, PendingConfirmInfo,
-    ScreenCaptureConfig, ScreenCapturer, ToolError, ToolHandler, ToolOutput, ToolRegistry,
-    ToolSpec, ToolTier, VisionAnalyzer, register_clipboard_tools, register_launcher_tools,
-    register_orca_tools,
+    OrcaCommandRunner, OsClipboard, OsLauncher, OsOrcaRunner, OsScreenCapturer, OsShellRunner,
+    PendingConfirmInfo, ScreenCaptureConfig, ScreenCapturer, ShellRunner, ShellToolConfig,
+    ToolError, ToolHandler, ToolOutput, ToolRegistry, ToolSpec, ToolTier, TurnTaint,
+    VisionAnalyzer, register_clipboard_tools, register_launcher_tools, register_orca_tools,
+    register_shell_tool,
 };
 use softwake_voice::{
     CancelToken, LocalVisionConfig, OpenAiVisionClient, ToolDefinition, ToolTurnDispatcher,
@@ -51,6 +52,8 @@ pub struct ToolsBackends {
     pub launcher: Arc<dyn LauncherBackend>,
     /// Backend for single-frame `capture_screen` capture.
     pub screen_capturer: Arc<dyn ScreenCapturer>,
+    /// Runner for opt-in `run_shell` tool.
+    pub shell_runner: Arc<dyn ShellRunner>,
     /// Optional mock vision analyzer overriding [`OpenAiVisionClient`].
     pub vision_analyzer_override: Option<Arc<dyn VisionAnalyzer>>,
     /// Extra registered tool handlers (primarily for deterministic E2E tests).
@@ -66,6 +69,7 @@ impl Default for ToolsBackends {
             clipboard: Arc::new(OsClipboard),
             launcher: Arc::new(OsLauncher),
             screen_capturer: Arc::new(OsScreenCapturer),
+            shell_runner: Arc::new(OsShellRunner),
             vision_analyzer_override: None,
             extra_tools: Vec::new(),
             confirm_timeout_override: None,
@@ -133,6 +137,7 @@ struct RuntimeSnapshot {
     config: PersistedToolsConfig,
     registry: Arc<ToolRegistry>,
     mcp_clients: Vec<Arc<McpClient>>,
+    mcp_handlers: Vec<Arc<dyn ToolHandler>>,
     mcp_discovered: bool,
 }
 
@@ -140,6 +145,7 @@ struct RuntimeSnapshot {
 pub struct ToolsRuntime {
     is_awake: Arc<AtomicBool>,
     confirm_hub: Arc<ConfirmationHub>,
+    session_taint: Arc<TurnTaint>,
     supervisor_tx: SyncSender<SupervisorMsg>,
     backends: ToolsBackends,
     state: RwLock<RuntimeSnapshot>,
@@ -152,6 +158,7 @@ impl fmt::Debug for ToolsRuntime {
             .field("is_awake", &self.is_awake())
             .field("enabled", &self.is_enabled())
             .field("has_pending_confirm", &self.confirm_hub.has_pending())
+            .field("session_tainted", &self.session_taint.is_tainted())
             .finish_non_exhaustive()
     }
 }
@@ -170,12 +177,14 @@ impl ToolsRuntime {
             supervisor_tx: supervisor_tx.clone(),
         });
         let confirm_hub = Arc::new(ConfirmationHub::with_notifier(notifier));
+        let session_taint = Arc::new(TurnTaint::new());
         let registry = Arc::new(build_base_registry(&config, &backends));
         let mcp_clients = build_lazy_mcp_clients(&config);
 
         Self {
             is_awake,
             confirm_hub,
+            session_taint,
             supervisor_tx,
             backends,
             state: RwLock::new(RuntimeSnapshot {
@@ -183,9 +192,22 @@ impl ToolsRuntime {
                 config,
                 registry,
                 mcp_clients,
+                mcp_handlers: Vec::new(),
                 mcp_discovered: false,
             }),
         }
+    }
+
+    /// Return a handle to the sticky awake-session [`TurnTaint`] tracker.
+    #[must_use]
+    pub fn session_taint(&self) -> Arc<TurnTaint> {
+        Arc::clone(&self.session_taint)
+    }
+
+    /// Clear all sticky awake-session taint sources (call on `OpenSession`,
+    /// `ReleaseActingResources` / `Sleep` / `Hibernate`, or backend switch).
+    pub fn reset_session_taint(&self) {
+        self.session_taint.reset();
     }
 
     /// Return whether the hard `Awake` gate currently permits tool dispatch.
@@ -220,19 +242,41 @@ impl ToolsRuntime {
         &self.confirm_hub
     }
 
+    /// Update tool policy, `run_shell`, and `capture_screen` configuration in-place
+    /// WITHOUT tearing down live MCP client sessions or dropping discovered MCP tools.
+    pub fn update_policy(&self, next_config: PersistedToolsConfig) {
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        guard.config = next_config;
+        guard.registry = Arc::new(build_registry_with_mcp(
+            &guard.config,
+            &self.backends,
+            &guard.mcp_handlers,
+        ));
+    }
+
     /// Reconfigure built-in tools and lazy MCP clients after `SetToolsSettings`.
     ///
+    /// Preserves live MCP sessions in-place whenever `mcp_servers` did not change.
     /// Never spawns MCP subprocesses here (connection remains strictly lazy
     /// while `Awake`) and shuts down replaced MCP clients outside the lock.
     pub fn reconfigure(&self, next_config: PersistedToolsConfig) {
-        let next_registry = Arc::new(build_base_registry(&next_config, &self.backends));
-        let next_mcp_clients = build_lazy_mcp_clients(&next_config);
-
         let old_clients = {
             let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+            if guard.config.mcp_servers == next_config.mcp_servers {
+                guard.config = next_config;
+                guard.registry = Arc::new(build_registry_with_mcp(
+                    &guard.config,
+                    &self.backends,
+                    &guard.mcp_handlers,
+                ));
+                return;
+            }
+            let next_registry = Arc::new(build_base_registry(&next_config, &self.backends));
+            let next_mcp_clients = build_lazy_mcp_clients(&next_config);
             guard.generation = guard.generation.wrapping_add(1);
             guard.config = next_config;
             guard.registry = next_registry;
+            guard.mcp_handlers.clear();
             guard.mcp_discovered = false;
             std::mem::replace(&mut guard.mcp_clients, next_mcp_clients)
         };
@@ -301,12 +345,14 @@ impl ToolsRuntime {
             return;
         }
 
-        let mut next_registry = build_base_registry(&guard.config, &self.backends);
+        let mut mcp_handlers: Vec<Arc<dyn ToolHandler>> = Vec::new();
         for (client, tools) in discovered {
             for info in tools {
-                next_registry.register(Arc::new(McpToolHandler::new(Arc::clone(&client), info)));
+                mcp_handlers.push(Arc::new(McpToolHandler::new(Arc::clone(&client), info)));
             }
         }
+        let next_registry = build_registry_with_mcp(&guard.config, &self.backends, &mcp_handlers);
+        guard.mcp_handlers = mcp_handlers;
         guard.registry = Arc::new(next_registry);
         guard.mcp_discovered = true;
     }
@@ -320,6 +366,7 @@ impl ToolsRuntime {
         let clients = {
             let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
             guard.generation = guard.generation.wrapping_add(1);
+            guard.mcp_handlers.clear();
             if guard.mcp_discovered {
                 guard.registry = Arc::new(build_base_registry(&guard.config, &self.backends));
                 guard.mcp_discovered = false;
@@ -354,7 +401,8 @@ impl ToolsRuntime {
             .collect()
     }
 
-    /// Execute one guarded tool call, returning structured `Result<ToolOutput, ToolError>`.
+    /// Execute one guarded tool call using the sticky awake-session [`TurnTaint`],
+    /// returning structured `Result<ToolOutput, ToolError>`.
     ///
     /// Never holds any internal lock across confirmation waits or tool execution.
     ///
@@ -369,6 +417,33 @@ impl ToolsRuntime {
         name: &str,
         arguments_json: &str,
         cancel: &CancelToken,
+    ) -> Result<ToolOutput, ToolError> {
+        self.execute_checked_with_taint(
+            call_id,
+            name,
+            arguments_json,
+            cancel,
+            Some(self.session_taint()),
+        )
+    }
+
+    /// Execute one guarded tool call with an explicit (or sticky session default)
+    /// [`TurnTaint`] tracker, returning structured `Result<ToolOutput, ToolError>`.
+    ///
+    /// Never holds any internal lock across confirmation waits or tool execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError::NotAwake`], [`ToolError::Disabled`],
+    /// [`ToolError::ConfirmationDenied`], [`ToolError::ConfirmationTimedOut`],
+    /// [`ToolError::Cancelled`], or handler errors.
+    pub fn execute_checked_with_taint(
+        &self,
+        call_id: &str,
+        name: &str,
+        arguments_json: &str,
+        cancel: &CancelToken,
+        turn_taint: Option<Arc<TurnTaint>>,
     ) -> Result<ToolOutput, ToolError> {
         // Hard Awake Gate: fail closed immediately before touching anything.
         if !self.is_awake() {
@@ -391,8 +466,15 @@ impl ToolsRuntime {
             ));
         }
 
+        // Always attach a TurnTaint tracker (defaulting to the sticky awake-session tracker)
+        // so TaintAwareYolo and taint-downgraded tools are enforced deterministically.
+        let active_taint = turn_taint.unwrap_or_else(|| Arc::clone(&self.session_taint));
         let effective_tier = registry.get(name).map_or(ToolTier::ConfirmRequired, |h| {
-            registry.policy().effective_tier(name, h.spec().tier)
+            registry.policy().effective_tier_for_turn(
+                name,
+                h.spec().tier,
+                active_taint.is_tainted(),
+            )
         });
 
         let _ = self
@@ -423,7 +505,8 @@ impl ToolsRuntime {
         let is_cancelled = || cancel.is_cancelled();
         let ctx = ExecutionContext::new(&is_awake, &is_cancelled, &self.confirm_hub)
             .with_confirm_timeout(confirm_timeout)
-            .with_screen_capture_hook(&on_screen_capture);
+            .with_screen_capture_hook(&on_screen_capture)
+            .with_turn_taint(active_taint);
 
         let result = registry.execute(call_id, name, arguments_json, &ctx);
 
@@ -452,8 +535,9 @@ impl ToolsRuntime {
         name: &str,
         arguments_json: &str,
         cancel: &CancelToken,
+        turn_taint: Option<Arc<TurnTaint>>,
     ) -> ToolOutput {
-        match self.execute_checked(call_id, name, arguments_json, cancel) {
+        match self.execute_checked_with_taint(call_id, name, arguments_json, cancel, turn_taint) {
             Ok(output) => output,
             Err(err) => {
                 let msg = err.to_string();
@@ -498,8 +582,13 @@ impl ToolTurnDispatcher for DaemonToolDispatcher {
         arguments: &str,
         cancel: &CancelToken,
     ) -> ToolOutput {
-        self.runtime
-            .execute_for_model(call_id, name, arguments, cancel)
+        self.runtime.execute_for_model(
+            call_id,
+            name,
+            arguments,
+            cancel,
+            Some(self.runtime.session_taint()),
+        )
     }
 }
 
@@ -560,8 +649,20 @@ fn build_vision_analyzer(
     Arc::new(OpenAiVisionClient::new(backend_cfg))
 }
 
+fn build_registry_with_mcp(
+    cfg: &PersistedToolsConfig,
+    backends: &ToolsBackends,
+    mcp_handlers: &[Arc<dyn ToolHandler>],
+) -> ToolRegistry {
+    let mut registry = build_base_registry(cfg, backends);
+    for handler in mcp_handlers {
+        registry.register(Arc::clone(handler));
+    }
+    registry
+}
+
 fn build_base_registry(cfg: &PersistedToolsConfig, backends: &ToolsBackends) -> ToolRegistry {
-    let mut registry = ToolRegistry::new();
+    let mut registry = ToolRegistry::with_policy(cfg.to_tool_policy());
 
     if cfg.orca.enabled {
         let orca_cfg = OrcaBridgeConfig {
@@ -593,6 +694,15 @@ fn build_base_registry(cfg: &PersistedToolsConfig, backends: &ToolsBackends) -> 
         Arc::clone(&backends.screen_capturer),
         analyzer,
     )));
+
+    register_shell_tool(
+        &mut registry,
+        ShellToolConfig {
+            enabled: cfg.shell_enabled,
+            timeout_secs: cfg.shell_timeout_secs,
+        },
+        Arc::clone(&backends.shell_runner),
+    );
 
     for extra in &backends.extra_tools {
         registry.register(Arc::clone(extra));
@@ -685,5 +795,101 @@ mod tests {
         ));
 
         rt.shutdown_mcp_servers();
+    }
+
+    #[test]
+    fn update_policy_and_reconfigure_preserve_mcp_handlers_and_toggle_run_shell_spec() {
+        use serde_json::json;
+        use softwake_tools::{
+            ExecutionContext, SHELL_TOOL_NAME, ToolHandler, ToolOutput, ToolPolicyOverride,
+            ToolSpec,
+        };
+
+        struct FakeMcpTool;
+        impl ToolHandler for FakeMcpTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "mcp__srv__ping".to_owned(),
+                    description: "Fake discovered MCP tool".to_owned(),
+                    parameters: json!({"type": "object"}),
+                    tier: ToolTier::ConfirmRequired,
+                }
+            }
+
+            fn validate_and_summarize(
+                &self,
+                _args: &serde_json::Value,
+            ) -> Result<String, ToolError> {
+                Ok("Ping MCP".to_owned())
+            }
+
+            fn execute(
+                &self,
+                _args: &serde_json::Value,
+                _ctx: &ExecutionContext<'_>,
+            ) -> Result<ToolOutput, ToolError> {
+                Ok(ToolOutput::success("pong", "MCP pong"))
+            }
+        }
+
+        let (tx, _rx) = mpsc::sync_channel(32);
+        let awake = Arc::new(AtomicBool::new(true));
+        let base_cfg = PersistedToolsConfig::default();
+        let rt = ToolsRuntime::new(
+            base_cfg.clone(),
+            Arc::clone(&awake),
+            tx,
+            ToolsBackends::default(),
+        );
+
+        // Simulate a live discovered MCP handler already attached to the runtime.
+        {
+            let mut guard = rt.state.write().expect("write lock");
+            guard.mcp_handlers.push(Arc::new(FakeMcpTool));
+            guard.mcp_discovered = true;
+            guard.registry = Arc::new(super::build_registry_with_mcp(
+                &guard.config,
+                &rt.backends,
+                &guard.mcp_handlers,
+            ));
+        }
+
+        // run_shell is omitted from specs by default, while discovered MCP tool is advertised.
+        let specs_before = rt.tool_specs();
+        assert!(!specs_before.iter().any(|s| s.name == SHELL_TOOL_NAME));
+        assert!(specs_before.iter().any(|s| s.name == "mcp__srv__ping"));
+
+        // update_policy enables run_shell and promotes mcp__srv__ping without wiping MCP discovery.
+        let mut next_cfg = base_cfg.clone();
+        next_cfg.shell_enabled = true;
+        next_cfg
+            .per_tool_overrides
+            .insert("mcp__srv__ping".to_owned(), ToolPolicyOverride::ReadOnly);
+        rt.update_policy(next_cfg.clone());
+
+        {
+            let guard = rt.state.read().expect("read lock");
+            assert!(guard.mcp_discovered);
+            assert_eq!(guard.mcp_handlers.len(), 1);
+            assert_eq!(guard.generation, 1);
+        }
+        let specs_after = rt.tool_specs();
+        assert!(specs_after.iter().any(|s| s.name == SHELL_TOOL_NAME));
+        let mcp_spec = specs_after
+            .iter()
+            .find(|s| s.name == "mcp__srv__ping")
+            .expect("mcp tool retained after update_policy");
+        assert_eq!(mcp_spec.tier, ToolTier::ReadOnly);
+
+        // reconfigure with identical mcp_servers ALSO preserves discovered MCP handlers in-place.
+        next_cfg.confirm_timeout_secs = 40;
+        rt.reconfigure(next_cfg);
+        {
+            let guard = rt.state.read().expect("read lock");
+            assert!(guard.mcp_discovered);
+            assert_eq!(guard.mcp_handlers.len(), 1);
+            assert_eq!(guard.generation, 1);
+        }
+        assert!(rt.tool_specs().iter().any(|s| s.name == "mcp__srv__ping"));
     }
 }

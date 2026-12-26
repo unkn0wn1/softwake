@@ -27,7 +27,10 @@ use softwake_soul::{SoulDir, SoulPack, SoulStatus};
 use softwake_state::{
     CooldownConfig, Effect, Event as StateEvent, Machine, StateError, VoiceState,
 };
-use softwake_tools::{ConfirmOutcome, PendingConfirmInfo, parse_confirmation_utterance};
+use softwake_tools::{
+    ConfirmOutcome, PendingConfirmInfo, ToolPolicyOverride, is_shell_tool,
+    parse_confirmation_utterance,
+};
 use softwake_voice::{
     TurnDetector, TurnEvent, XAI_S2S_DEFAULT_SPEED, XAI_S2S_DEFAULT_VOICE, XAI_S2S_MODEL_DEFAULT,
     clamp_s2s_speed, validate_xai_voice,
@@ -165,6 +168,9 @@ pub enum SupervisorMsg {
         call_id: String,
         /// `true` to approve execution; `false` to deny.
         approved: bool,
+        /// Optional `"Always allow"` persistence flag (only permitted when `approved == true`,
+        /// non-shell tool, and untainted confirmation).
+        always_allow: bool,
         /// One-shot reply channel.
         reply: SyncSender<Result<Status, IpcError>>,
     },
@@ -428,17 +434,34 @@ impl DaemonHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`IpcError`] if the supervisor is stopped.
+    /// Returns [`IpcError`] if the supervisor is stopped or the response is rejected.
     pub fn respond_tool_confirm(
         &self,
         call_id: String,
         approved: bool,
+    ) -> Result<Status, IpcError> {
+        self.respond_tool_confirm_with_options(call_id, approved, false)
+    }
+
+    /// Approve or deny a pending Tier 2 tool confirmation request, optionally
+    /// persisting an `"Always allow"` (`read_only`) per-tool override.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] if `"Always allow"` is rejected, persistence fails,
+    /// or the supervisor is stopped.
+    pub fn respond_tool_confirm_with_options(
+        &self,
+        call_id: String,
+        approved: bool,
+        always_allow: bool,
     ) -> Result<Status, IpcError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.tx
             .send(SupervisorMsg::RespondToolConfirm {
                 call_id,
                 approved,
+                always_allow,
                 reply: reply_tx,
             })
             .map_err(|_| IpcError::io("daemon supervisor stopped"))?;
@@ -1048,11 +1071,12 @@ impl SupervisorActor {
             SupervisorMsg::RespondToolConfirm {
                 call_id,
                 approved,
+                always_allow,
                 reply,
             } => {
                 self.advance_wall_clock();
-                let status = self.handle_respond_tool_confirm(&call_id, approved);
-                let _ = reply.send(Ok(status));
+                let result = self.handle_respond_tool_confirm(&call_id, approved, always_allow);
+                let _ = reply.send(result);
             }
             SupervisorMsg::SetToolsSettings { tools, reply } => {
                 self.advance_wall_clock();
@@ -1070,6 +1094,8 @@ impl SupervisorActor {
                     tool_name: info.tool_name.clone(),
                     summary: info.summary.clone(),
                     timeout_ms: info.timeout_ms,
+                    allow_always_allowed: info.allow_always_allowed,
+                    taint_reason: info.taint_reason.clone(),
                 };
                 self.pending_confirm = Some(req);
                 self.last_detail = Some(format!("awaiting confirmation: {}", info.tool_name));
@@ -1081,6 +1107,8 @@ impl SupervisorActor {
                     tool_name: info.tool_name,
                     summary: info.summary,
                     timeout_ms: info.timeout_ms,
+                    allow_always_allowed: info.allow_always_allowed,
+                    taint_reason: info.taint_reason,
                 });
             }
             SupervisorMsg::ToolConfirmResolved {
@@ -1409,11 +1437,12 @@ impl SupervisorActor {
         }
 
         // If already Awake and backend (or S2S voice) changed, tear down the old
-        // session synchronously and spin up the newly selected backend cleanly.
+        // session synchronously, reset sticky session taint, and spin up the newly selected backend cleanly.
         if self.machine.state() == VoiceState::Awake
             && (backend_changed || (self.backend == VoiceBackend::XaiS2s && voice_changed))
         {
             self.teardown_awake_backend_sync();
+            self.tools_runtime.reset_session_taint();
             let instructions = self.active_instructions.clone().unwrap_or_default();
             self.start_awake_backend(&instructions);
             self.set_turn_phase(TurnPhase::Listening);
@@ -1504,7 +1533,31 @@ impl SupervisorActor {
         Ok(self.status(None))
     }
 
-    fn handle_respond_tool_confirm(&mut self, call_id: &str, approved: bool) -> Status {
+    fn handle_respond_tool_confirm(
+        &mut self,
+        call_id: &str,
+        approved: bool,
+        always_allow: bool,
+    ) -> Result<Status, IpcError> {
+        let pending = self
+            .tools_runtime
+            .confirmation_hub()
+            .pending_info_for(call_id);
+
+        if approved && always_allow {
+            let Some(info) = pending.as_ref() else {
+                return Err(IpcError::protocol(format!(
+                    "cannot persist always_allow: no pending confirmation for {call_id}"
+                )));
+            };
+            if is_shell_tool(&info.tool_name) || !info.allow_always_allowed {
+                return Err(IpcError::protocol(format!(
+                    "always_allow is not permitted for tool '{}'",
+                    info.tool_name
+                )));
+            }
+        }
+
         let resolved = self
             .tools_runtime
             .confirmation_hub()
@@ -1520,6 +1573,38 @@ impl SupervisorActor {
             let _ = self
                 .audio_tx
                 .send(AudioControl::SetAwaitingConfirmation(false));
+        }
+
+        if resolved && approved && always_allow {
+            if let Some(info) = pending.as_ref() {
+                let mut next_tools = self.tools_config.clone();
+                next_tools
+                    .per_tool_overrides
+                    .insert(info.tool_name.clone(), ToolPolicyOverride::ReadOnly);
+                validate_tools(&next_tools).map_err(IpcError::protocol)?;
+
+                self.tools_config = next_tools.clone();
+                self.tools_runtime.update_policy(next_tools);
+                self.broadcast(&DaemonEvent::ToolsSettingsChanged {
+                    tools: self.tools_config.to_ipc(),
+                });
+
+                if let Err(err) =
+                    self.persist_user_config(&self.barge_in, &self.phrases, &self.tools_config)
+                {
+                    tracing::warn!(
+                        tool = %info.tool_name,
+                        error = %err,
+                        "approved tool call but failed to persist always_allow override"
+                    );
+                    self.last_detail = Some(format!(
+                        "approved tool call {call_id} (failed to persist always_allow)"
+                    ));
+                    return Err(err);
+                }
+            }
+            self.last_detail = Some(format!("approved and always-allowed tool call {call_id}"));
+        } else if resolved {
             self.last_detail = Some(if approved {
                 format!("approved tool call {call_id}")
             } else {
@@ -1528,7 +1613,8 @@ impl SupervisorActor {
         } else {
             self.last_detail = Some(format!("no pending confirmation for {call_id}"));
         }
-        self.status(None)
+
+        Ok(self.status(None))
     }
 
     fn handle_set_tools_settings(&mut self, incoming: &ToolsSettings) -> Result<Status, IpcError> {
@@ -1560,6 +1646,12 @@ impl SupervisorActor {
             vision_provider = %self.tools_config.vision.provider,
             orca_enabled = self.tools_config.orca.enabled,
             mcp_servers = self.tools_config.mcp_servers.len(),
+            allow_all_standard_tools = self.tools_config.allow_all_standard_tools,
+            shell_enabled = self.tools_config.shell_enabled,
+            shell_mode = ?self.tools_config.shell_mode,
+            reset_yolo_on_sleep = self.tools_config.reset_yolo_on_sleep,
+            shell_timeout_secs = self.tools_config.shell_timeout_secs,
+            per_tool_overrides = self.tools_config.per_tool_overrides.len(),
             "tools settings updated live"
         );
         self.broadcast(&DaemonEvent::ToolsSettingsChanged {
@@ -1700,7 +1792,9 @@ impl SupervisorActor {
         for effect in effects {
             match effect {
                 Effect::OpenSession => {
-                    // Synchronize hard Awake gate strictly with Machine::permit_tool_dispatch().
+                    // Synchronize hard Awake gate strictly with Machine::permit_tool_dispatch()
+                    // and start every awake session with a clean TurnTaint tracker.
+                    self.tools_runtime.reset_session_taint();
                     self.tools_awake.store(
                         self.machine.permit_tool_dispatch().is_ok(),
                         Ordering::Release,
@@ -1744,6 +1838,8 @@ impl SupervisorActor {
                     };
                     self.teardown_awake_backend_with_chime(Some(chime));
                     self.tools_runtime.shutdown_mcp_servers();
+                    self.tools_runtime.reset_session_taint();
+                    self.disarm_yolo_on_sleep();
 
                     self.active_instructions = None;
                     self.turn_phase = TurnPhase::Idle;
@@ -1788,6 +1884,26 @@ impl SupervisorActor {
                 }
             }
         }
+    }
+
+    fn disarm_yolo_on_sleep(&mut self) {
+        let mut policy = self.tools_config.to_tool_policy();
+        if !policy.on_sleep() {
+            return;
+        }
+        self.tools_config.shell_mode = policy.shell_mode;
+        if let Err(err) =
+            self.persist_user_config(&self.barge_in, &self.phrases, &self.tools_config)
+        {
+            tracing::warn!(
+                error = %err,
+                "failed to persist reset_yolo_on_sleep update to config.json"
+            );
+        }
+        self.tools_runtime.update_policy(self.tools_config.clone());
+        self.broadcast(&DaemonEvent::ToolsSettingsChanged {
+            tools: self.tools_config.to_ipc(),
+        });
     }
 
     fn start_awake_backend(&mut self, instructions: &str) {

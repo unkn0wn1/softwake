@@ -45,19 +45,22 @@ use softwake_daemon::{
     serve_with_handle,
 };
 use softwake_ipc::{
-    BargeInSettings, Client, Command, DaemonEvent, Listener, ToolTierWire, ToolsSettings,
-    VoiceBackend, VoiceState, WakePhrasesSettings, connect_stream,
+    BargeInSettings, CallError, Client, Command, DaemonEvent, IpcError, Listener, ShellModeWire,
+    ToolPolicyOverrideWire, ToolTierWire, ToolsSettings, TurnPhase, VoiceBackend, VoiceState,
+    WakePhrasesSettings, connect_stream,
 };
 use softwake_soul::SoulDir;
 use softwake_state::CooldownConfig;
 use softwake_tools::{
-    AllowedAppConfig, ExecutionContext, McpServerConfig, McpTransport, ScreenCapturer, ToolError,
-    ToolHandler, ToolOutput, ToolSpec, ToolTier, VisionAnalyzer,
+    AllowedAppConfig, ClipboardBackend, ExecutionContext, LauncherBackend, McpServerConfig,
+    McpTransport, MediaAction, OrcaCommandOutput, OrcaCommandRunner, SHELL_TOOL_NAME,
+    ScreenCapturer, ShellMode, ToolError, ToolHandler, ToolOutput, ToolPolicyOverride, ToolSpec,
+    ToolTier, VisionAnalyzer,
 };
 use softwake_voice::{
     CancelToken, MockLlm, MockLlmStep, MockStt, MockTts, S2sFrame, S2sSocket, ToolCall,
     VadSilenceConfig, VadSilenceTurnDetector, VoiceError, XAI_S2S_DEFAULT_SPEED,
-    XAI_S2S_DEFAULT_VOICE, XAI_S2S_MODEL_DEFAULT,
+    XAI_S2S_DEFAULT_VOICE, XAI_S2S_MODEL_DEFAULT, encode_pcm16_base64,
 };
 use softwake_wake::{
     DefaultPhrases, NullDetector, SleepGate, SleepGateConfig, VadDecision, VadEngine,
@@ -111,6 +114,20 @@ struct AudioSpy {
 }
 
 impl AudioSpy {
+    fn flush_playback(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .flush();
+    }
+
+    fn is_playing(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_playing()
+    }
+
     fn inject_frame(&self, samples: &[f32; FRAME_SAMPLES]) -> bool {
         self.inner
             .lock()
@@ -1367,6 +1384,7 @@ fn capture_screen_privacy_gate_flash_indicator_and_config_preservation() {
             tool_tiers: BTreeMap::new(),
         }],
         vision: PersistedVisionConfig::default(),
+        ..PersistedToolsConfig::default()
     };
 
     let sup_cfg = SupervisorConfig {
@@ -1537,6 +1555,1221 @@ fn capture_screen_privacy_gate_flash_indicator_and_config_preservation() {
             )
         },
     );
+
+    daemon.shutdown();
+}
+
+struct MockClipboard {
+    text: String,
+    writes: Arc<AtomicUsize>,
+}
+
+impl MockClipboard {
+    fn new(text: &str) -> (Arc<Self>, Arc<AtomicUsize>) {
+        let writes = Arc::new(AtomicUsize::new(0));
+        (
+            Arc::new(Self {
+                text: text.to_owned(),
+                writes: Arc::clone(&writes),
+            }),
+            writes,
+        )
+    }
+}
+
+impl ClipboardBackend for MockClipboard {
+    fn read(&self) -> Result<String, ToolError> {
+        Ok(self.text.clone())
+    }
+
+    fn write(&self, _text: &str) -> Result<(), ToolError> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+struct MockOrcaRunner {
+    calls: Arc<AtomicUsize>,
+}
+
+impl MockOrcaRunner {
+    fn new() -> (Arc<Self>, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        (
+            Arc::new(Self {
+                calls: Arc::clone(&calls),
+            }),
+            calls,
+        )
+    }
+}
+
+impl OrcaCommandRunner for MockOrcaRunner {
+    fn run(
+        &self,
+        _binary: &str,
+        _args: &[String],
+        _stdin_data: Option<&[u8]>,
+        _timeout: Duration,
+    ) -> Result<OrcaCommandOutput, ToolError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(OrcaCommandOutput {
+            exit_code: 0,
+            stdout: "orca ok\n".to_owned(),
+            stderr: String::new(),
+        })
+    }
+}
+
+struct MockLauncher {
+    urls: Arc<Mutex<Vec<String>>>,
+}
+
+impl MockLauncher {
+    fn new() -> (Arc<Self>, Arc<Mutex<Vec<String>>>) {
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        (
+            Arc::new(Self {
+                urls: Arc::clone(&urls),
+            }),
+            urls,
+        )
+    }
+}
+
+impl LauncherBackend for MockLauncher {
+    fn open_url(&self, url: &str) -> Result<(), ToolError> {
+        self.urls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(url.to_owned());
+        Ok(())
+    }
+
+    fn launch_app(&self, _binary: &str, _args: &[String]) -> Result<(), ToolError> {
+        Ok(())
+    }
+
+    fn media_control(&self, action: MediaAction) -> Result<String, ToolError> {
+        Ok(format!("media:{action:?}"))
+    }
+}
+
+fn echo_shell_cmd(token: &str) -> String {
+    format!("echo {token}")
+}
+
+fn sleep_30_shell_cmd() -> &'static str {
+    #[cfg(windows)]
+    {
+        "Start-Sleep -Seconds 30"
+    }
+    #[cfg(not(windows))]
+    {
+        "sleep 30"
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn inline_always_allow_persists_override_auto_runs_second_call_and_rejects_run_shell() {
+    let ws = TempWorkspace::new("always-allow");
+    let (duplex, playback_ctrl, _spy) = BridgedMockDuplex::new();
+    let sleep_gate = SleepGate::new(ThresholdVad, NullDetector);
+    let (t2, t2_calls, _) = CountingTool::new("test_write", ToolTier::ConfirmRequired);
+    let s2s_state = Arc::new(MockS2sState::default());
+
+    let tools_cfg = PersistedToolsConfig {
+        shell_enabled: true,
+        shell_mode: ShellMode::Ask,
+        ..PersistedToolsConfig::default()
+    };
+
+    let sup_cfg = SupervisorConfig {
+        soul_dir: SoulDir::new(ws.soul.clone()),
+        data_dir: ws.data.clone(),
+        llm_endpoint: "http://127.0.0.1:8080".to_owned(),
+        cooldowns: CooldownConfig {
+            post_wake: Duration::ZERO,
+            post_sleep: Duration::ZERO,
+        },
+        backend: VoiceBackend::XaiS2s,
+        xai_voice: XAI_S2S_DEFAULT_VOICE.to_owned(),
+        xai_speed: XAI_S2S_DEFAULT_SPEED,
+        xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
+        barge_in: BargeInConfig::for_unit_tests(),
+        phrases: DefaultPhrases::default(),
+        tools: tools_cfg,
+        config_path: Some(ws.config_path.clone()),
+    };
+
+    let daemon = ActorDaemon::spawn_with_tools(
+        sup_cfg,
+        duplex,
+        playback_ctrl,
+        sleep_gate,
+        VadSilenceTurnDetector::default(),
+        LocalEngineAdapter::new(
+            MockStt::with_fixed("unused"),
+            MockLlm::with_fixed_deltas(["unused"]),
+            MockTts::new(1, 160),
+        ),
+        None,
+        Arc::new(MockS2sProvider {
+            state: Arc::clone(&s2s_state),
+        }),
+        Arc::new(|_, _| Ok(None)),
+        ToolsBackends {
+            extra_tools: vec![t2],
+            confirm_timeout_override: Some(Duration::from_secs(5)),
+            ..ToolsBackends::default()
+        },
+    );
+    let _ipc = TestIpcServer::start(ws.socket.clone(), &daemon);
+
+    let mut sub = Client::connect(&ws.socket).expect("sub connect");
+    sub.subscribe_events().expect("subscribe");
+    let mut ctl = Client::connect(&ws.socket).expect("ctl connect");
+    let mut seen = Vec::new();
+
+    ctl.call(Command::WakeFromUi).expect("wake");
+    s2s_state.wait_for_sent("session.update", Duration::from_secs(2), |f| {
+        f["type"] == "session.update"
+    });
+
+    // 1. First Tier 2 call pauses with allow_always_allowed == true, taint_reason == None.
+    s2s_state.push_json(&json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "aa-1",
+        "name": "test_write",
+        "arguments": "{\"value\":\"first\"}"
+    }));
+    let req_ev = wait_for_event(
+        &mut sub,
+        "ToolConfirmRequested(aa-1)",
+        Duration::from_secs(2),
+        &mut seen,
+        |ev| matches!(ev, DaemonEvent::ToolConfirmRequested { call_id, .. } if call_id == "aa-1"),
+    );
+    assert!(matches!(
+        req_ev,
+        DaemonEvent::ToolConfirmRequested {
+            allow_always_allowed: true,
+            taint_reason: None,
+            ..
+        }
+    ));
+
+    // Approve with always_allow = true -> persists to config.json, broadcasts ToolsSettingsChanged, executes.
+    let after_aa = ctl
+        .respond_tool_confirm_with_options("aa-1", true, true)
+        .expect("approve with always_allow");
+    let tools_wire = after_aa.tools.expect("tools settings");
+    assert_eq!(
+        tools_wire
+            .per_tool_overrides
+            .as_ref()
+            .and_then(|m| m.get("test_write")),
+        Some(&ToolPolicyOverrideWire::ReadOnly)
+    );
+
+    wait_for_event(
+        &mut sub,
+        "ToolsSettingsChanged(always_allow)",
+        Duration::from_secs(2),
+        &mut seen,
+        |ev| {
+            matches!(
+                ev,
+                DaemonEvent::ToolsSettingsChanged { tools }
+                    if tools
+                        .per_tool_overrides
+                        .as_ref()
+                        .and_then(|m| m.get("test_write"))
+                        == Some(&ToolPolicyOverrideWire::ReadOnly)
+            )
+        },
+    );
+    let out1 = s2s_state.wait_for_sent("aa-1 output", Duration::from_secs(2), |f| {
+        f["type"] == "conversation.item.create" && f["item"]["call_id"] == "aa-1"
+    });
+    assert_eq!(out1["item"]["output"], "test_write:first:1");
+    assert_eq!(t2_calls.load(Ordering::SeqCst), 1);
+
+    let on_disk = load_config_from(&ws.config_path).expect("load config.json");
+    assert_eq!(
+        on_disk.tools.per_tool_overrides.get("test_write"),
+        Some(&ToolPolicyOverride::ReadOnly)
+    );
+
+    // 2. Second call to test_write MUST auto-run without prompting.
+    s2s_state.push_json(&json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "aa-2",
+        "name": "test_write",
+        "arguments": "{\"value\":\"second\"}"
+    }));
+    let out2 = s2s_state.wait_for_sent("aa-2 auto output", Duration::from_secs(2), |f| {
+        f["type"] == "conversation.item.create" && f["item"]["call_id"] == "aa-2"
+    });
+    assert_eq!(out2["item"]["output"], "test_write:second:2");
+    assert_eq!(t2_calls.load(Ordering::SeqCst), 2);
+    assert!(
+        !seen.iter().any(|ev| {
+            matches!(ev, DaemonEvent::ToolConfirmRequested { call_id, .. } if call_id == "aa-2")
+        }),
+        "second call must auto-run without confirmation"
+    );
+
+    // 3. run_shell pauses with allow_always_allowed == false; always_allow == true is REJECTED.
+    s2s_state.push_json(&json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "sh-aa",
+        "name": SHELL_TOOL_NAME,
+        "arguments": json!({"command": echo_shell_cmd("shell-guard")}).to_string()
+    }));
+    let sh_req = wait_for_event(
+        &mut sub,
+        "ToolConfirmRequested(sh-aa)",
+        Duration::from_secs(2),
+        &mut seen,
+        |ev| matches!(ev, DaemonEvent::ToolConfirmRequested { call_id, .. } if call_id == "sh-aa"),
+    );
+    assert!(matches!(
+        sh_req,
+        DaemonEvent::ToolConfirmRequested {
+            allow_always_allowed: false,
+            ..
+        }
+    ));
+
+    let err = ctl
+        .respond_tool_confirm_with_options("sh-aa", true, true)
+        .expect_err("always_allow on run_shell must be rejected");
+    assert!(
+        matches!(err, CallError::Rejected(IpcError::Protocol { .. })),
+        "expected protocol rejection, got {err:?}"
+    );
+    let on_disk_after = load_config_from(&ws.config_path).expect("reload config.json");
+    assert!(
+        !on_disk_after
+            .tools
+            .per_tool_overrides
+            .contains_key(SHELL_TOOL_NAME)
+    );
+
+    // Confirmation remains pending and succeeds on explicit one-shot approval.
+    ctl.respond_tool_confirm("sh-aa", true)
+        .expect("one-shot approve run_shell");
+    let sh_out = s2s_state.wait_for_sent("sh-aa output", Duration::from_secs(2), |f| {
+        f["type"] == "conversation.item.create" && f["item"]["call_id"] == "sh-aa"
+    });
+    assert!(
+        sh_out["item"]["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("shell-guard"),
+        "expected echo output, got {sh_out}"
+    );
+
+    daemon.shutdown();
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn allow_all_standard_tools_auto_runs_standard_tier2_while_run_shell_still_prompts() {
+    let ws = TempWorkspace::new("allow-all-vs-shell");
+    let (duplex, playback_ctrl, _spy) = BridgedMockDuplex::new();
+    let sleep_gate = SleepGate::new(ThresholdVad, NullDetector);
+    let (t2, t2_calls, _) = CountingTool::new("test_write", ToolTier::ConfirmRequired);
+    let s2s_state = Arc::new(MockS2sState::default());
+
+    let tools_cfg = PersistedToolsConfig {
+        allow_all_standard_tools: true,
+        shell_enabled: true,
+        shell_mode: ShellMode::Ask,
+        ..PersistedToolsConfig::default()
+    };
+
+    let sup_cfg = SupervisorConfig {
+        soul_dir: SoulDir::new(ws.soul.clone()),
+        data_dir: ws.data.clone(),
+        llm_endpoint: "http://127.0.0.1:8080".to_owned(),
+        cooldowns: CooldownConfig {
+            post_wake: Duration::ZERO,
+            post_sleep: Duration::ZERO,
+        },
+        backend: VoiceBackend::XaiS2s,
+        xai_voice: XAI_S2S_DEFAULT_VOICE.to_owned(),
+        xai_speed: XAI_S2S_DEFAULT_SPEED,
+        xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
+        barge_in: BargeInConfig::for_unit_tests(),
+        phrases: DefaultPhrases::default(),
+        tools: tools_cfg,
+        config_path: Some(ws.config_path.clone()),
+    };
+
+    let daemon = ActorDaemon::spawn_with_tools(
+        sup_cfg,
+        duplex,
+        playback_ctrl,
+        sleep_gate,
+        VadSilenceTurnDetector::default(),
+        LocalEngineAdapter::new(
+            MockStt::with_fixed("unused"),
+            MockLlm::with_fixed_deltas(["unused"]),
+            MockTts::new(1, 160),
+        ),
+        None,
+        Arc::new(MockS2sProvider {
+            state: Arc::clone(&s2s_state),
+        }),
+        Arc::new(|_, _| Ok(None)),
+        ToolsBackends {
+            extra_tools: vec![t2],
+            confirm_timeout_override: Some(Duration::from_secs(5)),
+            ..ToolsBackends::default()
+        },
+    );
+    let _ipc = TestIpcServer::start(ws.socket.clone(), &daemon);
+
+    let mut sub = Client::connect(&ws.socket).expect("sub connect");
+    sub.subscribe_events().expect("subscribe");
+    let mut ctl = Client::connect(&ws.socket).expect("ctl connect");
+    let mut seen = Vec::new();
+
+    ctl.call(Command::WakeFromUi).expect("wake");
+    s2s_state.wait_for_sent("session.update", Duration::from_secs(2), |f| {
+        f["type"] == "session.update"
+    });
+
+    // Standard Tier 2 tool auto-runs without confirmation under allow_all_standard_tools.
+    s2s_state.push_json(&json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "std-1",
+        "name": "test_write",
+        "arguments": "{\"value\":\"auto\"}"
+    }));
+    let std_out = s2s_state.wait_for_sent("std-1 output", Duration::from_secs(2), |f| {
+        f["type"] == "conversation.item.create" && f["item"]["call_id"] == "std-1"
+    });
+    assert_eq!(std_out["item"]["output"], "test_write:auto:1");
+    assert_eq!(t2_calls.load(Ordering::SeqCst), 1);
+
+    // run_shell STILL pauses for Tier 2 confirmation despite allow_all_standard_tools == true.
+    s2s_state.push_json(&json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "sh-ask-1",
+        "name": SHELL_TOOL_NAME,
+        "arguments": json!({"command": echo_shell_cmd("must-confirm")}).to_string()
+    }));
+    let sh_req = wait_for_event(
+        &mut sub,
+        "ToolConfirmRequested(sh-ask-1)",
+        Duration::from_secs(2),
+        &mut seen,
+        |ev| matches!(ev, DaemonEvent::ToolConfirmRequested { call_id, .. } if call_id == "sh-ask-1"),
+    );
+    assert!(matches!(
+        sh_req,
+        DaemonEvent::ToolConfirmRequested {
+            allow_always_allowed: false,
+            ..
+        }
+    ));
+
+    ctl.respond_tool_confirm("sh-ask-1", true)
+        .expect("approve shell");
+    let sh_out = s2s_state.wait_for_sent("sh-ask-1 output", Duration::from_secs(2), |f| {
+        f["type"] == "conversation.item.create" && f["item"]["call_id"] == "sh-ask-1"
+    });
+    assert!(
+        sh_out["item"]["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("must-confirm")
+    );
+
+    daemon.shutdown();
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn taint_aware_yolo_sticky_session_taint_e2e_s2s_and_local() {
+    // --- Part A: xAI S2S mode ---
+    {
+        let ws = TempWorkspace::new("taint-s2s");
+        let (duplex, playback_ctrl, _spy) = BridgedMockDuplex::new();
+        let sleep_gate = SleepGate::new(ThresholdVad, NullDetector);
+        let (clipboard, _) = MockClipboard::new("untrusted clipboard note");
+        let (orca_runner, orca_calls) = MockOrcaRunner::new();
+        let (launcher, opened_urls) = MockLauncher::new();
+        let s2s_state = Arc::new(MockS2sState::default());
+
+        let tools_cfg = PersistedToolsConfig {
+            allow_all_standard_tools: true,
+            shell_enabled: true,
+            shell_mode: ShellMode::TaintAwareYolo,
+            ..PersistedToolsConfig::default()
+        };
+
+        let sup_cfg = SupervisorConfig {
+            soul_dir: SoulDir::new(ws.soul.clone()),
+            data_dir: ws.data.clone(),
+            llm_endpoint: "http://127.0.0.1:8080".to_owned(),
+            cooldowns: CooldownConfig {
+                post_wake: Duration::ZERO,
+                post_sleep: Duration::ZERO,
+            },
+            backend: VoiceBackend::XaiS2s,
+            xai_voice: XAI_S2S_DEFAULT_VOICE.to_owned(),
+            xai_speed: XAI_S2S_DEFAULT_SPEED,
+            xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
+            barge_in: BargeInConfig::for_unit_tests(),
+            phrases: DefaultPhrases::default(),
+            tools: tools_cfg,
+            config_path: Some(ws.config_path.clone()),
+        };
+
+        let daemon = ActorDaemon::spawn_with_tools(
+            sup_cfg,
+            duplex,
+            playback_ctrl,
+            sleep_gate,
+            VadSilenceTurnDetector::default(),
+            LocalEngineAdapter::new(
+                MockStt::with_fixed("unused"),
+                MockLlm::with_fixed_deltas(["unused"]),
+                MockTts::new(1, 160),
+            ),
+            None,
+            Arc::new(MockS2sProvider {
+                state: Arc::clone(&s2s_state),
+            }),
+            Arc::new(|_, _| Ok(None)),
+            ToolsBackends {
+                clipboard,
+                orca_runner,
+                launcher,
+                confirm_timeout_override: Some(Duration::from_secs(5)),
+                ..ToolsBackends::default()
+            },
+        );
+        let _ipc = TestIpcServer::start(ws.socket.clone(), &daemon);
+
+        let mut sub = Client::connect(&ws.socket).expect("sub connect");
+        sub.subscribe_events().expect("subscribe");
+        let mut ctl = Client::connect(&ws.socket).expect("ctl connect");
+        let mut seen = Vec::new();
+
+        ctl.call(Command::WakeFromUi).expect("wake s2s");
+        s2s_state.wait_for_sent("session.update 1", Duration::from_secs(2), |f| {
+            f["type"] == "session.update"
+        });
+
+        // 1. Clean awake session: first run_shell auto-runs without confirmation (and taints session).
+        s2s_state.push_json(&json!({
+            "type": "response.function_call_arguments.done",
+            "call_id": "sh-clean-1",
+            "name": SHELL_TOOL_NAME,
+            "arguments": json!({"command": echo_shell_cmd("clean-ok")}).to_string()
+        }));
+        let out_clean = s2s_state.wait_for_sent("sh-clean-1", Duration::from_secs(2), |f| {
+            f["type"] == "conversation.item.create" && f["item"]["call_id"] == "sh-clean-1"
+        });
+        assert!(
+            out_clean["item"]["output"]
+                .as_str()
+                .unwrap_or("")
+                .contains("clean-ok")
+        );
+
+        // 2. Second run_shell in same awake session MUST downgrade with taint_reason mentioning run_shell.
+        s2s_state.push_json(&json!({
+            "type": "response.function_call_arguments.done",
+            "call_id": "sh-tainted-1",
+            "name": SHELL_TOOL_NAME,
+            "arguments": json!({"command": echo_shell_cmd("second-sh")}).to_string()
+        }));
+        let ev_sh2 = wait_for_event(
+            &mut sub,
+            "ToolConfirmRequested(sh-tainted-1)",
+            Duration::from_secs(2),
+            &mut seen,
+            |ev| matches!(ev, DaemonEvent::ToolConfirmRequested { call_id, .. } if call_id == "sh-tainted-1"),
+        );
+        match ev_sh2 {
+            DaemonEvent::ToolConfirmRequested {
+                allow_always_allowed,
+                taint_reason,
+                ..
+            } => {
+                assert!(!allow_always_allowed);
+                assert!(
+                    taint_reason
+                        .as_deref()
+                        .is_some_and(|r| r.contains(SHELL_TOOL_NAME)),
+                    "expected taint_reason mentioning run_shell, got {taint_reason:?}"
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        ctl.respond_tool_confirm("sh-tainted-1", true)
+            .expect("approve sh-tainted-1");
+        s2s_state.wait_for_sent("sh-tainted-1 out", Duration::from_secs(2), |f| {
+            f["type"] == "conversation.item.create" && f["item"]["call_id"] == "sh-tainted-1"
+        });
+
+        // 3. Sleep -> Awake resets session_taint cleanly.
+        ctl.call(Command::Sleep).expect("sleep 1");
+        ctl.call(Command::WakeFromUi).expect("wake 2");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while s2s_state.connect_calls.load(Ordering::SeqCst) < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for S2S reconnect"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!daemon.tools_runtime().session_taint().is_tainted());
+
+        // 4. Fresh awake session: clipboard_read taints session -> run_shell, orca_send_message,
+        //    and open_url (even with allow_all_standard_tools) ALL downgrade with allow_always_allowed == false.
+        s2s_state.push_json(&json!({
+            "type": "response.function_call_arguments.done",
+            "call_id": "clip-1",
+            "name": "clipboard_read",
+            "arguments": "{}"
+        }));
+        s2s_state.wait_for_sent("clip-1 out", Duration::from_secs(2), |f| {
+            f["type"] == "conversation.item.create" && f["item"]["call_id"] == "clip-1"
+        });
+        assert!(daemon.tools_runtime().session_taint().is_tainted());
+
+        for (call_id, tool_name, args) in [
+            (
+                "taint-sh",
+                SHELL_TOOL_NAME,
+                json!({"command": echo_shell_cmd("after-clip")}),
+            ),
+            (
+                "taint-orca",
+                "orca_send_message",
+                json!({"to": "bot:Architect", "subject": "Ping", "body": "hi"}),
+            ),
+            (
+                "taint-url",
+                "open_url",
+                json!({"url": "https://example.com"}),
+            ),
+        ] {
+            s2s_state.push_json(&json!({
+                "type": "response.function_call_arguments.done",
+                "call_id": call_id,
+                "name": tool_name,
+                "arguments": args.to_string()
+            }));
+            let req = wait_for_event(
+                &mut sub,
+                &format!("ToolConfirmRequested({call_id})"),
+                Duration::from_secs(2),
+                &mut seen,
+                |ev| matches!(ev, DaemonEvent::ToolConfirmRequested { call_id: cid, .. } if cid == call_id),
+            );
+            match req {
+                DaemonEvent::ToolConfirmRequested {
+                    allow_always_allowed,
+                    taint_reason,
+                    ..
+                } => {
+                    assert!(
+                        !allow_always_allowed,
+                        "{tool_name} must disallow always_allow when tainted"
+                    );
+                    assert!(
+                        taint_reason
+                            .as_deref()
+                            .is_some_and(|r| r.contains("clipboard_read")),
+                        "expected clipboard_read in taint_reason for {tool_name}, got {taint_reason:?}"
+                    );
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+            // Tainted confirmation must reject always_allow == true even for standard tools like open_url.
+            assert!(
+                ctl.respond_tool_confirm_with_options(call_id, true, true)
+                    .is_err(),
+                "tainted {tool_name} must reject always_allow"
+            );
+            ctl.respond_tool_confirm(call_id, true)
+                .expect("approve tainted tool");
+            s2s_state.wait_for_sent(&format!("{call_id} out"), Duration::from_secs(2), |f| {
+                f["type"] == "conversation.item.create" && f["item"]["call_id"] == call_id
+            });
+        }
+        assert_eq!(orca_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *opened_urls.lock().unwrap_or_else(PoisonError::into_inner),
+            vec!["https://example.com".to_owned()]
+        );
+
+        // 5. Sleep -> Awake resets session_taint so fresh awake session auto-runs clean run_shell again.
+        ctl.call(Command::Sleep).expect("sleep 2");
+        ctl.call(Command::WakeFromUi).expect("wake 3");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while s2s_state.connect_calls.load(Ordering::SeqCst) < 3 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for S2S reconnect 3"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        s2s_state.push_json(&json!({
+            "type": "response.function_call_arguments.done",
+            "call_id": "sh-clean-after-sleep",
+            "name": SHELL_TOOL_NAME,
+            "arguments": json!({"command": echo_shell_cmd("fresh-session")}).to_string()
+        }));
+        let fresh_out =
+            s2s_state.wait_for_sent("sh-clean-after-sleep", Duration::from_secs(2), |f| {
+                f["type"] == "conversation.item.create"
+                    && f["item"]["call_id"] == "sh-clean-after-sleep"
+            });
+        assert!(
+            fresh_out["item"]["output"]
+                .as_str()
+                .unwrap_or("")
+                .contains("fresh-session")
+        );
+
+        daemon.shutdown();
+    }
+
+    // --- Part B: Local mode sticky multi-turn TurnTaint & Sleep reset ---
+    {
+        let ws = TempWorkspace::new("taint-local");
+        let (duplex, playback_ctrl, _spy) = BridgedMockDuplex::new();
+        let sleep_gate = SleepGate::new(ThresholdVad, NullDetector);
+        let (clipboard, _) = MockClipboard::new("local untrusted clipboard");
+
+        // Turn 1: clipboard_read -> reply.
+        // Turn 2 (same awake session): run_shell -> MUST prompt because session taint persists across turns!
+        // Sleep -> Wake -> Turn 3 (fresh awake session): run_shell -> auto-runs without prompt!
+        let llm = MockLlm::from_steps(vec![
+            MockLlmStep::tool_calls(
+                Vec::<String>::new(),
+                vec![ToolCall {
+                    id: "loc-clip-1".to_owned(),
+                    name: "clipboard_read".to_owned(),
+                    arguments: "{}".to_owned(),
+                }],
+            ),
+            MockLlmStep::text(vec!["Clipboard checked.".to_owned()]),
+            MockLlmStep::tool_calls(
+                Vec::<String>::new(),
+                vec![ToolCall {
+                    id: "loc-sh-tainted".to_owned(),
+                    name: SHELL_TOOL_NAME.to_owned(),
+                    arguments: json!({"command": echo_shell_cmd("local-tainted")}).to_string(),
+                }],
+            ),
+            MockLlmStep::text(vec!["Ran tainted shell.".to_owned()]),
+            MockLlmStep::tool_calls(
+                Vec::<String>::new(),
+                vec![ToolCall {
+                    id: "loc-sh-clean".to_owned(),
+                    name: SHELL_TOOL_NAME.to_owned(),
+                    arguments: json!({"command": echo_shell_cmd("local-clean")}).to_string(),
+                }],
+            ),
+            MockLlmStep::text(vec!["Ran clean shell.".to_owned()]),
+        ]);
+        let engine =
+            LocalEngineAdapter::new(MockStt::with_fixed("unused"), llm, MockTts::new(1, 160));
+
+        let tools_cfg = PersistedToolsConfig {
+            shell_enabled: true,
+            shell_mode: ShellMode::TaintAwareYolo,
+            ..PersistedToolsConfig::default()
+        };
+
+        let sup_cfg = SupervisorConfig {
+            soul_dir: SoulDir::new(ws.soul.clone()),
+            data_dir: ws.data.clone(),
+            llm_endpoint: "http://127.0.0.1:8080".to_owned(),
+            cooldowns: CooldownConfig {
+                post_wake: Duration::ZERO,
+                post_sleep: Duration::ZERO,
+            },
+            backend: VoiceBackend::Local,
+            xai_voice: XAI_S2S_DEFAULT_VOICE.to_owned(),
+            xai_speed: XAI_S2S_DEFAULT_SPEED,
+            xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
+            barge_in: BargeInConfig::for_unit_tests(),
+            phrases: DefaultPhrases::default(),
+            tools: tools_cfg,
+            config_path: Some(ws.config_path.clone()),
+        };
+
+        let daemon = ActorDaemon::spawn_with_tools(
+            sup_cfg,
+            duplex,
+            playback_ctrl,
+            sleep_gate,
+            VadSilenceTurnDetector::default(),
+            engine,
+            None,
+            Arc::new(MockS2sProvider {
+                state: Arc::new(MockS2sState::default()),
+            }),
+            Arc::new(|_, _| Ok(None)),
+            ToolsBackends {
+                clipboard,
+                confirm_timeout_override: Some(Duration::from_secs(5)),
+                ..ToolsBackends::default()
+            },
+        );
+        let _ipc = TestIpcServer::start(ws.socket.clone(), &daemon);
+
+        let mut sub = Client::connect(&ws.socket).expect("sub connect");
+        sub.subscribe_events().expect("subscribe");
+        let mut ctl = Client::connect(&ws.socket).expect("ctl connect");
+        let mut seen = Vec::new();
+
+        ctl.call(Command::WakeFromUi).expect("wake local");
+
+        // Turn 1: clipboard_read taints the awake session.
+        ctl.send_text_turn("read clipboard").expect("turn 1");
+        wait_for_event(
+            &mut sub,
+            "TurnCompleted(local turn 1)",
+            Duration::from_secs(3),
+            &mut seen,
+            |ev| matches!(ev, DaemonEvent::TurnCompleted { reply } if reply == "Clipboard checked."),
+        );
+
+        // Turn 2 (brand-new turn in same awake session): run_shell MUST downgrade to confirmation!
+        ctl.send_text_turn("run shell now").expect("turn 2");
+        let req = wait_for_event(
+            &mut sub,
+            "ToolConfirmRequested(loc-sh-tainted)",
+            Duration::from_secs(3),
+            &mut seen,
+            |ev| matches!(ev, DaemonEvent::ToolConfirmRequested { call_id, .. } if call_id == "loc-sh-tainted"),
+        );
+        match req {
+            DaemonEvent::ToolConfirmRequested {
+                allow_always_allowed,
+                taint_reason,
+                ..
+            } => {
+                assert!(!allow_always_allowed);
+                assert!(
+                    taint_reason
+                        .as_deref()
+                        .is_some_and(|r| r.contains("clipboard_read")),
+                    "expected clipboard_read in local taint_reason, got {taint_reason:?}"
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        ctl.respond_tool_confirm("loc-sh-tainted", true)
+            .expect("approve loc-sh-tainted");
+        wait_for_event(
+            &mut sub,
+            "TurnCompleted(local turn 2)",
+            Duration::from_secs(3),
+            &mut seen,
+            |ev| matches!(ev, DaemonEvent::TurnCompleted { reply } if reply == "Ran tainted shell."),
+        );
+
+        // Sleep -> Wake resets sticky session taint.
+        ctl.call(Command::Sleep).expect("sleep local");
+        ctl.call(Command::WakeFromUi).expect("wake local 2");
+        assert!(!daemon.tools_runtime().session_taint().is_tainted());
+
+        // Turn 3 (fresh awake session): run_shell auto-runs cleanly without confirmation!
+        ctl.send_text_turn("run clean shell").expect("turn 3");
+        wait_for_event(
+            &mut sub,
+            "TurnCompleted(local turn 3)",
+            Duration::from_secs(3),
+            &mut seen,
+            |ev| matches!(ev, DaemonEvent::TurnCompleted { reply } if reply == "Ran clean shell."),
+        );
+        assert!(
+            !seen.iter().any(|ev| {
+                matches!(ev, DaemonEvent::ToolConfirmRequested { call_id, .. } if call_id == "loc-sh-clean")
+            }),
+            "clean local awake session should auto-run run_shell without confirmation"
+        );
+
+        daemon.shutdown();
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn run_shell_killed_promptly_on_sleep_and_s2s_barge_in() {
+    let ws = TempWorkspace::new("shell-teardown");
+    let (duplex, playback_ctrl, spy) = BridgedMockDuplex::new();
+    let sleep_gate = SleepGate::new(ThresholdVad, NullDetector);
+    let s2s_state = Arc::new(MockS2sState::default());
+
+    let tools_cfg = PersistedToolsConfig {
+        shell_enabled: true,
+        shell_mode: ShellMode::TaintAwareYolo,
+        ..PersistedToolsConfig::default()
+    };
+
+    let sup_cfg = SupervisorConfig {
+        soul_dir: SoulDir::new(ws.soul.clone()),
+        data_dir: ws.data.clone(),
+        llm_endpoint: "http://127.0.0.1:8080".to_owned(),
+        cooldowns: CooldownConfig {
+            post_wake: Duration::ZERO,
+            post_sleep: Duration::ZERO,
+        },
+        backend: VoiceBackend::XaiS2s,
+        xai_voice: XAI_S2S_DEFAULT_VOICE.to_owned(),
+        xai_speed: XAI_S2S_DEFAULT_SPEED,
+        xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
+        barge_in: BargeInConfig::for_unit_tests(),
+        phrases: DefaultPhrases::default(),
+        tools: tools_cfg,
+        config_path: Some(ws.config_path.clone()),
+    };
+
+    let daemon = ActorDaemon::spawn_with_tools(
+        sup_cfg,
+        duplex,
+        playback_ctrl,
+        sleep_gate,
+        VadSilenceTurnDetector::default(),
+        LocalEngineAdapter::new(
+            MockStt::with_fixed("unused"),
+            MockLlm::with_fixed_deltas(["unused"]),
+            MockTts::new(1, 160),
+        ),
+        None,
+        Arc::new(MockS2sProvider {
+            state: Arc::clone(&s2s_state),
+        }),
+        Arc::new(|_, _| Ok(None)),
+        ToolsBackends {
+            confirm_timeout_override: Some(Duration::from_secs(5)),
+            ..ToolsBackends::default()
+        },
+    );
+    let _ipc = TestIpcServer::start(ws.socket.clone(), &daemon);
+
+    let mut sub = Client::connect(&ws.socket).expect("sub connect");
+    sub.subscribe_events().expect("subscribe");
+    let mut ctl = Client::connect(&ws.socket).expect("ctl connect");
+    let mut seen = Vec::new();
+
+    // 1. Sleep transition kills in-flight `sleep 30` shell command promptly (< 1 s).
+    ctl.call(Command::WakeFromUi).expect("wake 1");
+    s2s_state.wait_for_sent("session.update 1", Duration::from_secs(2), |f| {
+        f["type"] == "session.update"
+    });
+
+    s2s_state.push_json(&json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "sh-sleep-kill",
+        "name": SHELL_TOOL_NAME,
+        "arguments": json!({"command": sleep_30_shell_cmd()}).to_string()
+    }));
+    wait_for_event(
+        &mut sub,
+        "ToolExecutionStarted(sh-sleep-kill)",
+        Duration::from_secs(2),
+        &mut seen,
+        |ev| matches!(ev, DaemonEvent::ToolExecutionStarted { call_id, .. } if call_id == "sh-sleep-kill"),
+    );
+    thread::sleep(Duration::from_millis(60));
+
+    let sleep_start = Instant::now();
+    let slept = ctl.call(Command::Sleep).expect("sleep during sleep 30");
+    let sleep_elapsed = sleep_start.elapsed();
+    assert_eq!(slept.state, VoiceState::Sleep);
+    assert!(
+        sleep_elapsed < Duration::from_secs(1),
+        "Sleep teardown took {sleep_elapsed:?}, expected < 1s"
+    );
+    wait_for_event(
+        &mut sub,
+        "ToolExecutionFinished(sh-sleep-kill)",
+        Duration::from_secs(1),
+        &mut seen,
+        |ev| matches!(ev, DaemonEvent::ToolExecutionFinished { call_id, ok: false, .. } if call_id == "sh-sleep-kill"),
+    );
+
+    // 2. Idle `SpeechStarted` (no playback active) MUST NOT kill an in-flight `run_shell` build;
+    //    actual playback barge-in (`speaking` + `SpeechStarted`) MUST kill `sleep 30` promptly (< 1 s)
+    //    and send a balanced `function_call_output` ("cancelled by user") WITHOUT `response.create`.
+    ctl.call(Command::WakeFromUi).expect("wake 2");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while s2s_state.connect_calls.load(Ordering::SeqCst) < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for S2S reconnect"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    s2s_state.push_json(&json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "sh-barge-kill",
+        "name": SHELL_TOOL_NAME,
+        "arguments": json!({"command": sleep_30_shell_cmd()}).to_string()
+    }));
+    wait_for_event(
+        &mut sub,
+        "ToolExecutionStarted(sh-barge-kill)",
+        Duration::from_secs(2),
+        &mut seen,
+        |ev| matches!(ev, DaemonEvent::ToolExecutionStarted { call_id, .. } if call_id == "sh-barge-kill"),
+    );
+    thread::sleep(Duration::from_millis(60));
+
+    // Drain the simulated wake chime from the mock playback ring so playback is truly idle.
+    thread::sleep(Duration::from_millis(20));
+    spy.flush_playback();
+    assert!(!spy.is_playing());
+
+    // Ambient SpeechStarted while idle (not speaking) must NOT cancel the running shell command.
+    s2s_state.push_json(&json!({
+        "type": "input_audio_buffer.speech_started"
+    }));
+    thread::sleep(Duration::from_millis(80));
+    sub.set_read_timeout(Some(Duration::from_millis(20)))
+        .expect("set_read_timeout");
+    while let Ok(ev) = sub.read_event() {
+        seen.push(ev);
+    }
+    assert!(
+        !seen.iter().any(|ev| {
+            matches!(ev, DaemonEvent::ToolExecutionFinished { call_id, .. } if call_id == "sh-barge-kill")
+        }),
+        "idle SpeechStarted while not speaking must not kill in-flight run_shell"
+    );
+
+    // Start assistant playback so subsequent SpeechStarted is a true playback barge-in.
+    let pcm_24k = vec![1200_i16; 960];
+    s2s_state.push_json(&json!({
+        "type": "response.output_audio.delta",
+        "delta": encode_pcm16_base64(&pcm_24k)
+    }));
+    wait_for_event(
+        &mut sub,
+        "TurnPhaseChanged(Speaking)",
+        Duration::from_secs(2),
+        &mut seen,
+        |ev| {
+            matches!(
+                ev,
+                DaemonEvent::TurnPhaseChanged {
+                    phase: TurnPhase::Speaking
+                }
+            )
+        },
+    );
+
+    let response_create_before = s2s_state
+        .sent_json_frames()
+        .iter()
+        .filter(|f| f["type"] == "response.create")
+        .count();
+
+    let barge_start = Instant::now();
+    s2s_state.push_json(&json!({
+        "type": "input_audio_buffer.speech_started"
+    }));
+    let fin = wait_for_event(
+        &mut sub,
+        "ToolExecutionFinished(sh-barge-kill)",
+        Duration::from_secs(1),
+        &mut seen,
+        |ev| matches!(ev, DaemonEvent::ToolExecutionFinished { call_id, ok: false, .. } if call_id == "sh-barge-kill"),
+    );
+    let barge_elapsed = barge_start.elapsed();
+    assert!(
+        barge_elapsed < Duration::from_secs(1),
+        "S2S barge-in shell cancellation took {barge_elapsed:?}, expected < 1s"
+    );
+    assert!(
+        matches!(fin, DaemonEvent::ToolExecutionFinished { ref summary, .. } if summary.contains("cancelled")),
+        "expected cancelled summary, got {fin:?}"
+    );
+    // Mid-session barge-in cancel must send a balanced function_call_output ("cancelled by user")
+    // WITHOUT triggering an extra response.create.
+    let cancel_item = s2s_state.wait_for_sent(
+        "sh-barge-kill cancelled output",
+        Duration::from_secs(1),
+        |f| {
+            f["type"] == "conversation.item.create"
+                && f["item"]["type"] == "function_call_output"
+                && f["item"]["call_id"] == "sh-barge-kill"
+        },
+    );
+    assert!(
+        cancel_item["item"]["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cancelled by user"),
+        "expected balanced 'cancelled by user' output, got {cancel_item}"
+    );
+    let response_create_after = s2s_state
+        .sent_json_frames()
+        .iter()
+        .filter(|f| f["type"] == "response.create")
+        .count();
+    assert_eq!(
+        response_create_after, response_create_before,
+        "mid-session cancelled function_call_output must not send an extra response.create"
+    );
+
+    daemon.shutdown();
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn reset_yolo_on_sleep_disarms_full_yolo_and_broadcasts_tools_settings_changed() {
+    let ws = TempWorkspace::new("reset-yolo");
+    let (duplex, playback_ctrl, _spy) = BridgedMockDuplex::new();
+    let sleep_gate = SleepGate::new(ThresholdVad, NullDetector);
+    let (clipboard, _) = MockClipboard::new("taint source");
+    let s2s_state = Arc::new(MockS2sState::default());
+
+    let sup_cfg = SupervisorConfig {
+        soul_dir: SoulDir::new(ws.soul.clone()),
+        data_dir: ws.data.clone(),
+        llm_endpoint: "http://127.0.0.1:8080".to_owned(),
+        cooldowns: CooldownConfig {
+            post_wake: Duration::ZERO,
+            post_sleep: Duration::ZERO,
+        },
+        backend: VoiceBackend::XaiS2s,
+        xai_voice: XAI_S2S_DEFAULT_VOICE.to_owned(),
+        xai_speed: XAI_S2S_DEFAULT_SPEED,
+        xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
+        barge_in: BargeInConfig::for_unit_tests(),
+        phrases: DefaultPhrases::default(),
+        tools: PersistedToolsConfig::default(),
+        config_path: Some(ws.config_path.clone()),
+    };
+
+    let daemon = ActorDaemon::spawn_with_tools(
+        sup_cfg,
+        duplex,
+        playback_ctrl,
+        sleep_gate,
+        VadSilenceTurnDetector::default(),
+        LocalEngineAdapter::new(
+            MockStt::with_fixed("unused"),
+            MockLlm::with_fixed_deltas(["unused"]),
+            MockTts::new(1, 160),
+        ),
+        None,
+        Arc::new(MockS2sProvider {
+            state: Arc::clone(&s2s_state),
+        }),
+        Arc::new(|_, _| Ok(None)),
+        ToolsBackends {
+            clipboard,
+            confirm_timeout_override: Some(Duration::from_secs(5)),
+            ..ToolsBackends::default()
+        },
+    );
+    let _ipc = TestIpcServer::start(ws.socket.clone(), &daemon);
+
+    let mut sub = Client::connect(&ws.socket).expect("sub connect");
+    sub.subscribe_events().expect("subscribe");
+    let mut ctl = Client::connect(&ws.socket).expect("ctl connect");
+    let mut seen = Vec::new();
+
+    // Arm FullYolo with reset_yolo_on_sleep = true.
+    let mut next_tools = ctl
+        .call(Command::GetStatus)
+        .expect("status")
+        .tools
+        .expect("tools");
+    next_tools.shell_enabled = Some(true);
+    next_tools.shell_mode = Some(ShellModeWire::FullYolo);
+    next_tools.reset_yolo_on_sleep = Some(true);
+    let armed = ctl.set_tools_settings(next_tools).expect("arm FullYolo");
+    assert_eq!(
+        armed.tools.expect("tools").shell_mode,
+        Some(ShellModeWire::FullYolo)
+    );
+
+    ctl.call(Command::WakeFromUi).expect("wake");
+    s2s_state.wait_for_sent("session.update", Duration::from_secs(2), |f| {
+        f["type"] == "session.update"
+    });
+
+    // Taint the awake session via clipboard_read.
+    s2s_state.push_json(&json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "yolo-clip",
+        "name": "clipboard_read",
+        "arguments": "{}"
+    }));
+    s2s_state.wait_for_sent("yolo-clip out", Duration::from_secs(2), |f| {
+        f["type"] == "conversation.item.create" && f["item"]["call_id"] == "yolo-clip"
+    });
+    assert!(daemon.tools_runtime().session_taint().is_tainted());
+
+    // Under FullYolo, run_shell STILL auto-runs without confirmation even on a tainted session.
+    s2s_state.push_json(&json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "yolo-sh",
+        "name": SHELL_TOOL_NAME,
+        "arguments": json!({"command": echo_shell_cmd("yolo-ran")}).to_string()
+    }));
+    let yolo_out = s2s_state.wait_for_sent("yolo-sh out", Duration::from_secs(2), |f| {
+        f["type"] == "conversation.item.create" && f["item"]["call_id"] == "yolo-sh"
+    });
+    assert!(
+        yolo_out["item"]["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("yolo-ran")
+    );
+    assert!(
+        !seen.iter().any(|ev| {
+            matches!(ev, DaemonEvent::ToolConfirmRequested { call_id, .. } if call_id == "yolo-sh")
+        }),
+        "FullYolo must auto-run run_shell without confirmation"
+    );
+
+    // Transition to Sleep -> shell_mode MUST reset to Ask, broadcast ToolsSettingsChanged, and persist.
+    let slept = ctl.call(Command::Sleep).expect("sleep");
+    assert_eq!(slept.state, VoiceState::Sleep);
+    assert_eq!(
+        slept.tools.expect("tools").shell_mode,
+        Some(ShellModeWire::Ask)
+    );
+
+    wait_for_event(
+        &mut sub,
+        "ToolsSettingsChanged(reset_yolo_on_sleep)",
+        Duration::from_secs(2),
+        &mut seen,
+        |ev| {
+            matches!(
+                ev,
+                DaemonEvent::ToolsSettingsChanged { tools }
+                    if tools.shell_mode == Some(ShellModeWire::Ask)
+            )
+        },
+    );
+
+    let persisted = load_config_from(&ws.config_path).expect("load persisted config.json");
+    assert_eq!(persisted.tools.shell_mode, ShellMode::Ask);
+    assert!(persisted.tools.shell_enabled);
 
     daemon.shutdown();
 }

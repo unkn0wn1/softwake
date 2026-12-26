@@ -633,6 +633,24 @@ impl XaiS2sSession {
         self.socket.send_text(&response_create_json())
     }
 
+    /// Append a `function_call_output` conversation item WITHOUT sending `response.create`.
+    ///
+    /// Used when an in-flight tool call is cancelled mid-session (e.g. playback
+    /// barge-in or a new user text turn) so xAI's conversation history remains
+    /// protocol-balanced without interrupting the user's new utterance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VoiceError::S2s`] on socket failure.
+    pub fn send_function_call_output_item(
+        &mut self,
+        call_id: &str,
+        output: &str,
+    ) -> Result<(), VoiceError> {
+        self.socket
+            .send_text(&function_call_output_item_json(call_id, output))
+    }
+
     /// Return a tool execution result (`conversation.item.create` with `function_call_output`)
     /// followed by `response.create` so the model speaks the result.
     ///
@@ -644,8 +662,7 @@ impl XaiS2sSession {
         call_id: &str,
         output: &str,
     ) -> Result<(), VoiceError> {
-        self.socket
-            .send_text(&function_call_output_item_json(call_id, output))?;
+        self.send_function_call_output_item(call_id, output)?;
         self.socket.send_text(&response_create_json())
     }
 

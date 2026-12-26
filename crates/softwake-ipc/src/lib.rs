@@ -20,7 +20,7 @@ pub use socket::{
 };
 pub use types::{
     BargeInSettings, ClientMessage, Command, DaemonEvent, Event, IpcError, McpServerSummary,
-    ModelCheckStatus, PROTOCOL_VERSION, ResponseBody, ServerMessage, SetupStatus, SoulReport,
-    Status, ToolConfirmRequest, ToolTierWire, ToolsSettings, TurnPhase, VoiceBackend, VoiceState,
-    WakePhrasesSettings,
+    ModelCheckStatus, PROTOCOL_VERSION, ResponseBody, ServerMessage, SetupStatus, ShellModeWire,
+    SoulReport, Status, ToolConfirmRequest, ToolPolicyOverrideWire, ToolTierWire, ToolsSettings,
+    TurnPhase, VoiceBackend, VoiceState, WakePhrasesSettings,
 };
