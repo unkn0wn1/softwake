@@ -8,6 +8,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::VoiceError;
@@ -43,6 +44,35 @@ pub const XAI_S2S_INSTRUCTIONS_MAX_CHARS: usize = 8_000;
 /// signals are serviced with <15 ms latency.
 pub const XAI_S2S_READ_TIMEOUT_MS: u64 = 15;
 
+/// Tool definition advertised to xAI realtime S2S in `session.update`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RealtimeToolDef {
+    /// Unique tool name exposed to the model.
+    pub name: String,
+    /// Concise description of what the tool does.
+    pub description: String,
+    /// JSON Schema describing the tool's object parameters.
+    pub parameters: serde_json::Value,
+}
+
+impl RealtimeToolDef {
+    /// Construct a [`RealtimeToolDef`] directly from a [`softwake_tools::ToolSpec`].
+    #[must_use]
+    pub fn from_tool_spec(spec: &softwake_tools::ToolSpec) -> Self {
+        Self {
+            name: spec.name.clone(),
+            description: spec.description.clone(),
+            parameters: spec.parameters.clone(),
+        }
+    }
+}
+
+impl From<&softwake_tools::ToolSpec> for RealtimeToolDef {
+    fn from(spec: &softwake_tools::ToolSpec) -> Self {
+        Self::from_tool_spec(spec)
+    }
+}
+
 /// Parsed server event from the xAI realtime S2S WebSocket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoiceAgentEvent {
@@ -60,6 +90,15 @@ pub enum VoiceAgentEvent {
     SpeechStopped,
     /// Completed user input speech transcript.
     InputTranscript(String),
+    /// Model requested a function/tool invocation.
+    FunctionCall {
+        /// Provider-assigned call identifier echoed back in `function_call_output`.
+        call_id: String,
+        /// Registered tool name requested by the model.
+        name: String,
+        /// Raw JSON-encoded arguments payload.
+        arguments: String,
+    },
     /// Current model response finished (or completed cancellation).
     ResponseDone,
     /// Server acknowledged `session.update`.
@@ -194,31 +233,63 @@ pub fn xai_realtime_url(api_base: &str, model: &str) -> Result<String, VoiceErro
     Ok(format!("{scheme}://{rest}/realtime?model={model}"))
 }
 
-/// Build the initial `session.update` JSON payload for `grok-voice-latest`.
+/// Build the initial `session.update` JSON payload for `grok-voice-latest` without tools.
 #[must_use]
 pub fn session_update_json(voice: &str, instructions: &str, speed: f64) -> String {
+    session_update_json_with_tools(voice, instructions, speed, &[])
+}
+
+/// Build the `session.update` JSON payload for `grok-voice-latest`, optionally
+/// registering function tools (`"tools"` + `"tool_choice": "auto"` when non-empty).
+#[must_use]
+pub fn session_update_json_with_tools(
+    voice: &str,
+    instructions: &str,
+    speed: f64,
+    tools: &[RealtimeToolDef],
+) -> String {
     let canonical_voice =
         validate_xai_voice(voice).unwrap_or_else(|_| XAI_S2S_DEFAULT_VOICE.to_owned());
     let clipped = clip_s2s_instructions(instructions, XAI_S2S_INSTRUCTIONS_MAX_CHARS);
-    json!({
-        "type": "session.update",
-        "session": {
-            "voice": canonical_voice,
-            "instructions": clipped,
-            "turn_detection": { "type": "server_vad" },
-            "reasoning": { "effort": "none" },
-            "audio": {
-                "input": {
-                    "format": { "type": "audio/pcm", "rate": XAI_S2S_INPUT_RATE_HZ },
-                    "transport": "json"
-                },
-                "output": {
-                    "format": { "type": "audio/pcm", "rate": XAI_S2S_OUTPUT_RATE_HZ },
-                    "transport": "json",
-                    "speed": clamp_s2s_speed(speed)
-                }
+    let mut session = json!({
+        "voice": canonical_voice,
+        "instructions": clipped,
+        "turn_detection": { "type": "server_vad" },
+        "reasoning": { "effort": "none" },
+        "audio": {
+            "input": {
+                "format": { "type": "audio/pcm", "rate": XAI_S2S_INPUT_RATE_HZ },
+                "transport": "json"
+            },
+            "output": {
+                "format": { "type": "audio/pcm", "rate": XAI_S2S_OUTPUT_RATE_HZ },
+                "transport": "json",
+                "speed": clamp_s2s_speed(speed)
             }
         }
+    });
+
+    if !tools.is_empty() {
+        let tool_values: Vec<Value> = tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "type": "function",
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                })
+            })
+            .collect();
+        if let Some(obj) = session.as_object_mut() {
+            obj.insert("tools".to_owned(), Value::Array(tool_values));
+            obj.insert("tool_choice".to_owned(), Value::String("auto".to_owned()));
+        }
+    }
+
+    json!({
+        "type": "session.update",
+        "session": session
     })
     .to_string()
 }
@@ -254,6 +325,20 @@ pub fn text_turn_item_json(text: &str) -> String {
             "type": "message",
             "role": "user",
             "content": [{ "type": "input_text", "text": text }]
+        }
+    })
+    .to_string()
+}
+
+/// Build a `conversation.item.create` frame returning a `function_call_output` to xAI.
+#[must_use]
+pub fn function_call_output_item_json(call_id: &str, output: &str) -> String {
+    json!({
+        "type": "conversation.item.create",
+        "item": {
+            "type": "function_call_output",
+            "call_id": call_id,
+            "output": output
         }
     })
     .to_string()
@@ -306,6 +391,30 @@ pub fn f32_to_pcm16_samples(samples: &[f32]) -> Vec<i16> {
 pub fn is_benign_cancel_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("no active response") || lower.contains("cancellation failed")
+}
+
+fn parse_function_call_fields(obj: &Value) -> VoiceAgentEvent {
+    let call_id = obj
+        .get("call_id")
+        .and_then(Value::as_str)
+        .map_or("", str::trim);
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map_or("", str::trim);
+    if call_id.is_empty() || name.is_empty() {
+        return VoiceAgentEvent::Ignored;
+    }
+    let arguments = obj
+        .get("arguments")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    VoiceAgentEvent::FunctionCall {
+        call_id: call_id.to_owned(),
+        name: name.to_owned(),
+        arguments,
+    }
 }
 
 /// Decode one WebSocket text JSON frame into a [`VoiceAgentEvent`].
@@ -377,6 +486,20 @@ pub fn parse_voice_agent_event(payload: &str) -> Result<VoiceAgentEvent, VoiceEr
                 VoiceAgentEvent::InputTranscript(text)
             }
         }
+        "response.function_call_arguments.done" => parse_function_call_fields(&value),
+        "response.output_item.done" => {
+            let Some(item) = value.get("item") else {
+                return Ok(VoiceAgentEvent::Ignored);
+            };
+            let is_completed_call = item.get("type").and_then(Value::as_str)
+                == Some("function_call")
+                && item.get("status").and_then(Value::as_str) == Some("completed");
+            if is_completed_call {
+                parse_function_call_fields(item)
+            } else {
+                VoiceAgentEvent::Ignored
+            }
+        }
         "response.done" => VoiceAgentEvent::ResponseDone,
         "session.updated" => VoiceAgentEvent::SessionUpdated,
         "error" => {
@@ -408,7 +531,7 @@ impl XaiS2sSession {
         Self { socket }
     }
 
-    /// Connect using `connector` and immediately send `session.update`.
+    /// Connect using `connector` and immediately send `session.update` without tools.
     ///
     /// # Errors
     ///
@@ -422,9 +545,37 @@ impl XaiS2sSession {
         instructions: &str,
         speed: f64,
     ) -> Result<Self, VoiceError> {
+        Self::connect_and_init_with_tools(
+            connector,
+            api_base,
+            bearer,
+            model,
+            voice,
+            instructions,
+            speed,
+            &[],
+        )
+    }
+
+    /// Connect using `connector` and immediately send `session.update` with tool definitions.
+    ///
+    /// # Errors
+    ///
+    /// Propagates connection or initial `session.update` send errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_and_init_with_tools<C: S2sConnector + ?Sized>(
+        connector: &C,
+        api_base: &str,
+        bearer: &str,
+        model: &str,
+        voice: &str,
+        instructions: &str,
+        speed: f64,
+        tools: &[RealtimeToolDef],
+    ) -> Result<Self, VoiceError> {
         let socket = connector.connect(api_base, bearer, model)?;
         let mut session = Self::new(socket);
-        session.send_session_update(voice, instructions, speed)?;
+        session.send_session_update_with_tools(voice, instructions, speed, tools)?;
         Ok(session)
     }
 
@@ -439,7 +590,22 @@ impl XaiS2sSession {
         instructions: &str,
         speed: f64,
     ) -> Result<(), VoiceError> {
-        let payload = session_update_json(voice, instructions, speed);
+        self.send_session_update_with_tools(voice, instructions, speed, &[])
+    }
+
+    /// Send `session.update` configuring voice, instructions, VAD, PCM rates, and function tools.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VoiceError::S2s`] on socket failure.
+    pub fn send_session_update_with_tools(
+        &mut self,
+        voice: &str,
+        instructions: &str,
+        speed: f64,
+        tools: &[RealtimeToolDef],
+    ) -> Result<(), VoiceError> {
+        let payload = session_update_json_with_tools(voice, instructions, speed, tools);
         self.socket.send_text(&payload)
     }
 
@@ -464,6 +630,22 @@ impl XaiS2sSession {
     /// Returns [`VoiceError::S2s`] on socket failure.
     pub fn send_text_turn(&mut self, text: &str) -> Result<(), VoiceError> {
         self.socket.send_text(&text_turn_item_json(text))?;
+        self.socket.send_text(&response_create_json())
+    }
+
+    /// Return a tool execution result (`conversation.item.create` with `function_call_output`)
+    /// followed by `response.create` so the model speaks the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VoiceError::S2s`] on socket failure.
+    pub fn send_function_call_output(
+        &mut self,
+        call_id: &str,
+        output: &str,
+    ) -> Result<(), VoiceError> {
+        self.socket
+            .send_text(&function_call_output_item_json(call_id, output))?;
         self.socket.send_text(&response_create_json())
     }
 
@@ -617,17 +799,20 @@ impl S2sConnector for XaiS2sClient {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
 
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as B64;
-    use serde_json::Value;
+    use serde_json::{Value, json};
+    use softwake_tools::{ToolSpec, ToolTier};
 
     use super::{
-        S2sConnector, S2sFrame, S2sSocket, VoiceAgentEvent, XAI_S2S_MODEL_DEFAULT, XaiS2sSession,
-        append_audio_json, clamp_s2s_speed, clip_s2s_instructions, f32_to_pcm16_samples,
-        is_benign_cancel_error, parse_voice_agent_event, pcm16_le_bytes, pcm16_le_to_f32,
-        response_cancel_json, response_create_json, session_update_json, text_turn_item_json,
-        validate_xai_voice, xai_realtime_url,
+        RealtimeToolDef, S2sConnector, S2sFrame, S2sSocket, VoiceAgentEvent, XAI_S2S_MODEL_DEFAULT,
+        XaiS2sSession, append_audio_json, clamp_s2s_speed, clip_s2s_instructions,
+        f32_to_pcm16_samples, function_call_output_item_json, is_benign_cancel_error,
+        parse_voice_agent_event, pcm16_le_bytes, pcm16_le_to_f32, response_cancel_json,
+        response_create_json, session_update_json, session_update_json_with_tools,
+        text_turn_item_json, validate_xai_voice, xai_realtime_url,
     };
     use crate::VoiceError;
 
@@ -848,5 +1033,196 @@ mod tests {
         );
         assert_eq!(session.try_read_event().expect("ev3"), None);
         session.close();
+    }
+
+    #[test]
+    fn session_update_with_tools_includes_or_omits_tools_and_tool_choice() {
+        let spec = ToolSpec {
+            name: "orca_status".to_owned(),
+            description: "Check Orca status".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {}
+            }),
+            tier: ToolTier::ReadOnly,
+        };
+        let tool = RealtimeToolDef::from(&spec);
+        assert_eq!(tool.name, "orca_status");
+        assert_eq!(tool.description, "Check Orca status");
+
+        let with_tools: Value = serde_json::from_str(&session_update_json_with_tools(
+            "eve",
+            "Be concise.",
+            1.0,
+            std::slice::from_ref(&tool),
+        ))
+        .expect("json");
+        assert_eq!(with_tools["session"]["tool_choice"], "auto");
+        let tools_arr = with_tools["session"]["tools"]
+            .as_array()
+            .expect("tools array");
+        assert_eq!(tools_arr.len(), 1);
+        assert_eq!(tools_arr[0]["type"], "function");
+        assert_eq!(tools_arr[0]["name"], "orca_status");
+        assert_eq!(tools_arr[0]["description"], "Check Orca status");
+        assert_eq!(tools_arr[0]["parameters"], spec.parameters);
+
+        let without_tools: Value = serde_json::from_str(&session_update_json_with_tools(
+            "eve",
+            "Be concise.",
+            1.0,
+            &[],
+        ))
+        .expect("json");
+        assert!(without_tools["session"].get("tools").is_none());
+        assert!(without_tools["session"].get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn parses_function_call_events_from_arguments_done_and_output_item_done() {
+        let ev1 = parse_voice_agent_event(
+            r#"{"type":"response.function_call_arguments.done","call_id":"call_1","name":"clipboard_read","arguments":"{}"}"#,
+        )
+        .expect("arguments.done");
+        assert_eq!(
+            ev1,
+            VoiceAgentEvent::FunctionCall {
+                call_id: "call_1".to_owned(),
+                name: "clipboard_read".to_owned(),
+                arguments: "{}".to_owned(),
+            }
+        );
+
+        // Missing or blank call_id/name must be ignored.
+        assert_eq!(
+            parse_voice_agent_event(
+                r#"{"type":"response.function_call_arguments.done","call_id":"","name":"clipboard_read","arguments":"{}"}"#
+            )
+            .expect("empty call_id"),
+            VoiceAgentEvent::Ignored
+        );
+        assert_eq!(
+            parse_voice_agent_event(
+                r#"{"type":"response.function_call_arguments.done","call_id":"call_1","name":" ","arguments":"{}"}"#
+            )
+            .expect("empty name"),
+            VoiceAgentEvent::Ignored
+        );
+
+        // Defensive fallback on response.output_item.done.
+        let ev2 = parse_voice_agent_event(
+            r#"{"type":"response.output_item.done","item":{"type":"function_call","status":"completed","call_id":"call_2","name":"capture_screen","arguments":"{\"question\":\"what error?\"}"}}"#,
+        )
+        .expect("output_item.done");
+        assert_eq!(
+            ev2,
+            VoiceAgentEvent::FunctionCall {
+                call_id: "call_2".to_owned(),
+                name: "capture_screen".to_owned(),
+                arguments: r#"{"question":"what error?"}"#.to_owned(),
+            }
+        );
+
+        // Non-completed or non-function_call output items are ignored.
+        assert_eq!(
+            parse_voice_agent_event(
+                r#"{"type":"response.output_item.done","item":{"type":"function_call","status":"in_progress","call_id":"call_2","name":"capture_screen","arguments":"{}"}}"#
+            )
+            .expect("in_progress"),
+            VoiceAgentEvent::Ignored
+        );
+        assert_eq!(
+            parse_voice_agent_event(
+                r#"{"type":"response.output_item.done","item":{"type":"message","status":"completed","role":"assistant"}}"#
+            )
+            .expect("message item"),
+            VoiceAgentEvent::Ignored
+        );
+    }
+
+    #[test]
+    fn send_function_call_output_emits_item_create_then_response_create() {
+        struct RecordingSocket {
+            sent: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl S2sSocket for RecordingSocket {
+            fn send_text(&mut self, payload: &str) -> Result<(), VoiceError> {
+                self.sent.lock().expect("lock").push(payload.to_owned());
+                Ok(())
+            }
+
+            fn try_read_frame(&mut self) -> Result<Option<S2sFrame>, VoiceError> {
+                Ok(None)
+            }
+
+            fn close(self: Box<Self>) {}
+        }
+
+        struct RecordingConnector {
+            sent: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl S2sConnector for RecordingConnector {
+            fn connect(
+                &self,
+                _api_base: &str,
+                _bearer: &str,
+                _model: &str,
+            ) -> Result<Box<dyn S2sSocket>, VoiceError> {
+                Ok(Box::new(RecordingSocket {
+                    sent: Arc::clone(&self.sent),
+                }))
+            }
+        }
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let connector = RecordingConnector {
+            sent: Arc::clone(&sent),
+        };
+        let tools = vec![RealtimeToolDef {
+            name: "orca_status".to_owned(),
+            description: "Status".to_owned(),
+            parameters: json!({"type": "object"}),
+        }];
+
+        let mut session = XaiS2sSession::connect_and_init_with_tools(
+            &connector,
+            "https://api.x.ai/v1",
+            "tok",
+            XAI_S2S_MODEL_DEFAULT,
+            "eve",
+            "Be brief.",
+            1.0,
+            &tools,
+        )
+        .expect("init with tools");
+
+        session
+            .send_function_call_output("call_99", r#"{"ok":true,"summary":"all green"}"#)
+            .expect("send function call output");
+
+        let frames = sent.lock().expect("lock");
+        assert_eq!(frames.len(), 3);
+
+        let init: Value = serde_json::from_str(&frames[0]).expect("init json");
+        assert_eq!(init["type"], "session.update");
+        assert_eq!(init["session"]["tool_choice"], "auto");
+
+        let output_frame: Value = serde_json::from_str(&frames[1]).expect("output json");
+        assert_eq!(
+            frames[1],
+            function_call_output_item_json("call_99", r#"{"ok":true,"summary":"all green"}"#)
+        );
+        assert_eq!(output_frame["type"], "conversation.item.create");
+        assert_eq!(output_frame["item"]["type"], "function_call_output");
+        assert_eq!(output_frame["item"]["call_id"], "call_99");
+        assert_eq!(
+            output_frame["item"]["output"],
+            r#"{"ok":true,"summary":"all green"}"#
+        );
+
+        let create_frame: Value = serde_json::from_str(&frames[2]).expect("create json");
+        assert_eq!(create_frame["type"], "response.create");
     }
 }

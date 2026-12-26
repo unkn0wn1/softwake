@@ -1,13 +1,25 @@
 //! Modular [`LocalConversationEngine`] wiring `SttEngine -> LlmBackend ->
 //! SentenceChunker -> TtsEngine -> AudioSink`, plus CI-safe [`MockConversationEngine`].
 
-use crate::llm::{ChatMessage, LlmBackend};
+use std::fmt;
+
+use crate::llm::{ChatMessage, LlmBackend, LlmStepOutput, ToolDefinition};
 use crate::sentence::{SentenceChunker, SentenceChunkerConfig};
 use crate::stt::SttEngine;
+pub use crate::traits::ToolTurnDispatcher;
 use crate::traits::{
     AudioSink, CancelToken, ConversationEngine, TurnEvent, TurnOutcome, VoiceError,
 };
 use crate::tts::TtsEngine;
+
+/// Default maximum number of tool-calling steps per turn in [`LocalConversationEngine`].
+pub const DEFAULT_MAX_TOOL_STEPS: usize = 4;
+
+/// Minimum allowed `max_tool_steps` value.
+pub const MIN_TOOL_STEPS: usize = 1;
+
+/// Maximum allowed `max_tool_steps` value.
+pub const MAX_TOOL_STEPS: usize = 8;
 
 /// Configuration for [`LocalConversationEngine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,13 +44,34 @@ impl Default for ConversationEngineConfig {
 /// Streams LLM deltas through [`SentenceChunker`] directly into [`TtsEngine`]
 /// and tags every synthesized 16 kHz PCM slice with the active [`AudioSink`]
 /// playback generation so barge-in or `Sleep` drops in-flight audio immediately.
-#[derive(Debug)]
 pub struct LocalConversationEngine<S, L, T> {
     stt: S,
     llm: L,
     tts: T,
     history: Vec<ChatMessage>,
     config: ConversationEngineConfig,
+    tool_dispatcher: Option<Box<dyn ToolTurnDispatcher>>,
+    max_tool_steps: usize,
+}
+
+impl<S, L, T> fmt::Debug for LocalConversationEngine<S, L, T>
+where
+    S: fmt::Debug,
+    L: fmt::Debug,
+    T: fmt::Debug,
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LocalConversationEngine")
+            .field("stt", &self.stt)
+            .field("llm", &self.llm)
+            .field("tts", &self.tts)
+            .field("history", &self.history)
+            .field("config", &self.config)
+            .field("has_tool_dispatcher", &self.tool_dispatcher.is_some())
+            .field("max_tool_steps", &self.max_tool_steps)
+            .finish()
+    }
 }
 
 impl<S, L, T> LocalConversationEngine<S, L, T>
@@ -62,7 +95,34 @@ where
             tts,
             history: Vec::new(),
             config,
+            tool_dispatcher: None,
+            max_tool_steps: DEFAULT_MAX_TOOL_STEPS,
         }
+    }
+
+    /// Attach a [`ToolTurnDispatcher`] enabling multi-step local tool calling.
+    #[must_use]
+    pub fn with_tool_dispatcher(mut self, dispatcher: Box<dyn ToolTurnDispatcher>) -> Self {
+        self.tool_dispatcher = Some(dispatcher);
+        self
+    }
+
+    /// Replace or clear the active [`ToolTurnDispatcher`].
+    pub fn set_tool_dispatcher(&mut self, dispatcher: Option<Box<dyn ToolTurnDispatcher>>) {
+        self.tool_dispatcher = dispatcher;
+    }
+
+    /// Override the maximum number of tool-calling steps per turn (clamped to `1..=8`, default `4`).
+    #[must_use]
+    pub fn with_max_tool_steps(mut self, max_tool_steps: usize) -> Self {
+        self.max_tool_steps = max_tool_steps.clamp(MIN_TOOL_STEPS, MAX_TOOL_STEPS);
+        self
+    }
+
+    /// Configured maximum number of tool-calling steps per turn (`1..=8`).
+    #[must_use]
+    pub const fn max_tool_steps(&self) -> usize {
+        self.max_tool_steps
     }
 
     /// Rolling conversation history (excluding the dynamic system prompt).
@@ -115,6 +175,148 @@ where
     }
 }
 
+enum StepRunOutcome {
+    Completed {
+        output: LlmStepOutput,
+        chunker: SentenceChunker,
+    },
+    Cancelled,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_streaming_step<L: LlmBackend, T: TtsEngine>(
+    llm: &mut L,
+    tts: &mut T,
+    chunker_cfg: SentenceChunkerConfig,
+    messages: &[ChatMessage],
+    tools: &[ToolDefinition],
+    use_tools_api: bool,
+    generation: u64,
+    speaking_started: &mut bool,
+    cancel: &CancelToken,
+    audio_out: &mut dyn AudioSink,
+    on_event: &mut dyn FnMut(TurnEvent),
+) -> Result<StepRunOutcome, VoiceError> {
+    if cancel.is_cancelled() || audio_out.current_generation() != generation {
+        return Ok(StepRunOutcome::Cancelled);
+    }
+
+    let mut chunker = SentenceChunker::new(chunker_cfg);
+    let mut aborted_cancelled = false;
+    let mut pipeline_error: Option<VoiceError> = None;
+
+    let mut handle_delta = |delta: &str| {
+        if aborted_cancelled || pipeline_error.is_some() {
+            return;
+        }
+        if cancel.is_cancelled() || audio_out.current_generation() != generation {
+            aborted_cancelled = true;
+            cancel.cancel();
+            return;
+        }
+
+        on_event(TurnEvent::AssistantDelta(delta.to_owned()));
+
+        for sentence in chunker.push_delta(delta) {
+            if cancel.is_cancelled() || audio_out.current_generation() != generation {
+                aborted_cancelled = true;
+                cancel.cancel();
+                break;
+            }
+
+            let synth = tts.synthesize_16khz(&sentence, cancel, &mut |pcm_chunk| {
+                cancel.check()?;
+                if audio_out.current_generation() != generation {
+                    return Err(VoiceError::Cancelled);
+                }
+                if !pcm_chunk.is_empty() {
+                    if !*speaking_started {
+                        *speaking_started = true;
+                        on_event(TurnEvent::SpeakingStarted);
+                    }
+                    audio_out.push_pcm_16khz(pcm_chunk, generation)?;
+                }
+                Ok(())
+            });
+
+            match synth {
+                Ok(()) => {}
+                Err(VoiceError::Cancelled) => {
+                    aborted_cancelled = true;
+                    cancel.cancel();
+                    break;
+                }
+                Err(err) => {
+                    pipeline_error = Some(err);
+                    cancel.cancel();
+                    break;
+                }
+            }
+        }
+    };
+
+    let llm_result = if use_tools_api {
+        llm.stream_chat_with_tools(messages, tools, cancel, &mut handle_delta)
+    } else {
+        llm.stream_chat(messages, cancel, &mut handle_delta)
+            .map(|content| LlmStepOutput {
+                content,
+                tool_calls: Vec::new(),
+            })
+    };
+
+    if let Some(err) = pipeline_error {
+        return Err(err);
+    }
+
+    let output = match llm_result {
+        Ok(out) => out,
+        Err(VoiceError::Cancelled) => return Ok(StepRunOutcome::Cancelled),
+        Err(err) => return Err(err),
+    };
+
+    if aborted_cancelled || cancel.is_cancelled() || audio_out.current_generation() != generation {
+        return Ok(StepRunOutcome::Cancelled);
+    }
+
+    Ok(StepRunOutcome::Completed { output, chunker })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_chunker_to_tts<T: TtsEngine>(
+    tts: &mut T,
+    chunker: &mut SentenceChunker,
+    generation: u64,
+    speaking_started: &mut bool,
+    cancel: &CancelToken,
+    audio_out: &mut dyn AudioSink,
+    on_event: &mut dyn FnMut(TurnEvent),
+) -> Result<bool, VoiceError> {
+    if let Some(remainder) = chunker.flush_remainder() {
+        let synth = tts.synthesize_16khz(&remainder, cancel, &mut |pcm_chunk| {
+            cancel.check()?;
+            if audio_out.current_generation() != generation {
+                return Err(VoiceError::Cancelled);
+            }
+            if !pcm_chunk.is_empty() {
+                if !*speaking_started {
+                    *speaking_started = true;
+                    on_event(TurnEvent::SpeakingStarted);
+                }
+                audio_out.push_pcm_16khz(pcm_chunk, generation)?;
+            }
+            Ok(())
+        });
+        match synth {
+            Ok(()) => {}
+            Err(VoiceError::Cancelled) => return Ok(false),
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(!(cancel.is_cancelled() || audio_out.current_generation() != generation))
+}
+
 #[allow(clippy::too_many_lines)]
 impl<S, L, T> ConversationEngine for LocalConversationEngine<S, L, T>
 where
@@ -156,127 +358,206 @@ where
 
         on_event(TurnEvent::Transcript(transcript.clone()));
 
-        // Stage 2 + 3: Streaming LLM -> SentenceChunker -> Streaming TTS -> AudioSink.
-        let messages = self.build_messages(system_prompt, &transcript);
+        // Stage 2 + 3: Streaming LLM (with optional multi-step tool loop) -> SentenceChunker -> TTS -> AudioSink.
+        let mut working_messages = self.build_messages(system_prompt, &transcript);
         let generation = audio_out.current_generation();
-        let mut chunker = SentenceChunker::new(self.config.chunker);
         let mut speaking_started = false;
-        let mut aborted_cancelled = false;
-        let mut pipeline_error: Option<VoiceError> = None;
+        let tool_defs: Vec<ToolDefinition> = self
+            .tool_dispatcher
+            .as_ref()
+            .map(|d| d.tool_definitions())
+            .unwrap_or_default();
 
-        let tts = &mut self.tts;
-        let llm_result = self.llm.stream_chat(&messages, cancel, &mut |delta| {
-            if aborted_cancelled || pipeline_error.is_some() {
-                return;
-            }
-            if cancel.is_cancelled() || audio_out.current_generation() != generation {
-                aborted_cancelled = true;
-                cancel.cancel();
-                return;
-            }
+        // Fast path: identical single-pass stream_chat when no tools are configured.
+        if self.tool_dispatcher.is_none() || tool_defs.is_empty() {
+            let StepRunOutcome::Completed {
+                output,
+                mut chunker,
+            } = run_streaming_step(
+                &mut self.llm,
+                &mut self.tts,
+                self.config.chunker,
+                &working_messages,
+                &[],
+                false,
+                generation,
+                &mut speaking_started,
+                cancel,
+                audio_out,
+                on_event,
+            )?
+            else {
+                on_event(TurnEvent::TurnCancelled);
+                return Ok(TurnOutcome::Cancelled);
+            };
 
-            on_event(TurnEvent::AssistantDelta(delta.to_owned()));
-
-            for sentence in chunker.push_delta(delta) {
-                if cancel.is_cancelled() || audio_out.current_generation() != generation {
-                    aborted_cancelled = true;
-                    cancel.cancel();
-                    break;
-                }
-
-                let synth = tts.synthesize_16khz(&sentence, cancel, &mut |pcm_chunk| {
-                    cancel.check()?;
-                    if audio_out.current_generation() != generation {
-                        return Err(VoiceError::Cancelled);
-                    }
-                    if !pcm_chunk.is_empty() {
-                        if !speaking_started {
-                            speaking_started = true;
-                            on_event(TurnEvent::SpeakingStarted);
-                        }
-                        audio_out.push_pcm_16khz(pcm_chunk, generation)?;
-                    }
-                    Ok(())
-                });
-
-                match synth {
-                    Ok(()) => {}
-                    Err(VoiceError::Cancelled) => {
-                        aborted_cancelled = true;
-                        cancel.cancel();
-                        break;
-                    }
-                    Err(err) => {
-                        pipeline_error = Some(err);
-                        cancel.cancel();
-                        break;
-                    }
-                }
-            }
-        });
-
-        if let Some(err) = pipeline_error {
-            return Err(err);
-        }
-
-        let full_reply = match llm_result {
-            Ok(reply) => reply,
-            Err(VoiceError::Cancelled) => {
+            if !flush_chunker_to_tts(
+                &mut self.tts,
+                &mut chunker,
+                generation,
+                &mut speaking_started,
+                cancel,
+                audio_out,
+                on_event,
+            )? {
                 on_event(TurnEvent::TurnCancelled);
                 return Ok(TurnOutcome::Cancelled);
             }
-            Err(err) => return Err(err),
-        };
 
-        if aborted_cancelled
-            || cancel.is_cancelled()
-            || audio_out.current_generation() != generation
-        {
-            on_event(TurnEvent::TurnCancelled);
-            return Ok(TurnOutcome::Cancelled);
+            let full_reply = output.content;
+            self.record_turn(transcript.clone(), full_reply.clone());
+            on_event(TurnEvent::TurnCompleted {
+                full_reply: full_reply.clone(),
+            });
+            return Ok(TurnOutcome::Completed {
+                transcript,
+                reply: full_reply,
+            });
         }
 
-        // Flush any trailing non-terminated text from the sentence chunker into TTS.
-        if let Some(remainder) = chunker.flush_remainder() {
-            let synth = self
-                .tts
-                .synthesize_16khz(&remainder, cancel, &mut |pcm_chunk| {
-                    cancel.check()?;
-                    if audio_out.current_generation() != generation {
-                        return Err(VoiceError::Cancelled);
-                    }
-                    if !pcm_chunk.is_empty() {
-                        if !speaking_started {
-                            speaking_started = true;
-                            on_event(TurnEvent::SpeakingStarted);
-                        }
-                        audio_out.push_pcm_16khz(pcm_chunk, generation)?;
-                    }
-                    Ok(())
-                });
-            match synth {
-                Ok(()) => {}
-                Err(VoiceError::Cancelled) => {
+        // Tool-enabled multi-step loop.
+        let max_steps = self.max_tool_steps.clamp(MIN_TOOL_STEPS, MAX_TOOL_STEPS);
+        for step in 0..max_steps {
+            let StepRunOutcome::Completed {
+                output,
+                mut chunker,
+            } = run_streaming_step(
+                &mut self.llm,
+                &mut self.tts,
+                self.config.chunker,
+                &working_messages,
+                &tool_defs,
+                true,
+                generation,
+                &mut speaking_started,
+                cancel,
+                audio_out,
+                on_event,
+            )?
+            else {
+                on_event(TurnEvent::TurnCancelled);
+                return Ok(TurnOutcome::Cancelled);
+            };
+
+            if output.tool_calls.is_empty() {
+                if !flush_chunker_to_tts(
+                    &mut self.tts,
+                    &mut chunker,
+                    generation,
+                    &mut speaking_started,
+                    cancel,
+                    audio_out,
+                    on_event,
+                )? {
                     on_event(TurnEvent::TurnCancelled);
                     return Ok(TurnOutcome::Cancelled);
                 }
-                Err(err) => return Err(err),
+
+                let full_reply = output.content;
+                self.record_turn(transcript.clone(), full_reply.clone());
+                on_event(TurnEvent::TurnCompleted {
+                    full_reply: full_reply.clone(),
+                });
+                return Ok(TurnOutcome::Completed {
+                    transcript,
+                    reply: full_reply,
+                });
+            }
+
+            working_messages.push(ChatMessage::assistant_tool_calls(
+                output.content,
+                &output.tool_calls,
+            ));
+
+            for call in output.tool_calls {
+                if cancel.is_cancelled() || audio_out.current_generation() != generation {
+                    on_event(TurnEvent::TurnCancelled);
+                    return Ok(TurnOutcome::Cancelled);
+                }
+
+                on_event(TurnEvent::ToolCallStarted {
+                    call_id: call.id.clone(),
+                    name: call.name.clone(),
+                });
+
+                let tool_output = match self.tool_dispatcher.as_deref() {
+                    Some(dispatcher) => {
+                        dispatcher.execute_tool(&call.id, &call.name, &call.arguments, cancel)
+                    }
+                    None => softwake_tools::ToolOutput::failure(
+                        "tool dispatcher unavailable",
+                        "Tool dispatcher unavailable",
+                    ),
+                };
+
+                if cancel.is_cancelled() || audio_out.current_generation() != generation {
+                    on_event(TurnEvent::TurnCancelled);
+                    return Ok(TurnOutcome::Cancelled);
+                }
+
+                on_event(TurnEvent::ToolCallFinished {
+                    call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    ok: tool_output.ok,
+                    summary: tool_output.summary.clone(),
+                });
+
+                working_messages.push(ChatMessage::tool_result(
+                    call.id,
+                    call.name,
+                    tool_output.content,
+                ));
+            }
+
+            if step + 1 == max_steps {
+                let StepRunOutcome::Completed {
+                    output: synth_output,
+                    mut chunker,
+                } = run_streaming_step(
+                    &mut self.llm,
+                    &mut self.tts,
+                    self.config.chunker,
+                    &working_messages,
+                    &[],
+                    true,
+                    generation,
+                    &mut speaking_started,
+                    cancel,
+                    audio_out,
+                    on_event,
+                )?
+                else {
+                    on_event(TurnEvent::TurnCancelled);
+                    return Ok(TurnOutcome::Cancelled);
+                };
+
+                if !flush_chunker_to_tts(
+                    &mut self.tts,
+                    &mut chunker,
+                    generation,
+                    &mut speaking_started,
+                    cancel,
+                    audio_out,
+                    on_event,
+                )? {
+                    on_event(TurnEvent::TurnCancelled);
+                    return Ok(TurnOutcome::Cancelled);
+                }
+
+                let full_reply = synth_output.content;
+                self.record_turn(transcript.clone(), full_reply.clone());
+                on_event(TurnEvent::TurnCompleted {
+                    full_reply: full_reply.clone(),
+                });
+                return Ok(TurnOutcome::Completed {
+                    transcript,
+                    reply: full_reply,
+                });
             }
         }
 
-        if cancel.is_cancelled() || audio_out.current_generation() != generation {
-            on_event(TurnEvent::TurnCancelled);
-            return Ok(TurnOutcome::Cancelled);
-        }
-
-        self.record_turn(transcript.clone(), full_reply.clone());
-        on_event(TurnEvent::TurnCompleted {
-            full_reply: full_reply.clone(),
-        });
-        Ok(TurnOutcome::Completed {
-            transcript,
-            reply: full_reply,
-        })
+        on_event(TurnEvent::TurnCancelled);
+        Ok(TurnOutcome::Cancelled)
     }
 
     fn reset_history(&mut self) {
@@ -371,8 +652,16 @@ impl ConversationEngine for MockConversationEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConversationEngineConfig, LocalConversationEngine, MockConversationEngine};
-    use crate::llm::{ChatRole, MockLlm};
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::json;
+    use softwake_tools::ToolOutput;
+
+    use super::{
+        ConversationEngineConfig, LocalConversationEngine, MockConversationEngine,
+        ToolTurnDispatcher,
+    };
+    use crate::llm::{ChatRole, MockLlm, MockLlmStep, ToolCall, ToolDefinition};
     use crate::stt::MockStt;
     use crate::traits::{
         AudioSink, CancelToken, ConversationEngine, MockAudioSink, TurnEvent, TurnOutcome,
@@ -575,5 +864,245 @@ mod tests {
         engine.shutdown();
         assert_eq!(engine.shutdown_count(), 1);
         assert_eq!(sink.current_generation(), 0);
+    }
+
+    struct MockToolDispatcher {
+        defs: Vec<ToolDefinition>,
+        calls: Arc<Mutex<Vec<(String, String, String)>>>,
+        cancel_after_first: bool,
+    }
+
+    impl ToolTurnDispatcher for MockToolDispatcher {
+        fn tool_definitions(&self) -> Vec<ToolDefinition> {
+            self.defs.clone()
+        }
+
+        fn execute_tool(
+            &self,
+            call_id: &str,
+            name: &str,
+            arguments: &str,
+            cancel: &CancelToken,
+        ) -> ToolOutput {
+            let mut calls = self.calls.lock().expect("lock");
+            calls.push((call_id.to_owned(), name.to_owned(), arguments.to_owned()));
+            if self.cancel_after_first {
+                cancel.cancel();
+            }
+            ToolOutput::success(
+                format!(r#"{{"tool":"{name}","status":"ok"}}"#),
+                format!("{name} succeeded"),
+            )
+        }
+    }
+
+    fn sample_tool_defs() -> Vec<ToolDefinition> {
+        vec![ToolDefinition {
+            name: "orca_status".to_owned(),
+            description: "Inspect Orca status".to_owned(),
+            parameters: json!({"type": "object", "properties": {}}),
+        }]
+    }
+
+    #[test]
+    fn tool_loop_executes_tool_speaks_final_answer_and_keeps_history_compact() {
+        let stt = MockStt::with_fixed("Check Orca status");
+        let llm = MockLlm::from_steps(vec![
+            MockLlmStep::tool_calls(
+                Vec::<String>::new(),
+                vec![ToolCall {
+                    id: "call_1".to_owned(),
+                    name: "orca_status".to_owned(),
+                    arguments: "{}".to_owned(),
+                }],
+            ),
+            MockLlmStep::text(["Orca is healthy and all workers are green."]),
+        ]);
+        let tts = MockTts::new(2, 160);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let dispatcher = MockToolDispatcher {
+            defs: sample_tool_defs(),
+            calls: Arc::clone(&calls),
+            cancel_after_first: false,
+        };
+        let mut engine =
+            LocalConversationEngine::new(stt, llm, tts).with_tool_dispatcher(Box::new(dispatcher));
+
+        let cancel = CancelToken::new();
+        let mut sink = MockAudioSink::new();
+        let mut events = Vec::new();
+
+        let outcome = engine
+            .run_turn(
+                &[0.1; 800],
+                "You are Softwake.",
+                &cancel,
+                &mut sink,
+                &mut |e| {
+                    events.push(e);
+                },
+            )
+            .expect("tool turn succeeds");
+
+        assert_eq!(
+            outcome,
+            TurnOutcome::Completed {
+                transcript: "Check Orca status".to_owned(),
+                reply: "Orca is healthy and all workers are green.".to_owned(),
+            }
+        );
+
+        let executed = calls.lock().expect("lock");
+        assert_eq!(
+            *executed,
+            vec![(
+                "call_1".to_owned(),
+                "orca_status".to_owned(),
+                "{}".to_owned()
+            )]
+        );
+        drop(executed);
+
+        assert!(events.contains(&TurnEvent::ToolCallStarted {
+            call_id: "call_1".to_owned(),
+            name: "orca_status".to_owned(),
+        }));
+        assert!(events.contains(&TurnEvent::ToolCallFinished {
+            call_id: "call_1".to_owned(),
+            name: "orca_status".to_owned(),
+            ok: true,
+            summary: "orca_status succeeded".to_owned(),
+        }));
+        assert_eq!(
+            engine.tts().spoken(),
+            &["Orca is healthy and all workers are green.".to_owned()]
+        );
+        assert_eq!(sink.total_samples(), 2 * 160);
+
+        // Rolling history must contain ONLY (user, assistant), never tool JSON payloads.
+        assert_eq!(engine.history().len(), 2);
+        assert_eq!(engine.history()[0].role, ChatRole::User);
+        assert_eq!(engine.history()[0].content, "Check Orca status");
+        assert_eq!(engine.history()[1].role, ChatRole::Assistant);
+        assert_eq!(
+            engine.history()[1].content,
+            "Orca is healthy and all workers are green."
+        );
+        assert!(engine.history()[1].tool_calls.is_none());
+
+        // Step 2 received the assistant tool_calls message + tool result message.
+        let step2_msgs = &engine.llm().recorded_requests()[1];
+        assert_eq!(step2_msgs.len(), 4);
+        assert_eq!(step2_msgs[2].role, ChatRole::Assistant);
+        assert!(step2_msgs[2].tool_calls.is_some());
+        assert_eq!(step2_msgs[3].role, ChatRole::Tool);
+        assert_eq!(step2_msgs[3].tool_call_id.as_deref(), Some("call_1"));
+    }
+
+    #[test]
+    fn tool_loop_cancellation_stops_before_subsequent_tools() {
+        let stt = MockStt::with_fixed("Run two tools");
+        let llm = MockLlm::from_steps(vec![MockLlmStep::tool_calls(
+            Vec::<String>::new(),
+            vec![
+                ToolCall {
+                    id: "call_a".to_owned(),
+                    name: "orca_status".to_owned(),
+                    arguments: "{}".to_owned(),
+                },
+                ToolCall {
+                    id: "call_b".to_owned(),
+                    name: "orca_status".to_owned(),
+                    arguments: "{}".to_owned(),
+                },
+            ],
+        )]);
+        let tts = MockTts::new(1, 160);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let dispatcher = MockToolDispatcher {
+            defs: sample_tool_defs(),
+            calls: Arc::clone(&calls),
+            cancel_after_first: true,
+        };
+        let mut engine =
+            LocalConversationEngine::new(stt, llm, tts).with_tool_dispatcher(Box::new(dispatcher));
+
+        let cancel = CancelToken::new();
+        let mut sink = MockAudioSink::new();
+        let mut events = Vec::new();
+
+        let outcome = engine
+            .run_turn(&[0.1; 800], "sys", &cancel, &mut sink, &mut |e| {
+                events.push(e);
+            })
+            .expect("cancelled tool loop returns Ok(Cancelled)");
+
+        assert_eq!(outcome, TurnOutcome::Cancelled);
+        assert_eq!(events.last(), Some(&TurnEvent::TurnCancelled));
+        // Second tool must NEVER run after cancellation.
+        assert_eq!(calls.lock().expect("lock").len(), 1);
+        assert_eq!(calls.lock().expect("lock")[0].0, "call_a");
+        assert_eq!(engine.history(), []);
+        assert_eq!(sink.total_samples(), 0);
+    }
+
+    #[test]
+    fn tool_loop_max_steps_triggers_final_synthesis_pass_without_tools() {
+        let stt = MockStt::with_fixed("Keep checking");
+        let llm = MockLlm::from_steps(vec![
+            MockLlmStep::tool_calls(
+                Vec::<String>::new(),
+                vec![ToolCall {
+                    id: "call_1".to_owned(),
+                    name: "orca_status".to_owned(),
+                    arguments: "{}".to_owned(),
+                }],
+            ),
+            MockLlmStep::tool_calls(
+                Vec::<String>::new(),
+                vec![ToolCall {
+                    id: "call_2".to_owned(),
+                    name: "orca_status".to_owned(),
+                    arguments: "{}".to_owned(),
+                }],
+            ),
+            MockLlmStep::text(["Synthesized concise answer after tool limit."]),
+        ]);
+        let tts = MockTts::new(1, 160);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let dispatcher = MockToolDispatcher {
+            defs: sample_tool_defs(),
+            calls: Arc::clone(&calls),
+            cancel_after_first: false,
+        };
+        let mut engine = LocalConversationEngine::new(stt, llm, tts)
+            .with_tool_dispatcher(Box::new(dispatcher))
+            .with_max_tool_steps(2);
+
+        let cancel = CancelToken::new();
+        let mut sink = MockAudioSink::new();
+
+        let outcome = engine
+            .run_turn(&[0.1; 800], "sys", &cancel, &mut sink, &mut |_| {})
+            .expect("synthesis pass succeeds");
+
+        assert_eq!(
+            outcome,
+            TurnOutcome::Completed {
+                transcript: "Keep checking".to_owned(),
+                reply: "Synthesized concise answer after tool limit.".to_owned(),
+            }
+        );
+        assert_eq!(calls.lock().expect("lock").len(), 2);
+        // 2 tool-calling steps (with tools) + 1 final synthesis step (tools = &[]).
+        assert_eq!(engine.llm().recorded_tools().len(), 3);
+        assert_eq!(engine.llm().recorded_tools()[0].len(), 1);
+        assert_eq!(engine.llm().recorded_tools()[1].len(), 1);
+        assert_eq!(engine.llm().recorded_tools()[2], []);
+        assert_eq!(
+            engine.tts().spoken(),
+            &["Synthesized concise answer after tool limit.".to_owned()]
+        );
+        assert_eq!(engine.history().len(), 2);
     }
 }

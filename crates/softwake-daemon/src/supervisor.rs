@@ -1475,6 +1475,16 @@ impl SupervisorActor {
             TurnEvent::AssistantDelta(text) => {
                 self.broadcast(&DaemonEvent::AssistantDelta { text });
             }
+            TurnEvent::ToolCallStarted { name, .. } => {
+                self.last_detail = Some(format!("running tool: {name}"));
+            }
+            TurnEvent::ToolCallFinished { name, ok, .. } => {
+                self.last_detail = Some(if ok {
+                    format!("tool finished: {name}")
+                } else {
+                    format!("tool failed: {name}")
+                });
+            }
             TurnEvent::SpeakingStarted => {
                 self.last_detail = Some("speaking".to_owned());
                 self.set_turn_phase(TurnPhase::Speaking);

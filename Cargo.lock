@@ -3608,6 +3608,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sherpa-onnx",
+ "softwake-tools",
  "thiserror 2.0.19",
  "tracing",
  "tungstenite",

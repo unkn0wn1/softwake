@@ -9,7 +9,7 @@ description = "Modular local awake conversation engine (Smart Turn, Moonshine/Pa
 [features]
 default = []
 # Optional TLS support when pointing LocalLlmClient at a custom HTTPS endpoint.
-https = ["ureq/tls"]
+https = ["ureq/tls", "softwake-tools/https"]
 # Swappable xAI OAuth + grok-voice-latest realtime WebSocket S2S backend.
 xai-s2s = ["https", "dep:tungstenite"]
 # Links sherpa-onnx for local Moonshine/Parakeet STT and Kokoro-82M TTS.
@@ -22,6 +22,7 @@ smart-turn = ["dep:ort"]
 base64 = "0.22"
 serde.workspace = true
 serde_json.workspace = true
+softwake-tools.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tungstenite = { version = "0.24", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"], optional = true }

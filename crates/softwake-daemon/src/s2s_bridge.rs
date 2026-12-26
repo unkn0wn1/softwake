@@ -461,6 +461,14 @@ fn run_s2s_thread(
                         emit(S2sBridgeEvent::Error(message));
                     }
                 }
+                VoiceAgentEvent::FunctionCall { call_id, name, .. } => {
+                    tracing::debug!(
+                        session_id,
+                        %call_id,
+                        %name,
+                        "received xAI S2S function call event (handled when tool dispatcher is wired)"
+                    );
+                }
                 VoiceAgentEvent::OutputAudioDone | VoiceAgentEvent::Ignored => {}
             },
             Ok(None) => {}
