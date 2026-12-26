@@ -14,6 +14,7 @@ use softwake_audio::{
 };
 use softwake_ipc::SetupStatus;
 use softwake_soul::SoulDir;
+use softwake_tools::{ToolBackendsDiagnostic, probe_tool_backends};
 use softwake_voice::{
     ORT_REQUIRED_VERSION, XaiAuthStatus, current_xai_auth_status, discover_ort_dylib,
     managed_ort_dylib_path, xai_auth_path,
@@ -80,6 +81,8 @@ pub struct DoctorReport {
     pub xai_auth: XaiAuthStatus,
     /// Path where `xai-auth.json` is stored.
     pub xai_auth_path: PathBuf,
+    /// Resolved tool backends for `media_control` and `capture_screen`.
+    pub tool_backends: ToolBackendsDiagnostic,
 }
 
 /// Execute all `softwaked doctor` diagnostics.
@@ -137,6 +140,7 @@ pub fn run_doctor(options: &DoctorOptions) -> DoctorReport {
         gguf_hint_path,
         xai_auth: current_xai_auth_status(),
         xai_auth_path: xai_auth_path(),
+        tool_backends: probe_tool_backends(),
     }
 }
 
@@ -315,6 +319,56 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
         }
     }
 
+    let _ = writeln!(out, "\n[Tool Backends (media_control & capture_screen)]");
+    let tb = &report.tool_backends;
+    if report.os == "linux" {
+        let _ = writeln!(
+            out,
+            "  INFO  Session: wayland={} x11={} desktop={} dbus={}",
+            tb.wayland_display.as_deref().unwrap_or("none"),
+            tb.x11_display.as_deref().unwrap_or("none"),
+            tb.desktop.as_deref().unwrap_or("unknown"),
+            if tb.dbus_available {
+                "available"
+            } else {
+                "unavailable"
+            }
+        );
+    }
+    for probe in &tb.media_backends {
+        match &probe.path {
+            Some(path) => {
+                let _ = writeln!(
+                    out,
+                    "  OK    [media]   {} -> {}",
+                    probe.label,
+                    path.display()
+                );
+            }
+            None => {
+                let _ = writeln!(out, "  MISS  [media]   {} (not found)", probe.label);
+            }
+        }
+    }
+    for probe in &tb.capture_backends {
+        match &probe.path {
+            Some(path) => {
+                let _ = writeln!(
+                    out,
+                    "  OK    [screen]  {} -> {}",
+                    probe.label,
+                    path.display()
+                );
+            }
+            None => {
+                let _ = writeln!(out, "  MISS  [screen]  {} (not found)", probe.label);
+            }
+        }
+    }
+    for warning in &tb.warnings {
+        let _ = writeln!(out, "  WARN  {warning}");
+    }
+
     let _ = writeln!(out, "\n[Intel Arc / Consumer Vulkan Quickstart]");
     let _ = writeln!(
         out,
@@ -449,6 +503,7 @@ mod tests {
         assert!(text.contains("WebRTC AEC3"));
         assert!(text.contains("[ONNX Runtime (Smart Turn)]"));
         assert!(text.contains("[xAI OAuth / S2S]"));
+        assert!(text.contains("[Tool Backends (media_control & capture_screen)]"));
         assert!(text.contains("--parallel 1 --flash-attn auto"));
         assert!(text.contains("llama-server --list-devices"));
         assert!(text.contains("--device Vulkan0"));

@@ -4,12 +4,14 @@
 //! Enforces strict URL scheme/character validation and an explicit `allowed_apps`
 //! allowlist, spawning all OS commands directly without any shell wrapper.
 
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::bin_resolve::{apply_linux_session_env, resolve_binary};
 use crate::policy::{ToolError, ToolOutput, ToolSpec, ToolTier, sanitize_preview};
 use crate::registry::{ExecutionContext, ToolHandler, ToolRegistry};
 
@@ -190,10 +192,52 @@ pub trait LauncherBackend: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsLauncher;
 
+/// Outcome of executing a media or launcher OS utility.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MediaCmdOutcome {
+    Success,
+    NotFound,
+    NonZero { code: i32, stderr: String },
+    SpawnError(String),
+}
+
+/// Format an actionable error message for a failed media control command.
+///
+/// Clearly distinguishes a truly absent binary (`NotFound`) from `playerctl`'s
+/// `"No players found"` runtime exit and generic non-zero exits.
+#[must_use]
+pub(crate) fn format_media_cmd_error(program: &str, outcome: &MediaCmdOutcome) -> String {
+    match outcome {
+        MediaCmdOutcome::Success => String::new(),
+        MediaCmdOutcome::NotFound => {
+            if program == "playerctl" {
+                "playerctl: not found (install playerctl)".to_owned()
+            } else {
+                format!("{program}: not found")
+            }
+        }
+        MediaCmdOutcome::NonZero { code, stderr } => {
+            if program == "playerctl" && stderr.to_ascii_lowercase().contains("no players found") {
+                "no active MPRIS media player found (start a music/video player or browser media tab with MPRIS enabled)".to_owned()
+            } else {
+                let detail = sanitize_preview(stderr, 160);
+                if detail.is_empty() {
+                    format!("'{program}' exited with {code}")
+                } else {
+                    format!("'{program}' exited with {code}: {detail}")
+                }
+            }
+        }
+        MediaCmdOutcome::SpawnError(err) => format!("failed to run '{program}': {err}"),
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn spawn_detached(binary: &str, args: &[&str]) -> Result<(), ToolError> {
-    Command::new(binary)
-        .args(args)
+    let resolved = resolve_binary(binary).unwrap_or_else(|| PathBuf::from(binary));
+    let mut cmd = Command::new(&resolved);
+    apply_linux_session_env(&mut cmd);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -203,25 +247,26 @@ fn spawn_detached(binary: &str, args: &[&str]) -> Result<(), ToolError> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-fn run_status_cmd(binary: &str, args: &[&str]) -> Result<(), Option<String>> {
-    match Command::new(binary)
+fn run_status_cmd(binary: &str, args: &[&str]) -> MediaCmdOutcome {
+    let Some(resolved) = resolve_binary(binary) else {
+        return MediaCmdOutcome::NotFound;
+    };
+    let mut cmd = Command::new(&resolved);
+    apply_linux_session_env(&mut cmd);
+    match cmd
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
     {
-        Ok(out) if out.status.success() => Ok(()),
-        Ok(out) => {
-            let err = String::from_utf8_lossy(&out.stderr);
-            Err(Some(format!(
-                "'{binary}' exited with {}: {}",
-                out.status.code().unwrap_or(-1),
-                sanitize_preview(&err, 120)
-            )))
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(None),
-        Err(err) => Err(Some(format!("failed to run '{binary}': {err}"))),
+        Ok(out) if out.status.success() => MediaCmdOutcome::Success,
+        Ok(out) => MediaCmdOutcome::NonZero {
+            code: out.status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => MediaCmdOutcome::NotFound,
+        Err(err) => MediaCmdOutcome::SpawnError(err.to_string()),
     }
 }
 
@@ -259,8 +304,10 @@ impl LauncherBackend for OsLauncher {
                 "configured application binary is empty".to_owned(),
             ));
         }
-        Command::new(binary)
-            .args(args)
+        let resolved = resolve_binary(binary).unwrap_or_else(|| PathBuf::from(binary));
+        let mut cmd = Command::new(&resolved);
+        apply_linux_session_env(&mut cmd);
+        cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -274,96 +321,17 @@ impl LauncherBackend for OsLauncher {
     fn media_control(&self, action: MediaAction) -> Result<String, ToolError> {
         #[cfg(target_os = "linux")]
         {
-            let candidates: &[(&str, &[&str])] = match action {
-                MediaAction::PlayPause => &[("playerctl", &["play-pause"])],
-                MediaAction::Next => &[("playerctl", &["next"])],
-                MediaAction::Previous => &[("playerctl", &["previous"])],
-                MediaAction::Stop => &[("playerctl", &["stop"])],
-                MediaAction::VolumeUp => &[
-                    ("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", "5%+"]),
-                    ("pactl", &["set-sink-volume", "@DEFAULT_SINK@", "+5%"]),
-                ],
-                MediaAction::VolumeDown => &[
-                    ("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"]),
-                    ("pactl", &["set-sink-volume", "@DEFAULT_SINK@", "-5%"]),
-                ],
-                MediaAction::MuteToggle => &[
-                    ("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]),
-                    ("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "toggle"]),
-                ],
-            };
-            let mut errors = Vec::new();
-            for (prog, args) in candidates {
-                match run_status_cmd(prog, args) {
-                    Ok(()) => return Ok(format!("Executed media action {}", action.as_str())),
-                    Err(None) => errors.push(format!("{prog}: not found")),
-                    Err(Some(msg)) => errors.push(msg),
-                }
-            }
-            Err(ToolError::ExecutionFailed(format!(
-                "media_control '{}' failed: {}",
-                action.as_str(),
-                errors.join("; ")
-            )))
+            media_control_linux(action)
         }
 
         #[cfg(target_os = "macos")]
         {
-            let script: &str = match action {
-                MediaAction::PlayPause => "tell application \"Music\" to playpause",
-                MediaAction::Next => "tell application \"Music\" to next track",
-                MediaAction::Previous => "tell application \"Music\" to previous track",
-                MediaAction::Stop => "tell application \"Music\" to stop",
-                MediaAction::VolumeUp => {
-                    "set volume output volume ((output volume of (get volume settings)) + 5)"
-                }
-                MediaAction::VolumeDown => {
-                    "set volume output volume ((output volume of (get volume settings)) - 5)"
-                }
-                MediaAction::MuteToggle => {
-                    "set volume output muted (not (output muted of (get volume settings)))"
-                }
-            };
-            match run_status_cmd("osascript", &["-e", script]) {
-                Ok(()) => Ok(format!("Executed media action {}", action.as_str())),
-                Err(None) => Err(ToolError::ExecutionFailed(
-                    "osascript not found on macOS".to_owned(),
-                )),
-                Err(Some(msg)) => Err(ToolError::ExecutionFailed(msg)),
-            }
+            media_control_macos(action)
         }
 
         #[cfg(target_os = "windows")]
         {
-            let script: &str = match action {
-                MediaAction::PlayPause => {
-                    "(New-Object -ComObject WScript.Shell).SendKeys([char]179)"
-                }
-                MediaAction::Next => "(New-Object -ComObject WScript.Shell).SendKeys([char]176)",
-                MediaAction::Previous => {
-                    "(New-Object -ComObject WScript.Shell).SendKeys([char]177)"
-                }
-                MediaAction::Stop => "(New-Object -ComObject WScript.Shell).SendKeys([char]178)",
-                MediaAction::VolumeUp => {
-                    "(New-Object -ComObject WScript.Shell).SendKeys([char]175)"
-                }
-                MediaAction::VolumeDown => {
-                    "(New-Object -ComObject WScript.Shell).SendKeys([char]174)"
-                }
-                MediaAction::MuteToggle => {
-                    "(New-Object -ComObject WScript.Shell).SendKeys([char]173)"
-                }
-            };
-            match run_status_cmd(
-                "powershell",
-                &["-NoProfile", "-NonInteractive", "-Command", script],
-            ) {
-                Ok(()) => Ok(format!("Executed media action {}", action.as_str())),
-                Err(None) => Err(ToolError::ExecutionFailed(
-                    "powershell not found on Windows".to_owned(),
-                )),
-                Err(Some(msg)) => Err(ToolError::ExecutionFailed(msg)),
-            }
+            media_control_windows(action)
         }
 
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -373,6 +341,97 @@ impl LauncherBackend for OsLauncher {
                 "media_control is not supported on this platform".to_owned(),
             ))
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn media_control_linux(action: MediaAction) -> Result<String, ToolError> {
+    let candidates: &[(&str, &[&str])] = match action {
+        MediaAction::PlayPause => &[("playerctl", &["play-pause"])],
+        MediaAction::Next => &[("playerctl", &["next"])],
+        MediaAction::Previous => &[("playerctl", &["previous"])],
+        MediaAction::Stop => &[("playerctl", &["stop"])],
+        MediaAction::VolumeUp => &[
+            ("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", "5%+"]),
+            ("pactl", &["set-sink-volume", "@DEFAULT_SINK@", "+5%"]),
+        ],
+        MediaAction::VolumeDown => &[
+            ("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"]),
+            ("pactl", &["set-sink-volume", "@DEFAULT_SINK@", "-5%"]),
+        ],
+        MediaAction::MuteToggle => &[
+            ("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]),
+            ("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "toggle"]),
+        ],
+    };
+    let mut errors = Vec::new();
+    for (prog, args) in candidates {
+        match run_status_cmd(prog, args) {
+            MediaCmdOutcome::Success => {
+                return Ok(format!("Executed media action {}", action.as_str()));
+            }
+            other => errors.push(format_media_cmd_error(prog, &other)),
+        }
+    }
+    Err(ToolError::ExecutionFailed(format!(
+        "media_control '{}' failed: {}",
+        action.as_str(),
+        errors.join("; ")
+    )))
+}
+
+#[cfg(target_os = "macos")]
+fn media_control_macos(action: MediaAction) -> Result<String, ToolError> {
+    let script: &str = match action {
+        MediaAction::PlayPause => "tell application \"Music\" to playpause",
+        MediaAction::Next => "tell application \"Music\" to next track",
+        MediaAction::Previous => "tell application \"Music\" to previous track",
+        MediaAction::Stop => "tell application \"Music\" to stop",
+        MediaAction::VolumeUp => {
+            "set volume output volume ((output volume of (get volume settings)) + 5)"
+        }
+        MediaAction::VolumeDown => {
+            "set volume output volume ((output volume of (get volume settings)) - 5)"
+        }
+        MediaAction::MuteToggle => {
+            "set volume output muted (not (output muted of (get volume settings)))"
+        }
+    };
+    match run_status_cmd("osascript", &["-e", script]) {
+        MediaCmdOutcome::Success => Ok(format!("Executed media action {}", action.as_str())),
+        MediaCmdOutcome::NotFound => Err(ToolError::ExecutionFailed(
+            "osascript not found on macOS".to_owned(),
+        )),
+        other => Err(ToolError::ExecutionFailed(format_media_cmd_error(
+            "osascript",
+            &other,
+        ))),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn media_control_windows(action: MediaAction) -> Result<String, ToolError> {
+    let script: &str = match action {
+        MediaAction::PlayPause => "(New-Object -ComObject WScript.Shell).SendKeys([char]179)",
+        MediaAction::Next => "(New-Object -ComObject WScript.Shell).SendKeys([char]176)",
+        MediaAction::Previous => "(New-Object -ComObject WScript.Shell).SendKeys([char]177)",
+        MediaAction::Stop => "(New-Object -ComObject WScript.Shell).SendKeys([char]178)",
+        MediaAction::VolumeUp => "(New-Object -ComObject WScript.Shell).SendKeys([char]175)",
+        MediaAction::VolumeDown => "(New-Object -ComObject WScript.Shell).SendKeys([char]174)",
+        MediaAction::MuteToggle => "(New-Object -ComObject WScript.Shell).SendKeys([char]173)",
+    };
+    match run_status_cmd(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", script],
+    ) {
+        MediaCmdOutcome::Success => Ok(format!("Executed media action {}", action.as_str())),
+        MediaCmdOutcome::NotFound => Err(ToolError::ExecutionFailed(
+            "powershell not found on Windows".to_owned(),
+        )),
+        other => Err(ToolError::ExecutionFailed(format_media_cmd_error(
+            "powershell",
+            &other,
+        ))),
     }
 }
 
@@ -792,5 +851,38 @@ mod tests {
             .execute("m2", "media_control", r#"{"action":"reboot"}"#, &ctx)
             .expect_err("unknown media action fails");
         assert!(matches!(err, ToolError::InvalidArguments(_)));
+    }
+
+    #[test]
+    fn media_control_distinguishes_not_found_no_players_and_generic_stderr() {
+        let missing = format_media_cmd_error("playerctl", &MediaCmdOutcome::NotFound);
+        assert_eq!(missing, "playerctl: not found (install playerctl)");
+
+        let other_missing = format_media_cmd_error("wpctl", &MediaCmdOutcome::NotFound);
+        assert_eq!(other_missing, "wpctl: not found");
+
+        let no_players = format_media_cmd_error(
+            "playerctl",
+            &MediaCmdOutcome::NonZero {
+                code: 1,
+                stderr: "No players found\n".to_owned(),
+            },
+        );
+        assert_eq!(
+            no_players,
+            "no active MPRIS media player found (start a music/video player or browser media tab with MPRIS enabled)"
+        );
+
+        let generic = format_media_cmd_error(
+            "playerctl",
+            &MediaCmdOutcome::NonZero {
+                code: 1,
+                stderr: "Connection to D-Bus refused\n".to_owned(),
+            },
+        );
+        assert_eq!(
+            generic,
+            "'playerctl' exited with 1: Connection to D-Bus refused"
+        );
     }
 }

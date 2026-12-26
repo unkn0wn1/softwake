@@ -1,6 +1,7 @@
 //! Core two-tier tool types, errors, policy overrides, and UTF-8 bounding helpers.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -8,6 +9,56 @@ use thiserror::Error;
 
 /// Default confirmation deadline before a Tier 2 tool fails closed.
 pub const DEFAULT_CONFIRM_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Reserved built-in tool name for the opt-in shell execution tool.
+pub const SHELL_TOOL_NAME: &str = "run_shell";
+
+/// Built-in Orca send-message tool name subject to taint-aware confirmation downgrade.
+pub const ORCA_SEND_MESSAGE_TOOL_NAME: &str = "orca_send_message";
+
+/// Return `true` iff `name` is the opt-in `run_shell` tool.
+#[must_use]
+pub fn is_shell_tool(name: &str) -> bool {
+    name == SHELL_TOOL_NAME
+}
+
+/// Return `true` if a confirmation banner for `tool_name` is structurally
+/// permitted to offer an "Always allow" button (`false` for `run_shell`).
+#[must_use]
+pub fn allow_always_allowed(tool_name: &str) -> bool {
+    !is_shell_tool(tool_name)
+}
+
+/// Return `true` if output from `tool_name` can carry untrusted external data
+/// into the active awake session.
+///
+/// Uses an allowlist of pure-control / pure-write tools that never return
+/// untrusted external text (`media_control`, `open_url`, `launch_app`,
+/// `clipboard_write`). Every other tool — including `orca_status`,
+/// `orca_send_message`, `capture_screen`, `clipboard_read`, `run_shell`, and
+/// all `mcp__*` tools — is treated as a taint source by default.
+#[must_use]
+pub fn is_taint_source(tool_name: &str) -> bool {
+    !matches!(
+        tool_name,
+        "media_control" | "open_url" | "launch_app" | "clipboard_write"
+    )
+}
+
+/// Return `true` if `tool_name` is a side-effect / exfiltration tool that must
+/// be deterministically downgraded to Tier 2 confirmation once any taint source
+/// has entered the active awake session.
+#[must_use]
+pub fn is_taint_downgraded_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        SHELL_TOOL_NAME
+            | ORCA_SEND_MESSAGE_TOOL_NAME
+            | "open_url"
+            | "launch_app"
+            | "clipboard_write"
+    ) || tool_name.starts_with("mcp__")
+}
 
 /// Execution safety tier for a tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,10 +160,138 @@ pub enum ToolError {
     McpError(String),
 }
 
-/// Policy configuration controlling per-tool tier overrides and enablement.
+/// Per-tool policy override controlling whether a standard or MCP tool runs
+/// unattended (`read_only`), prompts (`confirm_required`), or is blocked (`disabled`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolPolicyOverride {
+    /// Auto-run while `Awake` (never applied to `run_shell`).
+    ReadOnly,
+    /// Require Tier 2 confirmation before executing.
+    ConfirmRequired,
+    /// Block execution entirely.
+    Disabled,
+}
+
+/// Three-way confirmation policy specifically for the opt-in `run_shell` tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellMode {
+    /// Always require Tier 2 confirmation for `run_shell`.
+    #[default]
+    Ask,
+    /// Auto-run `run_shell` on clean turns; deterministically downgrade `run_shell`
+    /// (and `orca_send_message`) to Tier 2 confirmation once any tainted tool output
+    /// enters the current turn.
+    TaintAwareYolo,
+    /// Auto-run `run_shell` unconditionally while `Awake` and `shell_enabled == true`.
+    FullYolo,
+}
+
+/// Deterministic, thread-safe taint tracker recording which untrusted
+/// external data sources have executed in the active awake session.
+///
+/// Taint is **sticky for the entire active awake session**: callers should reset
+/// it only on `Sleep`/`Hibernate` or an explicit conversation context reset
+/// (rather than blindly on every turn boundary) so prompt injections lingering
+/// in LLM conversation context cannot fire unattended on a subsequent turn.
+#[derive(Debug, Default)]
+pub struct TurnTaint {
+    sources: Mutex<Vec<String>>,
+}
+
+impl TurnTaint {
+    /// Create a clean (untainted) [`TurnTaint`] tracker for a fresh awake session.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            sources: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Record `source` as having tainted the active awake session (deduplicated in order).
+    pub fn mark_tainted(&self, source: &str) {
+        let mut guard = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
+        if !guard.iter().any(|existing| existing == source) {
+            guard.push(source.to_owned());
+        }
+    }
+
+    /// Atomically read the current taint banner note AND — when
+    /// `mark_self_as_taint` is `true` — record `tool_name` under the same lock.
+    ///
+    /// Prevents a TOCTOU race where two concurrent calls (for example two
+    /// `run_shell` calls or a `clipboard_read` + `run_shell` pair in the same
+    /// response) both observe a clean state before either records taint.
+    #[must_use]
+    pub fn check_and_mark(&self, tool_name: &str, mark_self_as_taint: bool) -> Option<String> {
+        let mut guard = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
+        let note = format_taint_note(&guard);
+        if mark_self_as_taint && !guard.iter().any(|existing| existing == tool_name) {
+            guard.push(tool_name.to_owned());
+        }
+        note
+    }
+
+    /// Return `true` if any taint source has executed in the active awake session.
+    #[must_use]
+    pub fn is_tainted(&self) -> bool {
+        !self
+            .sources
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+
+    /// Return the distinct taint source tool names recorded so far in this session.
+    #[must_use]
+    pub fn sources(&self) -> Vec<String> {
+        self.sources
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Clear all taint sources (call on `Sleep`/`Hibernate` or explicit context reset).
+    pub fn reset(&self) {
+        self.sources
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Build a human-readable confirmation banner reason if the session is tainted.
+    #[must_use]
+    pub fn taint_banner_note(&self) -> Option<String> {
+        let guard = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
+        format_taint_note(&guard)
+    }
+}
+
+fn format_taint_note(sources: &[String]) -> Option<String> {
+    if sources.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "External data read in this awake session ({}) — confirm required",
+            sources.join(", ")
+        ))
+    }
+}
+
+const fn default_confirm_timeout_ms() -> u64 {
+    20_000
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Policy configuration controlling per-tool tier overrides, `Allow All`,
+/// `run_shell` YOLO isolation, and enablement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolPolicy {
-    /// Explicit per-tool tier overrides keyed by tool name.
+    /// Legacy explicit per-tool tier overrides keyed by tool name.
     #[serde(default)]
     pub tier_overrides: BTreeMap<String, ToolTier>,
     /// Tool names explicitly disabled even if registered.
@@ -121,10 +300,21 @@ pub struct ToolPolicy {
     /// Confirmation timeout in milliseconds (default: 20 000 ms).
     #[serde(default = "default_confirm_timeout_ms")]
     pub confirm_timeout_ms: u64,
-}
-
-const fn default_confirm_timeout_ms() -> u64 {
-    20_000
+    /// Explicit per-tool policy overrides (`read_only`, `confirm_required`, `disabled`).
+    #[serde(default)]
+    pub per_tool_overrides: BTreeMap<String, ToolPolicyOverride>,
+    /// Auto-approve standard built-in and MCP tools unless overridden (never affects `run_shell`).
+    #[serde(default)]
+    pub allow_all_standard_tools: bool,
+    /// Explicit opt-in switch for `run_shell` (default `false`).
+    #[serde(default)]
+    pub shell_enabled: bool,
+    /// 3-way confirmation guard for `run_shell` (default `ShellMode::Ask`).
+    #[serde(default)]
+    pub shell_mode: ShellMode,
+    /// Disarm `ShellMode::FullYolo -> ShellMode::Ask` when transitioning to `Sleep` (default `true`).
+    #[serde(default = "default_true")]
+    pub reset_yolo_on_sleep: bool,
 }
 
 impl Default for ToolPolicy {
@@ -133,30 +323,108 @@ impl Default for ToolPolicy {
             tier_overrides: BTreeMap::new(),
             disabled_tools: BTreeSet::new(),
             confirm_timeout_ms: default_confirm_timeout_ms(),
+            per_tool_overrides: BTreeMap::new(),
+            allow_all_standard_tools: false,
+            shell_enabled: false,
+            shell_mode: ShellMode::Ask,
+            reset_yolo_on_sleep: true,
         }
     }
 }
 
 impl ToolPolicy {
-    /// Resolve the effective [`ToolTier`] for `tool_name`, falling back to `default_tier`.
+    /// Resolve the effective [`ToolTier`] for `tool_name` on a clean (untainted) turn.
     #[must_use]
     pub fn effective_tier(&self, tool_name: &str, default_tier: ToolTier) -> ToolTier {
-        self.tier_overrides
-            .get(tool_name)
-            .copied()
-            .unwrap_or(default_tier)
+        self.effective_tier_for_turn(tool_name, default_tier, false)
     }
 
-    /// Return whether `tool_name` is explicitly disabled in this policy.
+    /// Resolve the effective [`ToolTier`] for `tool_name` given whether the current
+    /// turn has been tainted by untrusted external tool output.
+    ///
+    /// Security invariants:
+    /// - `run_shell` is NEVER promoted by `allow_all_standard_tools`,
+    ///   `per_tool_overrides`, or `tier_overrides`.
+    /// - `run_shell` returns `ReadOnly` ONLY when `shell_enabled` is `true` AND
+    ///   either `shell_mode == FullYolo` or (`shell_mode == TaintAwareYolo && !is_tainted`).
+    /// - When `is_tainted` is `true`, `orca_send_message` is deterministically
+    ///   downgraded to `ConfirmRequired` even if `allow_all_standard_tools` or a
+    ///   per-tool override would otherwise auto-approve it.
+    #[must_use]
+    pub fn effective_tier_for_turn(
+        &self,
+        tool_name: &str,
+        default_tier: ToolTier,
+        is_tainted: bool,
+    ) -> ToolTier {
+        if is_shell_tool(tool_name) {
+            if !self.shell_enabled {
+                return ToolTier::ConfirmRequired;
+            }
+            return match self.shell_mode {
+                ShellMode::Ask => ToolTier::ConfirmRequired,
+                ShellMode::TaintAwareYolo => {
+                    if is_tainted {
+                        ToolTier::ConfirmRequired
+                    } else {
+                        ToolTier::ReadOnly
+                    }
+                }
+                ShellMode::FullYolo => ToolTier::ReadOnly,
+            };
+        }
+
+        let base_tier = match self.per_tool_overrides.get(tool_name) {
+            Some(ToolPolicyOverride::ReadOnly) => ToolTier::ReadOnly,
+            Some(ToolPolicyOverride::ConfirmRequired | ToolPolicyOverride::Disabled) => {
+                ToolTier::ConfirmRequired
+            }
+            None => {
+                if self.allow_all_standard_tools {
+                    ToolTier::ReadOnly
+                } else {
+                    self.tier_overrides
+                        .get(tool_name)
+                        .copied()
+                        .unwrap_or(default_tier)
+                }
+            }
+        };
+
+        if is_tainted && is_taint_downgraded_tool(tool_name) {
+            ToolTier::ConfirmRequired
+        } else {
+            base_tier
+        }
+    }
+
+    /// Return whether `tool_name` is disabled under this policy.
     #[must_use]
     pub fn is_disabled(&self, tool_name: &str) -> bool {
-        self.disabled_tools.contains(tool_name)
+        if is_shell_tool(tool_name) && !self.shell_enabled {
+            return true;
+        }
+        self.per_tool_overrides.get(tool_name) == Some(&ToolPolicyOverride::Disabled)
+            || self.disabled_tools.contains(tool_name)
     }
 
     /// Return the configured confirmation timeout as a [`Duration`].
     #[must_use]
     pub const fn confirm_timeout(&self) -> Duration {
         Duration::from_millis(self.confirm_timeout_ms)
+    }
+
+    /// Disarm `ShellMode::FullYolo -> ShellMode::Ask` when entering `Sleep`
+    /// if [`Self::reset_yolo_on_sleep`] is enabled.
+    ///
+    /// Returns `true` iff `shell_mode` changed.
+    pub fn on_sleep(&mut self) -> bool {
+        if self.reset_yolo_on_sleep && self.shell_mode == ShellMode::FullYolo {
+            self.shell_mode = ShellMode::Ask;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -256,5 +524,213 @@ mod tests {
     fn sanitize_preview_collapses_control_chars() {
         assert_eq!(sanitize_preview("  hello\n\t\rworld  ", 40), "hello world");
         assert_eq!(sanitize_preview("abcdefghij", 5), "abcde...");
+    }
+
+    #[test]
+    fn tool_policy_isolates_run_shell_from_allow_all_and_per_tool_overrides() {
+        let mut policy = ToolPolicy {
+            allow_all_standard_tools: true,
+            shell_enabled: true,
+            shell_mode: ShellMode::Ask,
+            ..ToolPolicy::default()
+        };
+        policy
+            .per_tool_overrides
+            .insert(SHELL_TOOL_NAME.to_owned(), ToolPolicyOverride::ReadOnly);
+        policy
+            .tier_overrides
+            .insert(SHELL_TOOL_NAME.to_owned(), ToolTier::ReadOnly);
+        policy
+            .per_tool_overrides
+            .insert("open_url".to_owned(), ToolPolicyOverride::ConfirmRequired);
+        policy
+            .per_tool_overrides
+            .insert("launch_app".to_owned(), ToolPolicyOverride::Disabled);
+
+        // Standard & MCP tools auto-approved via allow_all_standard_tools
+        assert_eq!(
+            policy.effective_tier("clipboard_write", ToolTier::ConfirmRequired),
+            ToolTier::ReadOnly
+        );
+        assert_eq!(
+            policy.effective_tier("mcp__github__create_issue", ToolTier::ConfirmRequired),
+            ToolTier::ReadOnly
+        );
+
+        // Explicit per_tool_overrides take precedence over allow_all_standard_tools
+        assert_eq!(
+            policy.effective_tier("open_url", ToolTier::ConfirmRequired),
+            ToolTier::ConfirmRequired
+        );
+        assert!(policy.is_disabled("launch_app"));
+
+        // run_shell is STRICTLY immune to allow_all_standard_tools and overrides
+        assert_eq!(
+            policy.effective_tier(SHELL_TOOL_NAME, ToolTier::ConfirmRequired),
+            ToolTier::ConfirmRequired
+        );
+        assert!(!allow_always_allowed(SHELL_TOOL_NAME));
+        assert!(allow_always_allowed("open_url"));
+        assert!(allow_always_allowed("mcp__srv__tool"));
+
+        // Shell disabled fails closed even under FullYolo
+        let disabled_yolo = ToolPolicy {
+            shell_enabled: false,
+            shell_mode: ShellMode::FullYolo,
+            ..ToolPolicy::default()
+        };
+        assert!(disabled_yolo.is_disabled(SHELL_TOOL_NAME));
+        assert_eq!(
+            disabled_yolo.effective_tier(SHELL_TOOL_NAME, ToolTier::ConfirmRequired),
+            ToolTier::ConfirmRequired
+        );
+    }
+
+    #[test]
+    fn shell_mode_and_turn_taint_resolution_rules() {
+        let policy = ToolPolicy {
+            allow_all_standard_tools: true,
+            shell_enabled: true,
+            shell_mode: ShellMode::TaintAwareYolo,
+            ..ToolPolicy::default()
+        };
+
+        // Clean turn: run_shell & orca_send_message auto-run
+        assert_eq!(
+            policy.effective_tier_for_turn(SHELL_TOOL_NAME, ToolTier::ConfirmRequired, false),
+            ToolTier::ReadOnly
+        );
+        assert_eq!(
+            policy.effective_tier_for_turn(
+                ORCA_SEND_MESSAGE_TOOL_NAME,
+                ToolTier::ConfirmRequired,
+                false
+            ),
+            ToolTier::ReadOnly
+        );
+
+        // Tainted turn: both run_shell and orca_send_message deterministically downgrade
+        assert_eq!(
+            policy.effective_tier_for_turn(SHELL_TOOL_NAME, ToolTier::ConfirmRequired, true),
+            ToolTier::ConfirmRequired
+        );
+        assert_eq!(
+            policy.effective_tier_for_turn(
+                ORCA_SEND_MESSAGE_TOOL_NAME,
+                ToolTier::ConfirmRequired,
+                true
+            ),
+            ToolTier::ConfirmRequired
+        );
+
+        // FullYolo keeps run_shell ReadOnly when tainted (if shell_enabled), while orca_send_message still downgrades
+        let full_yolo = ToolPolicy {
+            allow_all_standard_tools: true,
+            shell_enabled: true,
+            shell_mode: ShellMode::FullYolo,
+            ..ToolPolicy::default()
+        };
+        assert_eq!(
+            full_yolo.effective_tier_for_turn(SHELL_TOOL_NAME, ToolTier::ConfirmRequired, true),
+            ToolTier::ReadOnly
+        );
+        assert_eq!(
+            full_yolo.effective_tier_for_turn(
+                ORCA_SEND_MESSAGE_TOOL_NAME,
+                ToolTier::ConfirmRequired,
+                true
+            ),
+            ToolTier::ConfirmRequired
+        );
+
+        // TurnTaint deduplication, banner note, and reset
+        let taint = TurnTaint::new();
+        assert!(!taint.is_tainted());
+        assert_eq!(taint.taint_banner_note(), None);
+
+        taint.mark_tainted("capture_screen");
+        taint.mark_tainted("capture_screen");
+        taint.mark_tainted("mcp__web__fetch");
+        assert!(taint.is_tainted());
+        assert_eq!(taint.sources(), vec!["capture_screen", "mcp__web__fetch"]);
+        assert_eq!(
+            taint.taint_banner_note().as_deref(),
+            Some(
+                "External data read in this awake session (capture_screen, mcp__web__fetch) — confirm required"
+            )
+        );
+
+        taint.reset();
+        assert!(!taint.is_tainted());
+        assert_eq!(taint.taint_banner_note(), None);
+
+        // Inverted allowlist taint source classification
+        assert!(is_taint_source("capture_screen"));
+        assert!(is_taint_source("clipboard_read"));
+        assert!(is_taint_source("run_shell"));
+        assert!(is_taint_source("orca_status"));
+        assert!(is_taint_source("orca_send_message"));
+        assert!(is_taint_source("mcp__srv__tool"));
+        assert!(is_taint_source("custom_unknown_tool"));
+        assert!(!is_taint_source("media_control"));
+        assert!(!is_taint_source("open_url"));
+        assert!(!is_taint_source("launch_app"));
+        assert!(!is_taint_source("clipboard_write"));
+
+        // Broadened taint-downgraded side-effect / exfiltration tools
+        for downgraded in [
+            SHELL_TOOL_NAME,
+            ORCA_SEND_MESSAGE_TOOL_NAME,
+            "open_url",
+            "launch_app",
+            "clipboard_write",
+            "mcp__github__create_issue",
+        ] {
+            assert!(
+                is_taint_downgraded_tool(downgraded),
+                "expected {downgraded} to be taint-downgraded"
+            );
+            if downgraded != SHELL_TOOL_NAME {
+                assert_eq!(
+                    policy.effective_tier_for_turn(downgraded, ToolTier::ConfirmRequired, true),
+                    ToolTier::ConfirmRequired
+                );
+            }
+        }
+        assert!(!is_taint_downgraded_tool("media_control"));
+        assert!(!is_taint_downgraded_tool("orca_status"));
+    }
+
+    #[test]
+    fn on_sleep_disarms_full_yolo_when_reset_yolo_on_sleep_enabled() {
+        let mut policy = ToolPolicy {
+            shell_enabled: true,
+            shell_mode: ShellMode::FullYolo,
+            reset_yolo_on_sleep: true,
+            ..ToolPolicy::default()
+        };
+        assert!(policy.on_sleep());
+        assert_eq!(policy.shell_mode, ShellMode::Ask);
+        assert!(!policy.on_sleep());
+
+        policy.shell_mode = ShellMode::TaintAwareYolo;
+        assert!(!policy.on_sleep());
+        assert_eq!(policy.shell_mode, ShellMode::TaintAwareYolo);
+
+        policy.shell_mode = ShellMode::FullYolo;
+        policy.reset_yolo_on_sleep = false;
+        assert!(!policy.on_sleep());
+        assert_eq!(policy.shell_mode, ShellMode::FullYolo);
+    }
+
+    #[test]
+    fn tool_policy_deserializes_legacy_json_with_safe_defaults() {
+        let parsed: ToolPolicy = serde_json::from_str("{}").expect("deserialize legacy");
+        assert!(!parsed.allow_all_standard_tools);
+        assert!(!parsed.shell_enabled);
+        assert_eq!(parsed.shell_mode, ShellMode::Ask);
+        assert!(parsed.reset_yolo_on_sleep);
+        assert!(parsed.per_tool_overrides.is_empty());
+        assert_eq!(parsed.confirm_timeout_ms, 20_000);
     }
 }

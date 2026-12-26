@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+#[cfg(target_os = "linux")]
+use crate::bin_resolve::resolve_linux_wayland_display;
+use crate::bin_resolve::{apply_linux_session_env, resolve_binary};
 use crate::policy::{ToolError, ToolOutput, ToolSpec, ToolTier, sanitize_preview, truncate_utf8};
 use crate::registry::{ExecutionContext, ToolHandler, ToolRegistry};
 
@@ -52,11 +55,16 @@ enum ExecAttempt {
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn run_clipboard_cmd(program: &str, args: &[&str], stdin_text: Option<&str>) -> ExecAttempt {
+    let Some(resolved) = resolve_binary(program) else {
+        return ExecAttempt::NotFound;
+    };
+
     // On Linux writers (wl-copy / xclip), forked clipboard daemons inherit open pipes;
     // keep both stdout and stderr null so joining reader threads can never hang.
     let suppress_stderr = stdin_text.is_some() && cfg!(target_os = "linux");
 
-    let mut cmd = Command::new(program);
+    let mut cmd = Command::new(&resolved);
+    apply_linux_session_env(&mut cmd);
     cmd.args(args)
         .stdin(if stdin_text.is_some() {
             Stdio::piped()
@@ -154,7 +162,7 @@ fn run_clipboard_cmd(program: &str, args: &[&str], stdin_text: Option<&str>) -> 
 
 #[cfg(target_os = "linux")]
 fn linux_candidates(is_write: bool) -> Vec<(&'static str, &'static [&'static str])> {
-    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let wayland = resolve_linux_wayland_display().is_some();
     let mut list: Vec<(&'static str, &'static [&'static str])> = Vec::new();
     if is_write {
         if wayland {

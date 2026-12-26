@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -14,6 +15,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::bin_resolve::{apply_linux_session_env, resolve_binary};
 use crate::policy::{ToolError, ToolOutput, ToolSpec, ToolTier, sanitize_preview, truncate_utf8};
 use crate::registry::{ExecutionContext, ToolHandler, ToolRegistry};
 
@@ -504,7 +506,10 @@ impl ChildStdioTransport {
                 "stdio MCP command must not be empty".to_owned(),
             ));
         }
-        let mut child = Command::new(command)
+        let resolved = resolve_binary(command).unwrap_or_else(|| PathBuf::from(command));
+        let mut cmd = Command::new(&resolved);
+        apply_linux_session_env(&mut cmd);
+        let mut child = cmd
             .args(args)
             .envs(env)
             .stdin(Stdio::piped())

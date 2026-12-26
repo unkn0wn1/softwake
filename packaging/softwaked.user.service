@@ -1,7 +1,8 @@
 [Unit]
 Description=Softwake local daemon (softwaked serve)
 Documentation=https://github.com/unkn0wn1/softwake
-After=default.target
+PartOf=graphical-session.target
+After=graphical-session.target
 
 [Service]
 Type=simple
@@ -10,4 +11,5 @@ Restart=on-failure
 RestartSec=2
 
 [Install]
-WantedBy=default.target
+# Use default.target instead on headless servers without a graphical session.
+WantedBy=graphical-session.target
