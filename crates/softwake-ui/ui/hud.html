@@ -17,24 +17,39 @@
         aria-label="Tool confirmation"
         hidden
       >
-        <div class="mini-confirm-row">
-          <span id="mini-confirm-tool" class="confirm-tool-badge">tool</span>
-          <span id="mini-confirm-summary" class="mini-confirm-summary" title=""></span>
-          <span id="mini-confirm-countdown" class="confirm-countdown">20s</span>
-          <div class="confirm-btn-group">
-            <button
-              id="mini-confirm-approve"
-              class="confirm-btn confirm-btn-approve"
-              type="button"
-            >
-              Confirm
-            </button>
+        <div class="mini-confirm-top">
+          <div class="confirm-header-line">
+            <span id="mini-confirm-tool" class="confirm-tool-badge">tool</span>
+            <span id="mini-confirm-title" class="confirm-danger-title" hidden>Run this command?</span>
+            <span id="mini-confirm-countdown" class="confirm-countdown">20s</span>
+          </div>
+          <div id="mini-confirm-taint" class="confirm-taint-note" hidden></div>
+          <div id="mini-confirm-summary" class="mini-confirm-summary" title=""></div>
+          <div id="mini-confirm-scroll-hint" class="confirm-scroll-hint" hidden></div>
+        </div>
+        <div class="mini-confirm-actions confirm-actions-row">
+          <button
+            id="mini-confirm-always"
+            class="confirm-btn confirm-btn-always"
+            type="button"
+            hidden
+          >
+            Always allow
+          </button>
+          <div class="confirm-actions-right">
             <button
               id="mini-confirm-cancel"
               class="confirm-btn confirm-btn-cancel"
               type="button"
             >
               Cancel
+            </button>
+            <button
+              id="mini-confirm-approve"
+              class="confirm-btn confirm-btn-approve"
+              type="button"
+            >
+              Confirm
             </button>
           </div>
         </div>
@@ -101,6 +116,16 @@
           <span>SCREEN</span>
         </span>
 
+        <button
+          id="mini-yolo-badge"
+          class="yolo-badge"
+          type="button"
+          title="Shell commands run without asking. Click to change."
+          hidden
+        >
+          YOLO
+        </button>
+
         <div class="mini-actions">
           <button
             id="mini-mute"
@@ -162,6 +187,15 @@
               </svg>
               <span>SCREEN</span>
             </span>
+            <button
+              id="hud-yolo-badge"
+              class="yolo-badge"
+              type="button"
+              title="Shell commands run without asking. Click to change."
+              hidden
+            >
+              YOLO
+            </button>
           </div>
           <div id="hud-detail" class="hud-detail" data-tauri-drag-region>Listening locally</div>
         </div>
@@ -219,26 +253,39 @@
         aria-label="Tool confirmation"
         hidden
       >
-        <div class="hud-confirm-header">
+        <div class="hud-confirm-header confirm-header-line">
           <span id="hud-confirm-tool" class="confirm-tool-badge">tool</span>
+          <span id="hud-confirm-title" class="confirm-danger-title" hidden>Run this command?</span>
           <span id="hud-confirm-countdown" class="confirm-countdown">20s</span>
         </div>
+        <div id="hud-confirm-taint" class="confirm-taint-note hud-confirm-taint" hidden></div>
         <div id="hud-confirm-summary" class="hud-confirm-summary"></div>
-        <div class="hud-confirm-actions">
+        <div id="hud-confirm-scroll-hint" class="confirm-scroll-hint hud-confirm-scroll-hint" hidden></div>
+        <div class="hud-confirm-actions confirm-actions-row">
           <button
-            id="hud-confirm-approve"
-            class="confirm-btn confirm-btn-approve"
+            id="hud-confirm-always"
+            class="confirm-btn confirm-btn-always"
             type="button"
+            hidden
           >
-            Confirm
+            Always allow
           </button>
-          <button
-            id="hud-confirm-cancel"
-            class="confirm-btn confirm-btn-cancel"
-            type="button"
-          >
-            Cancel
-          </button>
+          <div class="confirm-actions-right">
+            <button
+              id="hud-confirm-cancel"
+              class="confirm-btn confirm-btn-cancel"
+              type="button"
+            >
+              Cancel
+            </button>
+            <button
+              id="hud-confirm-approve"
+              class="confirm-btn confirm-btn-approve"
+              type="button"
+            >
+              Confirm
+            </button>
+          </div>
         </div>
         <div class="confirm-progress-track" aria-hidden="true">
           <div id="hud-confirm-progress" class="confirm-progress-bar"></div>

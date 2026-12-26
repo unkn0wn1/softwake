@@ -13,7 +13,7 @@ Softwake always boots strictly in **`Sleep`** with zero network calls. While asl
 | `softwake-audio` | Cross-platform full-duplex `cpal` I/O (WASAPI / CoreAudio / ALSA), lock-free `ringbuf`, pure-Rust WebRTC `aec3`, stateful streaming resampler, procedural earcons |
 | `softwake-wake` | Always-on local Sleep Gate: `Silero VAD v5` + 300 ms pre-roll + tightened `sherpa-onnx` Zipformer KWS |
 | `softwake-voice` | Swappable awake engines: 100% local (`Smart Turn v3.2` + `Moonshine`/`Parakeet` STT + managed `llama-server` LLM + streaming `Kokoro-82M` TTS) or xAI SuperGrok Device-Code OAuth + `grok-voice-latest` realtime S2S WebSocket, plus multimodal `OpenAiVisionClient` |
-| `softwake-tools` | Two-tier guarded tool engine (`ReadOnly` / `ConfirmRequired`), MCP client (`stdio` + Streamable HTTP), built-in tools (`orca_bridge`, `clipboard_helper`, `open_app_or_url`), and opt-in on-demand `capture_screen` |
+| `softwake-tools` | Guarded tool engine (`ReadOnly` / `ConfirmRequired`), per-tool policy & sticky awake-session taint guard, MCP client (`stdio` + Streamable HTTP), built-in tools (`orca_bridge`, `clipboard_helper`, `open_app_or_url`), opt-in on-demand `capture_screen`, and opt-in `run_shell` |
 | `softwake-ipc` | Newline-delimited JSON push-event IPC over Unix domain sockets (Linux/macOS) and localhost TCP port files (Windows) |
 | `softwake-daemon` | Three-thread event-driven actor daemon (`audio_loop`, `supervisor`, `worker`) + `softwaked setup`, `doctor`, `login`/`logout`/`auth`, and `ctl` |
 | `softwake-ui` | Tauri 2 system tray, frameless Glass Mini-Bar / Full HUD, and Controls window driven by `softwake://event` push notifications (zero polling) |
@@ -78,7 +78,7 @@ softwaked serve --llm-url http://127.0.0.1:11434/v1/chat/completions --llm-model
 softwaked doctor
 ```
 
-Checks default mic/speakers, pure-Rust WebRTC AEC3 self-check, four-file soul pack, ONNX models, managed ONNX Runtime v1.22.0 (`libonnxruntime`), `llama-server` / `--llm-url` reachability, and xAI OAuth / `XAI_API_KEY` readiness.
+Checks default mic/speakers, pure-Rust WebRTC AEC3 self-check, four-file soul pack, ONNX models, managed ONNX Runtime v1.22.0 (`libonnxruntime`), `llama-server` / `--llm-url` reachability, xAI OAuth / `XAI_API_KEY` readiness, and `[Tool Backends (media_control & capture_screen)]` (display session, D-Bus, and resolved OS media/screenshot binaries).
 
 ---
 
@@ -143,26 +143,51 @@ Barge-in and phrase settings persist atomically in `$XDG_CONFIG_HOME/softwake/co
 
 ---
 
-## Guarded Voice Tools, MCP & On-Demand Screen Vision (Phase 2a + 2b)
+## Guarded Voice Tools, MCP, Screen Vision & Shell Commands (Phase 2a + 2b + 2.5)
 
-While **`Awake`**, both the local LLM pipeline and xAI `grok-voice-latest` S2S support guarded voice tool calling, external MCP servers, and opt-in on-demand screen vision — with **strictly zero tool execution, zero MCP child processes, and zero network or screen access in `Sleep`**.
+While **`Awake`**, both the local LLM pipeline and xAI `grok-voice-latest` S2S support guarded voice tool calling, external MCP servers, opt-in on-demand screen vision, and opt-in shell commands — with **strictly zero tool execution, zero MCP child processes, and zero network or screen access in `Sleep`**.
 
-### Two-Tier Safety Model (Fail-Closed)
+### Two-Tier Safety Model & Configurable Confirmation UX (Fail-Closed)
 
-- **Tier 1 (`read_only`)**: Executes automatically while `Awake` (e.g., `orca_status`, `clipboard_read`, `media_control`).
-- **Tier 2 (`confirm_required`)**: Pauses and asks for explicit approval before running. Approve or cancel either via the inline **Confirm / Cancel** banner in the Glass Mini-Bar / Full HUD or by speaking **`"confirm"`** / **`"cancel"`**.
+- **Tier 1 (`read_only`)**: Executes automatically while `Awake` (defaults: `orca_status`, `clipboard_read`, `media_control`).
+- **Tier 2 (`confirm_required`)**: Pauses and asks for explicit approval before running. Approve or cancel via the 2-row confirmation banner in the Glass Mini-Bar / Full HUD or by speaking **`"confirm"`** / **`"cancel"`**.
+- **Per-tool `[Ask | Always | Off]` overrides (`per_tool_overrides`)**: **Controls -> Tools** lists all built-in tools (`open_url`, `launch_app`, `clipboard_read`, `clipboard_write`, `media_control`, `capture_screen`, `orca_status`, `orca_send_message`) plus any `mcp__*` tools that currently have an override, letting you set each to `confirm_required` (**Ask**), `read_only` (**Always**), or `disabled` (**Off**). Any `mcp__*` tool can be pinned via `config.json` (`tools.per_tool_overrides`) or via the inline **Always allow** confirmation button.
+- **Inline `"Always allow"` button**: On clean (untainted) confirmation banners for standard and MCP tools, click **Always allow** to approve the call and save a `read_only` override for that tool. Never shown for `run_shell` or when a session is tainted.
+- **Global `"Run tools without asking"` (`allow_all_standard_tools`)**: Auto-runs standard built-in and MCP tools unless a tool is explicitly pinned to **Ask** or **Off** in `per_tool_overrides`. **Never applies to `run_shell`**, which stays isolated under its own opt-in card and `shell_mode`.
 - **Fail-closed teardown:** Tier 2 calls deny automatically on timeout (default `20 s`, configurable `5..=120 s`), user denial, barge-in cancellation, or transition to `Sleep` / `Hibernate`. Stdio MCP subprocesses lazy-start only while `Awake` and shut down cleanly on `Sleep`.
 
-### Built-In Tools
+### Built-In Tools & Linux Backends
 
 | Tool Group | Tools & Default Tier | Notes |
 |------------|----------------------|-------|
 | **`orca_bridge`** | `orca_status` (Tier 1), `orca_send_message` (Tier 2) | Runs `orca` CLI directly (no shell wrappers; message bodies piped via stdin). Supports local `orca` or a paired Orca server via `tools.orca.environment`. |
 | **`clipboard_helper`** | `clipboard_read` (Tier 1), `clipboard_write` (Tier 2) | Cross-platform OS clipboard utilities (`wl-paste`/`wl-copy`, `xclip`/`xsel`, `pbpaste`/`pbcopy`, PowerShell on Windows), capped at 64 KiB. |
 | **`open_app_or_url`** | `media_control` (Tier 1), `open_url` (Tier 2), `launch_app` (Tier 2) | `open_url` strictly allows `http://`/`https://` URLs; `launch_app` spawns only binaries explicitly allowlisted under `tools.allowed_apps` (zero shell execution). |
-| **`capture_screen`** (Phase 2b) | `capture_screen` (Tier 2, opt-in) | **Disabled by default (`screen_capture_enabled: false`).** Captures a single frame on explicit request only while `Awake`, never records continuously, cleans up temp files via RAII, and flashes the Mini-Bar/HUD with a cyan shutter border + `SCREEN` badge (minimum 1.4 s) on every capture. |
+| **`capture_screen`** (Phase 2b) | `capture_screen` (Tier 2, opt-in) | **Disabled by default (`screen_capture_enabled: false`).** Captures a single frame on request only while `Awake`, never records continuously, cleans up temp files via RAII, and flashes the Mini-Bar/HUD with a cyan shutter border + `SCREEN` badge (minimum 1.4 s) on every capture. |
+| **`run_shell`** (Phase 2.5) | `run_shell` (Tier 2, opt-in) | **Disabled by default (`shell_enabled: false`).** Runs bounded terminal commands with timeout (`shell_timeout_secs`, `1..=300 s`, default `30 s`) and barge-in/Sleep cancellation. Governed solely by `shell_mode` (never promoted by `allow_all_standard_tools` or `per_tool_overrides`). |
 
-### Example `config.json` (Orca Bridge, Allowlisted Apps, MCP & Screen Vision)
+#### Linux Tool Backend Requirements (`softwaked doctor`)
+
+Run `softwaked doctor` and inspect **`[Tool Backends (media_control & capture_screen)]`** to verify your Linux session environment (`WAYLAND_DISPLAY`, `DISPLAY`, `XDG_CURRENT_DESKTOP`, and D-Bus session bus) and detected binaries:
+
+- **`media_control` (Linux):**
+  - Playback (`play`, `pause`, `play_pause`, `next`, `previous`, `stop`): requires **`playerctl`** and a running MPRIS-compatible media player on the user D-Bus session.
+  - Volume / mute (`volume_up`, `volume_down`, `mute`): uses PipeWire **`wpctl`** (`wireplumber`) or falls back to PulseAudio / PipeWire-Pulse **`pactl`**.
+- **`capture_screen` (Linux):**
+  - **GNOME / KDE Wayland:** prefers **`xdg-desktop-portal`** via **`gdbus`** (with fallbacks to **`spectacle`** on KDE or **`gnome-screenshot`** on GNOME). Note: `grim` alone does not work on GNOME or KDE Wayland because neither implements `wlr-screencopy`.
+  - **wlroots Wayland (Sway, Hyprland, River, etc.):** uses **`grim`** (with portal fallback).
+  - **X11:** uses **`scrot`**, **`maim`**, or ImageMagick **`import`**.
+
+### Opt-In `run_shell` & Three-Way `shell_mode`
+
+Enable shell execution in **Controls -> Shell commands** (`shell_enabled: true`) and choose one of three confirmation modes (`shell_mode`):
+
+1. **`ask` (default):** Always asks before running any command. The Mini-Bar / Full HUD opens a red danger confirmation card (`"Run this command?"`), wraps the full command in monospace (never truncated with ellipsis), focuses **Cancel** by default, and runs only when you click **Run** or say `"confirm"`.
+2. **`taint_aware_yolo` (`TAINT-YOLO`):** Runs shell commands without asking on clean awake sessions. As soon as any untrusted external data enters the active awake session — such as `capture_screen`, `clipboard_read`, `orca_status`, `orca_send_message`, `mcp__*`, or prior `run_shell` output — the session becomes **tainted** (sticky until Softwake returns to `Sleep` or `Hibernate`). Once tainted, `run_shell` and side-effect tools (`orca_send_message`, `open_url`, `launch_app`, `clipboard_write`, `mcp__*`) automatically downgrade to confirmation with an amber taint-reason note explaining which tool tainted the session. Displays a static amber **`TAINT-YOLO`** badge on the Mini-Bar and Full HUD (click to jump straight to **Shell commands**).
+3. **`full_yolo` (`YOLO`):** Runs shell commands immediately without asking while `Awake` (requires a 2-step confirmation dialog in Controls before arming). Displays a static red **`YOLO`** badge on the Mini-Bar and Full HUD (click to jump straight to **Shell commands**).
+   - **`reset_yolo_on_sleep` (default `true`):** Automatically disarms `full_yolo` back to `ask` whenever Softwake transitions to `Sleep` so unattended shell execution never stays armed across sessions unless you explicitly turn that safety off.
+
+### Example `config.json` (Policy Overrides, Shell Commands, Orca Bridge, MCP & Screen Vision)
 
 Place or edit `$XDG_CONFIG_HOME/softwake/config.json` (Linux/macOS: `~/.config/softwake/config.json`; Windows: `%APPDATA%\softwake\config.json`):
 
@@ -174,6 +199,16 @@ Place or edit `$XDG_CONFIG_HOME/softwake/config.json` (Linux/macOS: `~/.config/s
     "confirm_timeout_secs": 20,
     "max_tool_steps": 4,
     "screen_capture_enabled": true,
+    "allow_all_standard_tools": false,
+    "per_tool_overrides": {
+      "open_url": "read_only",
+      "launch_app": "confirm_required",
+      "clipboard_write": "confirm_required"
+    },
+    "shell_enabled": false,
+    "shell_mode": "ask",
+    "reset_yolo_on_sleep": true,
+    "shell_timeout_secs": 30,
     "orca": {
       "enabled": true,
       "environment": "orca-bots"
@@ -224,24 +259,25 @@ Place or edit `$XDG_CONFIG_HOME/softwake/config.json` (Linux/macOS: `~/.config/s
 ```
 
 - **Local vs paired Orca:** Omit `"environment"` (or leave blank in Controls) to target your local `orca` instance; set `"environment": "orca-bots"` to route `orca_bridge` calls to a paired Orca server.
-- **External MCP servers:** Add `stdio` or Streamable `http` servers (such as Skewstone's MCP server) under `tools.mcp_servers`. All discovered tools default to `confirm_required` unless overridden per-tool in `tool_tiers`, and secrets/headers stay on disk in `config.json` (never sent to the UI webview).
-- **Testing Screen Vision:** Enable `"Allow on-demand screen capture (capture_screen)"` in Controls (or set `"screen_capture_enabled": true` above), wake Softwake, and ask **`"What is this error on my screen?"`**. Confirm via the Mini-Bar banner or by saying `"confirm"`:
+- **External MCP servers:** Add `stdio` or Streamable `http` servers (such as Skewstone's MCP server) under `tools.mcp_servers`. All discovered tools default to `confirm_required` unless overridden per-tool in `tool_tiers` or `per_tool_overrides`, and secrets/headers stay on disk in `config.json` (never sent to the UI webview).
+- **Testing Screen Vision:** Enable `"Allow on-demand screen capture"` in **Controls -> Screen vision** (or set `"screen_capture_enabled": true` above), wake Softwake, and ask **`"What is this error on my screen?"`**. Confirm via the Mini-Bar banner or by saying `"confirm"`:
   - With `"provider": "auto"` (or `"xai"`), Softwake uses xAI Vision (`grok-2-vision-latest`) when signed in.
   - With `"provider": "local"` (or `"auto"` when offline, e.g. on `spencenb`), Softwake sends the downscaled JPEG frame to `vision.local_endpoint` (`llama-server` / Ollama multimodal model such as `qwen2.5-vl`).
 
 ---
 
-## Sleek Glass Mini-Bar UI (`softwake-ui`)
+## Glass Mini-Bar UI (`softwake-ui`)
 
 Launch `softwaked serve` and `softwake-ui`:
 
-- **Two seamlessly switchable modes:** Starts in a compact, frameless frosted-glass **Mini-Bar** pill (`440×64`, always-on-top, transparent) and expands on demand to the **Full HUD** drawer (`360×460`) with transcript feed, audio level meter, and setup banner.
-- **Inline Tier 2 Confirm/Cancel & Screen Capture flash:** When a Tier 2 tool awaits approval, the Mini-Bar temporarily expands (`440×124`, bottom-right anchored without overwriting `hud-position.json`) to show a frosted amber confirmation pill with tool badge, summary, live countdown bar, and **Confirm** / **Cancel** buttons (surfacing the HUD if hidden to the tray). Every `capture_screen` invocation flashes a high-contrast cyan shutter border + `SCREEN` badge for at least `1.4 s`.
+- **Two switchable modes:** Starts in a compact, frameless frosted-glass **Mini-Bar** pill (`440×64`, always-on-top, transparent) and expands on demand to the **Full HUD** drawer (`360×460`) with transcript feed, audio level meter, and setup banner.
+- **2-row Tier 2 confirmation banner & `run_shell` danger card:** When a Tier 2 tool awaits approval, the Mini-Bar expands temporarily (`440×156` standard, or `440×228` for multi-line `run_shell` commands / tainted sessions — anchored bottom-right without overwriting `hud-position.json`, surfacing the HUD if hidden to the tray). Standard and MCP tools show an amber banner with an optional left-aligned **Always allow** ghost button and right-aligned **Cancel** / **Confirm** buttons; `run_shell` switches to a red danger card (`"Run this command?"`) with wrapped monospace command text (never truncated), **Cancel** focused by default, a scroll-to-review gate that disables **Run** until long commands are scrolled to the end, and a red **Run** button. The live countdown always tracks the remaining time until the daemon's authoritative fail-closed timeout expires.
+- **Static `TAINT-YOLO` / `YOLO` badges & Screen Capture flash:** When `run_shell` is armed in `taint_aware_yolo` or `full_yolo`, a persistent static amber **`TAINT-YOLO`** or red **`YOLO`** badge stays visible on the Mini-Bar and Full HUD; clicking it opens Controls directly at the **Shell commands** card. Every `capture_screen` invocation flashes a high-contrast cyan shutter border + `SCREEN` badge for at least `1.4 s`.
 - **Live speech-to-input bar + Enter:** Spoken transcripts stream directly into the Mini-Bar input field while you talk; click or focus the field to type any prompt and press `Enter` to submit immediately (waking from `Sleep` automatically if needed).
 - **Status & quick actions:** Left status toggle switches `Sleep <-> Awake` (or `Resume` from `Hibernate`) with expressive state colors and animated pulse rings (`Listening`, `Thinking`, `Speaking`); right icons toggle mic mute, expand to Full HUD, or hide to the system tray.
 - **Drag persistence (Windows/X11 vs Wayland):** Drag the pill or HUD header anywhere on screen. On Windows and Linux X11, coordinates and mode persist atomically to `$XDG_CONFIG_HOME/softwake/hud-position.json` (clamped to monitor bounds, bottom-right anchored across mode toggles). On Linux Wayland, compositor-managed placement is respected gracefully without errors while persisting your chosen mode (`mini` / `full`).
 - **System tray:** Left-click the tray icon to hide/restore the bar in its current mode; right-click for `Show Mini-Bar`, `Show Full HUD`, `Hide Bar`, `Wake`, `Sleep`, `Controls…`, and `Quit`.
-- **Controls window:** Switch awake backends (`local` / `xai-s2s`) and xAI voice (`eve`, `ara`, `rex`, `sal`, `leo`), toggle HUD view, view the resolved soul directory with **Open Soul Folder** and **Reload Soul**, tune playback **Barge-In** sliders (`min_rms`, `hold_ms`, `vad_threshold`), edit and live-reload **Wake, Sleep & Hibernate Phrases**, configure **Tools & Screen Vision** (master toggle, confirmation timeout, `capture_screen` opt-in, Vision provider/models, Orca bridge, and MCP server toggles), and run xAI Device-Code OAuth sign-in / sign-out directly from the desktop UI.
+- **Controls window:** Switch awake backends (`local` / `xai-s2s`) and xAI voice (`eve`, `ara`, `rex`, `sal`, `leo`), toggle HUD view, view the resolved soul directory with **Open Soul Folder** and **Reload Soul**, tune playback **Barge-In** sliders (`min_rms`, `hold_ms`, `vad_threshold`), edit and live-reload **Wake, Sleep & Hibernate Phrases**, manage three dedicated tool cards (**Tools** with confirmation timeout, `"Run tools without asking"`, per-tool `[Ask | Always | Off]` rules for built-in tools plus overridden `mcp__*` tools, Orca bridge, and MCP server toggles; **Screen vision** with `capture_screen` opt-in and Vision provider/models; and **Shell commands** with `run_shell` opt-in, 3-way `Ask` / `Taint-Aware YOLO` / `Full YOLO` selector with 2-step Full YOLO confirmation, `reset_yolo_on_sleep`, and command timeout), and run xAI Device-Code OAuth sign-in / sign-out directly from the desktop UI.
 
 ### CLI Controls
 
