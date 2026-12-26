@@ -14,8 +14,17 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use softwake_ipc::{BargeInSettings, WakePhrasesSettings};
+use softwake_ipc::{
+    BargeInSettings, McpServerSummary, ToolTierWire, ToolsSettings, WakePhrasesSettings,
+};
 use softwake_soul::resolve_config_dir;
+use softwake_tools::{
+    AllowedAppConfig, DEFAULT_JPEG_QUALITY, DEFAULT_MAX_DIMENSION, McpServerConfig, McpTransport,
+    ToolTier,
+};
+use softwake_voice::{
+    DEFAULT_MAX_TOOL_STEPS, DEFAULT_XAI_VISION_MODEL, MAX_TOOL_STEPS, MIN_TOOL_STEPS,
+};
 use softwake_wake::{
     DEFAULT_HIBERNATE_PHRASES, DEFAULT_SLEEP_PHRASES, DEFAULT_WAKE_PHRASES, DefaultPhrases,
     validate_phrase,
@@ -41,6 +50,15 @@ pub const MIN_AEC_DELAY_MS: i32 = 0;
 /// Maximum allowed manual AEC3 delay override in milliseconds.
 pub const MAX_AEC_DELAY_MS: i32 = 600;
 
+/// Minimum allowed Tier 2 confirmation timeout in seconds.
+pub const MIN_CONFIRM_TIMEOUT_SECS: u64 = 5;
+
+/// Maximum allowed Tier 2 confirmation timeout in seconds.
+pub const MAX_CONFIRM_TIMEOUT_SECS: u64 = 120;
+
+/// Default Tier 2 confirmation timeout in seconds.
+pub const DEFAULT_CONFIRM_TIMEOUT_SECS: u64 = 20;
+
 /// Top-level persisted user settings (`config.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -51,6 +69,9 @@ pub struct UserConfig {
     pub barge_in: PersistedBargeInConfig,
     /// Configured wake, sleep, and hibernate phrases.
     pub phrases: PersistedPhrasesConfig,
+    /// Guarded tools, Orca bridge, allowlisted apps, MCP servers, and vision settings.
+    #[serde(default)]
+    pub tools: PersistedToolsConfig,
 }
 
 impl Default for UserConfig {
@@ -59,7 +80,185 @@ impl Default for UserConfig {
             version: USER_CONFIG_VERSION,
             barge_in: PersistedBargeInConfig::default(),
             phrases: PersistedPhrasesConfig::default(),
+            tools: PersistedToolsConfig::default(),
         }
+    }
+}
+
+/// Convert [`softwake_tools::ToolTier`] to wire [`ToolTierWire`].
+#[must_use]
+pub const fn tool_tier_to_wire(tier: ToolTier) -> ToolTierWire {
+    match tier {
+        ToolTier::ReadOnly => ToolTierWire::ReadOnly,
+        ToolTier::ConfirmRequired => ToolTierWire::ConfirmRequired,
+    }
+}
+
+/// Persisted built-in Orca CLI bridge configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersistedOrcaConfig {
+    /// Whether built-in Orca bridge tools are enabled (default `true`).
+    pub enabled: bool,
+    /// Optional explicit path/name for the `orca` CLI binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary: Option<String>,
+    /// Optional saved Orca environment selector (`--environment`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+}
+
+impl Default for PersistedOrcaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            binary: None,
+            environment: None,
+        }
+    }
+}
+
+/// Persisted multimodal vision backend configuration for `capture_screen`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersistedVisionConfig {
+    /// Vision provider selection (`"auto"`, `"xai"`, or `"local"`, default `"auto"`).
+    pub provider: String,
+    /// xAI Vision model identifier (default `"grok-2-vision-latest"`).
+    pub xai_model: String,
+    /// Optional local OpenAI-compatible multimodal endpoint URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_endpoint: Option<String>,
+    /// Optional local multimodal model identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_model: Option<String>,
+    /// Maximum screenshot width/height after aspect-preserving downscale (default `1280`).
+    pub max_dimension: u32,
+    /// Initial JPEG encode quality (`10..=100`, default `80`).
+    pub jpeg_quality: u8,
+}
+
+impl Default for PersistedVisionConfig {
+    fn default() -> Self {
+        Self {
+            provider: "auto".to_owned(),
+            xai_model: DEFAULT_XAI_VISION_MODEL.to_owned(),
+            local_endpoint: None,
+            local_model: None,
+            max_dimension: DEFAULT_MAX_DIMENSION,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+        }
+    }
+}
+
+/// Persisted Phase 2 guarded tools configuration inside `config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersistedToolsConfig {
+    /// Master switch enabling tool calling while `Awake` (default `true`).
+    pub enabled: bool,
+    /// Tier 2 confirmation timeout in seconds (`5..=120`, default `20`).
+    pub confirm_timeout_secs: u64,
+    /// Maximum multi-step tool loop iterations per local LLM turn (`1..=8`, default `4`).
+    pub max_tool_steps: usize,
+    /// Explicit privacy opt-in for single-frame `capture_screen` (default `false`).
+    pub screen_capture_enabled: bool,
+    /// Built-in Orca CLI bridge configuration.
+    pub orca: PersistedOrcaConfig,
+    /// Explicit allowlist of desktop applications for `launch_app`.
+    #[serde(default)]
+    pub allowed_apps: Vec<AllowedAppConfig>,
+    /// Configured MCP servers (stdio and/or Streamable HTTP).
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerConfig>,
+    /// Multimodal vision settings for `capture_screen`.
+    pub vision: PersistedVisionConfig,
+}
+
+impl Default for PersistedToolsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            confirm_timeout_secs: DEFAULT_CONFIRM_TIMEOUT_SECS,
+            max_tool_steps: DEFAULT_MAX_TOOL_STEPS,
+            screen_capture_enabled: false,
+            orca: PersistedOrcaConfig::default(),
+            allowed_apps: Vec::new(),
+            mcp_servers: Vec::new(),
+            vision: PersistedVisionConfig::default(),
+        }
+    }
+}
+
+fn trim_nonempty_opt(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+impl PersistedToolsConfig {
+    /// Convert to secret-redacted wire [`ToolsSettings`].
+    #[must_use]
+    pub fn to_ipc(&self) -> ToolsSettings {
+        let mcp_servers = self
+            .mcp_servers
+            .iter()
+            .map(|srv| McpServerSummary {
+                id: srv.id.clone(),
+                enabled: srv.enabled,
+                transport: match srv.transport {
+                    McpTransport::Stdio { .. } => "stdio".to_owned(),
+                    McpTransport::Http { .. } => "http".to_owned(),
+                },
+                default_tier: tool_tier_to_wire(srv.default_tier),
+            })
+            .collect();
+
+        ToolsSettings {
+            enabled: self.enabled,
+            confirm_timeout_secs: self.confirm_timeout_secs,
+            screen_capture_enabled: self.screen_capture_enabled,
+            vision_provider: self.vision.provider.clone(),
+            vision_xai_model: self.vision.xai_model.clone(),
+            vision_local_endpoint: self.vision.local_endpoint.clone(),
+            vision_local_model: self.vision.local_model.clone(),
+            orca_enabled: self.orca.enabled,
+            orca_environment: self.orca.environment.clone(),
+            mcp_servers,
+        }
+    }
+
+    /// Merge editable UI [`ToolsSettings`] fields onto a clone of `self` WITHOUT
+    /// wiping `allowed_apps`, `orca.binary`, `max_tool_steps`, `vision.max_dimension`,
+    /// `vision.jpeg_quality`, or MCP `command`/`args`/`env`/`url`/`headers`.
+    #[must_use]
+    pub fn merge_ipc(&self, incoming: &ToolsSettings) -> Self {
+        let mut next = self.clone();
+        next.enabled = incoming.enabled;
+        next.confirm_timeout_secs = incoming.confirm_timeout_secs;
+        next.screen_capture_enabled = incoming.screen_capture_enabled;
+
+        next.vision.provider = incoming.vision_provider.trim().to_ascii_lowercase();
+        let xai_model = incoming.vision_xai_model.trim();
+        next.vision.xai_model = if xai_model.is_empty() {
+            DEFAULT_XAI_VISION_MODEL.to_owned()
+        } else {
+            xai_model.to_owned()
+        };
+        next.vision.local_endpoint = trim_nonempty_opt(incoming.vision_local_endpoint.as_deref());
+        next.vision.local_model = trim_nonempty_opt(incoming.vision_local_model.as_deref());
+
+        next.orca.enabled = incoming.orca_enabled;
+        next.orca.environment = trim_nonempty_opt(incoming.orca_environment.as_deref());
+
+        for summary in &incoming.mcp_servers {
+            if let Some(existing) = next.mcp_servers.iter_mut().find(|s| s.id == summary.id) {
+                existing.enabled = summary.enabled;
+            }
+        }
+
+        next
     }
 }
 
@@ -330,6 +529,50 @@ pub fn validate_phrases(cfg: &PersistedPhrasesConfig) -> Result<DefaultPhrases, 
     Ok(validated)
 }
 
+/// Validate persisted tools configuration bounds (`confirm_timeout_secs` in `5..=120`,
+/// `max_tool_steps` in `1..=8`, vision provider in `auto|xai|local`, and JPEG/dimension bounds).
+///
+/// # Errors
+///
+/// Returns a human-readable validation error if any field is invalid.
+pub fn validate_tools(cfg: &PersistedToolsConfig) -> Result<(), String> {
+    if !(MIN_CONFIRM_TIMEOUT_SECS..=MAX_CONFIRM_TIMEOUT_SECS).contains(&cfg.confirm_timeout_secs) {
+        return Err(format!(
+            "tools confirm_timeout_secs `{}` out of range (expected {MIN_CONFIRM_TIMEOUT_SECS}..={MAX_CONFIRM_TIMEOUT_SECS})",
+            cfg.confirm_timeout_secs
+        ));
+    }
+    if !(MIN_TOOL_STEPS..=MAX_TOOL_STEPS).contains(&cfg.max_tool_steps) {
+        return Err(format!(
+            "tools max_tool_steps `{}` out of range (expected {MIN_TOOL_STEPS}..={MAX_TOOL_STEPS})",
+            cfg.max_tool_steps
+        ));
+    }
+    let provider = cfg.vision.provider.trim().to_ascii_lowercase();
+    if !matches!(provider.as_str(), "auto" | "xai" | "local") {
+        return Err(format!(
+            "tools vision.provider `{}` is invalid (expected auto, xai, or local)",
+            cfg.vision.provider
+        ));
+    }
+    if cfg.vision.xai_model.trim().is_empty() {
+        return Err("tools vision.xai_model cannot be empty".to_owned());
+    }
+    if !(64..=4096).contains(&cfg.vision.max_dimension) {
+        return Err(format!(
+            "tools vision.max_dimension `{}` out of range (expected 64..=4096)",
+            cfg.vision.max_dimension
+        ));
+    }
+    if !(10..=100).contains(&cfg.vision.jpeg_quality) {
+        return Err(format!(
+            "tools vision.jpeg_quality `{}` out of range (expected 10..=100)",
+            cfg.vision.jpeg_quality
+        ));
+    }
+    Ok(())
+}
+
 /// Load [`UserConfig`] from `path`.
 ///
 /// Returns `Ok(UserConfig::default())` if `path` does not exist.
@@ -424,12 +667,17 @@ pub fn save(cfg: &UserConfig) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use softwake_ipc::{McpServerSummary, ToolTierWire, ToolsSettings};
+    use softwake_tools::{AllowedAppConfig, McpServerConfig, McpTransport, ToolTier};
+
     use super::{
-        PersistedBargeInConfig, PersistedPhrasesConfig, USER_CONFIG_VERSION, UserConfig, load_from,
-        save_to, validate_barge_in, validate_phrases,
+        PersistedBargeInConfig, PersistedOrcaConfig, PersistedPhrasesConfig, PersistedToolsConfig,
+        PersistedVisionConfig, USER_CONFIG_VERSION, UserConfig, load_from, save_to,
+        validate_barge_in, validate_phrases, validate_tools,
     };
 
     fn temp_config_path(tag: &str) -> std::path::PathBuf {
@@ -456,6 +704,17 @@ mod tests {
 
         validate_barge_in(&cfg.barge_in).expect("default barge-in valid");
         validate_phrases(&cfg.phrases).expect("default phrases valid");
+        validate_tools(&cfg.tools).expect("default tools valid");
+
+        assert!(cfg.tools.enabled);
+        assert_eq!(cfg.tools.confirm_timeout_secs, 20);
+        assert_eq!(cfg.tools.max_tool_steps, 4);
+        assert!(!cfg.tools.screen_capture_enabled);
+        assert!(cfg.tools.orca.enabled);
+        assert_eq!(cfg.tools.vision.provider, "auto");
+        assert_eq!(cfg.tools.vision.xai_model, "grok-2-vision-latest");
+        assert_eq!(cfg.tools.vision.max_dimension, 1280);
+        assert_eq!(cfg.tools.vision.jpeg_quality, 80);
     }
 
     #[test]
@@ -479,6 +738,41 @@ mod tests {
                 wake: vec!["hey nova".to_owned(), "softwake".to_owned()],
                 sleep: vec!["nova sleep".to_owned()],
                 hibernate: vec![],
+            },
+            tools: PersistedToolsConfig {
+                enabled: true,
+                confirm_timeout_secs: 35,
+                max_tool_steps: 6,
+                screen_capture_enabled: true,
+                orca: PersistedOrcaConfig {
+                    enabled: true,
+                    binary: Some("/usr/local/bin/orca".to_owned()),
+                    environment: Some("prod".to_owned()),
+                },
+                allowed_apps: vec![AllowedAppConfig {
+                    alias: "firefox".to_owned(),
+                    binary: "/usr/bin/firefox".to_owned(),
+                    args: vec!["--new-window".to_owned()],
+                }],
+                mcp_servers: vec![McpServerConfig {
+                    id: "notes".to_owned(),
+                    enabled: true,
+                    transport: McpTransport::Stdio {
+                        command: "npx".to_owned(),
+                        args: vec!["-y".to_owned(), "mcp-notes".to_owned()],
+                        env: BTreeMap::from([("SECRET_TOKEN".to_owned(), "shh".to_owned())]),
+                    },
+                    default_tier: ToolTier::ConfirmRequired,
+                    tool_tiers: BTreeMap::new(),
+                }],
+                vision: PersistedVisionConfig {
+                    provider: "local".to_owned(),
+                    xai_model: "grok-2-vision-latest".to_owned(),
+                    local_endpoint: Some("http://127.0.0.1:8080/v1/chat/completions".to_owned()),
+                    local_model: Some("qwen2.5-vl".to_owned()),
+                    max_dimension: 1024,
+                    jpeg_quality: 75,
+                },
             },
         };
 
@@ -505,8 +799,191 @@ mod tests {
         assert!((loaded.barge_in.vad_threshold - 0.65).abs() < 1e-6);
         assert_eq!(loaded.barge_in.aec_delay_ms, None);
         assert_eq!(loaded.phrases, PersistedPhrasesConfig::default());
+        assert_eq!(loaded.tools, PersistedToolsConfig::default());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_tools_enforces_timeout_steps_and_vision_bounds() {
+        let base = PersistedToolsConfig::default();
+        validate_tools(&base).expect("default tools valid");
+
+        for bad in [
+            PersistedToolsConfig {
+                confirm_timeout_secs: 4,
+                ..base.clone()
+            },
+            PersistedToolsConfig {
+                confirm_timeout_secs: 121,
+                ..base.clone()
+            },
+            PersistedToolsConfig {
+                max_tool_steps: 0,
+                ..base.clone()
+            },
+            PersistedToolsConfig {
+                max_tool_steps: 9,
+                ..base.clone()
+            },
+            PersistedToolsConfig {
+                vision: PersistedVisionConfig {
+                    provider: "anthropic".to_owned(),
+                    ..base.vision.clone()
+                },
+                ..base.clone()
+            },
+            PersistedToolsConfig {
+                vision: PersistedVisionConfig {
+                    xai_model: "   ".to_owned(),
+                    ..base.vision.clone()
+                },
+                ..base.clone()
+            },
+            PersistedToolsConfig {
+                vision: PersistedVisionConfig {
+                    max_dimension: 32,
+                    ..base.vision.clone()
+                },
+                ..base.clone()
+            },
+            PersistedToolsConfig {
+                vision: PersistedVisionConfig {
+                    jpeg_quality: 5,
+                    ..base.vision.clone()
+                },
+                ..base
+            },
+        ] {
+            assert!(validate_tools(&bad).is_err(), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn tools_ipc_conversion_redacts_secrets_and_merge_preserves_apps_and_mcp_details() {
+        let original = PersistedToolsConfig {
+            enabled: true,
+            confirm_timeout_secs: 20,
+            max_tool_steps: 6,
+            screen_capture_enabled: false,
+            orca: PersistedOrcaConfig {
+                enabled: true,
+                binary: Some("/opt/orca/bin/orca".to_owned()),
+                environment: Some("staging".to_owned()),
+            },
+            allowed_apps: vec![AllowedAppConfig {
+                alias: "terminal".to_owned(),
+                binary: "/usr/bin/alacritty".to_owned(),
+                args: vec!["--title".to_owned(), "Work".to_owned()],
+            }],
+            mcp_servers: vec![
+                McpServerConfig {
+                    id: "local-fs".to_owned(),
+                    enabled: true,
+                    transport: McpTransport::Stdio {
+                        command: "/usr/bin/mcp-fs".to_owned(),
+                        args: vec!["--root".to_owned(), "/tmp".to_owned()],
+                        env: BTreeMap::from([("API_SECRET".to_owned(), "super-secret".to_owned())]),
+                    },
+                    default_tier: ToolTier::ReadOnly,
+                    tool_tiers: BTreeMap::from([("delete".to_owned(), ToolTier::ConfirmRequired)]),
+                },
+                McpServerConfig {
+                    id: "remote-api".to_owned(),
+                    enabled: false,
+                    transport: McpTransport::Http {
+                        url: "https://mcp.example.com/rpc".to_owned(),
+                        headers: BTreeMap::from([(
+                            "Authorization".to_owned(),
+                            "Bearer top-secret".to_owned(),
+                        )]),
+                    },
+                    default_tier: ToolTier::ConfirmRequired,
+                    tool_tiers: BTreeMap::new(),
+                },
+            ],
+            vision: PersistedVisionConfig {
+                provider: "auto".to_owned(),
+                xai_model: "grok-2-vision-latest".to_owned(),
+                local_endpoint: None,
+                local_model: None,
+                max_dimension: 1024,
+                jpeg_quality: 72,
+            },
+        };
+
+        // Wire summary must never leak env vars, auth headers, commands, or URLs.
+        let wire = original.to_ipc();
+        let wire_json = serde_json::to_string(&wire).expect("encode wire");
+        assert!(!wire_json.contains("super-secret"));
+        assert!(!wire_json.contains("top-secret"));
+        assert!(!wire_json.contains("/usr/bin/mcp-fs"));
+        assert!(!wire_json.contains("mcp.example.com"));
+        assert_eq!(wire.mcp_servers.len(), 2);
+        assert_eq!(wire.mcp_servers[0].transport, "stdio");
+        assert_eq!(wire.mcp_servers[0].default_tier, ToolTierWire::ReadOnly);
+        assert_eq!(wire.mcp_servers[1].transport, "http");
+        assert_eq!(
+            wire.mcp_servers[1].default_tier,
+            ToolTierWire::ConfirmRequired
+        );
+
+        // Merging IPC settings updates toggles without wiping allowed_apps, binary, or MCP details.
+        let incoming = ToolsSettings {
+            enabled: true,
+            confirm_timeout_secs: 45,
+            screen_capture_enabled: true,
+            vision_provider: "local".to_owned(),
+            vision_xai_model: "grok-2-vision-latest".to_owned(),
+            vision_local_endpoint: Some("http://127.0.0.1:8080".to_owned()),
+            vision_local_model: Some("vl-model".to_owned()),
+            orca_enabled: false,
+            orca_environment: Some("prod".to_owned()),
+            mcp_servers: vec![
+                McpServerSummary {
+                    id: "local-fs".to_owned(),
+                    enabled: false,
+                    transport: "stdio".to_owned(),
+                    default_tier: ToolTierWire::ReadOnly,
+                },
+                McpServerSummary {
+                    id: "remote-api".to_owned(),
+                    enabled: true,
+                    transport: "http".to_owned(),
+                    default_tier: ToolTierWire::ConfirmRequired,
+                },
+            ],
+        };
+        let merged = original.merge_ipc(&incoming);
+        assert_eq!(merged.confirm_timeout_secs, 45);
+        assert!(merged.screen_capture_enabled);
+        assert_eq!(merged.max_tool_steps, 6);
+        assert!(!merged.orca.enabled);
+        assert_eq!(merged.orca.binary.as_deref(), Some("/opt/orca/bin/orca"));
+        assert_eq!(merged.orca.environment.as_deref(), Some("prod"));
+        assert_eq!(merged.allowed_apps, original.allowed_apps);
+        assert_eq!(merged.vision.max_dimension, 1024);
+        assert_eq!(merged.vision.jpeg_quality, 72);
+        assert_eq!(merged.vision.provider, "local");
+        assert_eq!(
+            merged.vision.local_endpoint.as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert!(!merged.mcp_servers[0].enabled);
+        assert_eq!(
+            merged.mcp_servers[0].transport,
+            original.mcp_servers[0].transport
+        );
+        assert_eq!(
+            merged.mcp_servers[0].tool_tiers,
+            original.mcp_servers[0].tool_tiers
+        );
+        assert!(merged.mcp_servers[1].enabled);
+        assert_eq!(
+            merged.mcp_servers[1].transport,
+            original.mcp_servers[1].transport
+        );
     }
 
     #[test]

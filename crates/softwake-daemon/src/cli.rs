@@ -29,8 +29,9 @@ use tracing_subscriber::EnvFilter;
 
 use crate::audio_loop::BargeInConfig;
 use crate::config::{
-    PersistedBargeInConfig, PersistedPhrasesConfig, UserConfig, default_config_path,
-    load_from as load_config_from, validate_barge_in, validate_phrases,
+    PersistedBargeInConfig, PersistedPhrasesConfig, PersistedToolsConfig, UserConfig,
+    default_config_path, load_from as load_config_from, validate_barge_in, validate_phrases,
+    validate_tools,
 };
 use crate::doctor::{DoctorOptions, format_doctor_report, run_doctor};
 use crate::serve::{self, ServeOptions};
@@ -238,7 +239,7 @@ where
 
             let config_path = default_config_path();
             opts.config_path.clone_from(&config_path);
-            let (resolved_barge_in, resolved_phrases) = match resolve_serve_settings(
+            let (resolved_barge_in, resolved_phrases, resolved_tools) = match resolve_serve_settings(
                 config_path.as_deref(),
                 barge_in_enabled,
                 barge_in_ms,
@@ -257,6 +258,7 @@ where
             };
             opts.barge_in = resolved_barge_in;
             opts.phrases = resolved_phrases;
+            opts.tools = resolved_tools;
 
             match serve::run(&opts) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -880,7 +882,7 @@ fn resolve_serve_settings(
     wake_phrases: &[String],
     sleep_phrases: &[String],
     hibernate_phrases: &[String],
-) -> Result<(BargeInConfig, DefaultPhrases), String> {
+) -> Result<(BargeInConfig, DefaultPhrases, PersistedToolsConfig), String> {
     let loaded = match config_path {
         Some(path) => match load_config_from(path) {
             Ok(cfg) => cfg,
@@ -918,6 +920,17 @@ fn resolve_serve_settings(
         }
     };
 
+    let persisted_tools = match validate_tools(&loaded.tools) {
+        Ok(()) => loaded.tools,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "invalid tools in persisted config.json; falling back to defaults"
+            );
+            PersistedToolsConfig::default()
+        }
+    };
+
     // Layer 3: Explicit CLI overrides.
     if let Some(enabled) = barge_in_enabled {
         persisted_barge_in.enabled = enabled;
@@ -947,7 +960,11 @@ fn resolve_serve_settings(
     }
     let validated_phrases = validate_phrases(&persisted_phrases)?;
 
-    Ok((persisted_barge_in.to_runtime(), validated_phrases))
+    Ok((
+        persisted_barge_in.to_runtime(),
+        validated_phrases,
+        persisted_tools,
+    ))
 }
 
 fn parse_setup<I>(mut iter: I, verbosity: &mut u8) -> Result<Mode, String>
@@ -1240,7 +1257,9 @@ mod tests {
     use super::{
         CtlAction, Mode, ParsedCli, default_log_directive, parse_args, resolve_serve_settings,
     };
-    use crate::config::{PersistedBargeInConfig, PersistedPhrasesConfig, UserConfig, save_to};
+    use crate::config::{
+        PersistedBargeInConfig, PersistedPhrasesConfig, PersistedToolsConfig, UserConfig, save_to,
+    };
     use crate::setup::SttChoice;
 
     fn args(items: &[&str]) -> Vec<String> {
@@ -1616,7 +1635,7 @@ mod tests {
         let cfg_path = dir.join("config.json");
 
         // 1. Missing config.json -> tuned defaults.
-        let (default_bi, default_ph) =
+        let (default_bi, default_ph, _default_tools) =
             resolve_serve_settings(Some(&cfg_path), None, None, None, None, None, &[], &[], &[])
                 .expect("defaults");
         assert!(default_bi.enabled);
@@ -1648,10 +1667,11 @@ mod tests {
                 sleep: vec!["nova sleep".to_owned()],
                 hibernate: vec!["nova hibernate".to_owned()],
             },
+            tools: PersistedToolsConfig::default(),
         };
         save_to(&cfg_path, &persisted).expect("save config.json");
 
-        let (from_disk_bi, from_disk_ph) =
+        let (from_disk_bi, from_disk_ph, _from_disk_tools) =
             resolve_serve_settings(Some(&cfg_path), None, None, None, None, None, &[], &[], &[])
                 .expect("from disk");
         assert!(!from_disk_bi.enabled);
@@ -1677,7 +1697,7 @@ mod tests {
         );
 
         // 3. Explicit CLI overrides win over config.json while preserving un-overridden fields.
-        let (cli_bi, cli_ph) = resolve_serve_settings(
+        let (cli_bi, cli_ph, _cli_tools) = resolve_serve_settings(
             Some(&cfg_path),
             Some(true),
             Some(180),
@@ -1735,9 +1755,10 @@ mod tests {
                 sleep: vec!["go to sleep".to_owned()],
                 hibernate: vec![],
             },
+            tools: PersistedToolsConfig::default(),
         };
         save_to(&cfg_path, &bad_disk).expect("save bad config.json");
-        let (_bi, fallback_ph) =
+        let (_bi, fallback_ph, _fallback_tools) =
             resolve_serve_settings(Some(&cfg_path), None, None, None, None, None, &[], &[], &[])
                 .expect("fallback on invalid saved phrases");
         assert_eq!(

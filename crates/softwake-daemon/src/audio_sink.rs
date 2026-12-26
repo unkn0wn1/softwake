@@ -39,6 +39,9 @@ pub enum AudioControl {
     SetVoiceState(VoiceState),
     /// Mirror the supervisor's active [`TurnPhase`] onto the audio loop.
     SetTurnPhase(TurnPhase),
+    /// Allow short spoken utterances (e.g. "confirm"/"cancel") during `TurnPhase::Thinking`
+    /// while a Tier 2 tool confirmation is pending.
+    SetAwaitingConfirmation(bool),
     /// Switch between local utterance buffering and continuous S2S mic streaming.
     SetAwakeAudioMode(AwakeAudioMode),
     /// Attach or detach the bounded S2S outbound PCM16 mic stream sender.
@@ -100,6 +103,10 @@ impl fmt::Debug for AudioControl {
             Self::SetTurnPhase(phase) => {
                 formatter.debug_tuple("SetTurnPhase").field(phase).finish()
             }
+            Self::SetAwaitingConfirmation(awaiting) => formatter
+                .debug_tuple("SetAwaitingConfirmation")
+                .field(awaiting)
+                .finish(),
             Self::SetAwakeAudioMode(mode) => formatter
                 .debug_tuple("SetAwakeAudioMode")
                 .field(mode)
@@ -177,6 +184,15 @@ impl ActiveCancel {
         guard.cancel();
         *guard = fresh.clone();
         fresh
+    }
+
+    /// Clone the currently installed turn cancellation token.
+    #[must_use]
+    pub fn current(&self) -> CancelToken {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Whether the currently installed token has been cancelled.

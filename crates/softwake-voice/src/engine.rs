@@ -119,6 +119,11 @@ where
         self
     }
 
+    /// Update the maximum number of tool-calling steps per turn (clamped to `1..=8`).
+    pub fn set_max_tool_steps(&mut self, max_tool_steps: usize) {
+        self.max_tool_steps = max_tool_steps.clamp(MIN_TOOL_STEPS, MAX_TOOL_STEPS);
+    }
+
     /// Configured maximum number of tool-calling steps per turn (`1..=8`).
     #[must_use]
     pub const fn max_tool_steps(&self) -> usize {

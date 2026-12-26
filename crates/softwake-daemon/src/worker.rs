@@ -12,12 +12,18 @@ use std::time::Instant;
 
 use softwake_voice::{
     AudioSink, CancelToken, ConversationEngine, LlmBackend, LocalConversationEngine, SttEngine,
-    TtsEngine, TurnEvent, TurnOutcome, VoiceError,
+    ToolTurnDispatcher, TtsEngine, TurnEvent, TurnOutcome, VoiceError,
 };
 
 use crate::audio_sink::PlaybackAudioSink;
 use crate::s2s_bridge::{S2sBridgeHandle, S2sProvider, S2sSessionConfig};
 use crate::supervisor::SupervisorMsg;
+use crate::tools_runtime::{DaemonToolDispatcher, ToolsRuntime};
+
+/// Side-channel STT callback used to transcribe short spoken confirmation utterances
+/// (`"confirm"` / `"cancel"`) while the worker thread is blocked waiting on `ConfirmationHub`.
+pub type ConfirmationTranscriber =
+    Arc<dyn Fn(&[f32], &CancelToken) -> Result<String, VoiceError> + Send + Sync>;
 
 /// Commands dispatched from Supervisor to the Conversation Worker thread.
 pub enum WorkerCmd {
@@ -62,6 +68,10 @@ pub enum WorkerCmd {
         /// User message text.
         text: String,
     },
+    /// Refresh tool definitions on an active S2S session after live settings updates.
+    S2sRefreshTools,
+    /// Update `max_tool_steps` on the local conversation engine.
+    UpdateMaxToolSteps(usize),
     /// Synchronously clear history and tear down active stream / S2S thread / managed `llama-server`.
     Shutdown {
         /// Acknowledged only after [`DaemonConversationEngine::shutdown`] and any S2S thread join complete.
@@ -78,6 +88,23 @@ pub enum WorkerCmd {
 pub trait DaemonConversationEngine: Send + 'static {
     /// Prepare backend resources upon entering `Awake` (default no-op).
     fn prepare(&mut self) {}
+
+    /// Attach or replace a [`ToolTurnDispatcher`] and `max_tool_steps` cap (default no-op).
+    fn set_tool_dispatcher(
+        &mut self,
+        _dispatcher: Option<Box<dyn ToolTurnDispatcher>>,
+        _max_tool_steps: usize,
+    ) {
+    }
+
+    /// Update the local multi-step tool loop cap (default no-op).
+    fn set_max_tool_steps(&mut self, _max_tool_steps: usize) {}
+
+    /// Optional shared STT callback for transcribing spoken Tier 2 confirmation utterances
+    /// off the blocked worker thread.
+    fn confirmation_transcriber(&self) -> Option<ConfirmationTranscriber> {
+        None
+    }
 
     /// Execute one audio turn through STT -> LLM -> TTS -> [`AudioSink`].
     ///
@@ -159,6 +186,42 @@ impl<S: SttEngine> SttEngine for TextOverrideStt<S> {
     }
 }
 
+/// Thread-safe shared [`SttEngine`] wrapper allowing spoken Tier 2 confirmation
+/// utterances to be transcribed off the blocked worker thread without deadlock.
+#[derive(Debug)]
+pub struct SharedStt<S> {
+    inner: Arc<Mutex<S>>,
+}
+
+impl<S> Clone for SharedStt<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<S> SharedStt<S> {
+    /// Wrap `inner` in an `Arc<Mutex<S>>`.
+    #[must_use]
+    pub fn new(inner: S) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(inner)),
+        }
+    }
+}
+
+impl<S: SttEngine> SttEngine for SharedStt<S> {
+    fn transcribe(
+        &mut self,
+        pcm_16khz: &[f32],
+        cancel: &CancelToken,
+    ) -> Result<String, VoiceError> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.transcribe(pcm_16khz, cancel)
+    }
+}
+
 /// [`DaemonConversationEngine`] built directly on [`LocalConversationEngine`].
 ///
 /// Routes both spoken audio turns and typed [`WorkerCmd::RunTextTurn`] turns
@@ -171,7 +234,8 @@ where
     L: LlmBackend + Send + 'static,
     T: TtsEngine + Send + 'static,
 {
-    engine: LocalConversationEngine<TextOverrideStt<S>, L, T>,
+    engine: LocalConversationEngine<TextOverrideStt<SharedStt<S>>, L, T>,
+    shared_stt: SharedStt<S>,
     override_text: Arc<Mutex<Option<String>>>,
 }
 
@@ -184,16 +248,18 @@ where
     /// Construct an adapter owning `stt`, `llm`, and `tts`.
     #[must_use]
     pub fn new(stt: S, llm: L, tts: T) -> Self {
-        let (wrapped_stt, override_text) = TextOverrideStt::new(stt);
+        let shared_stt = SharedStt::new(stt);
+        let (wrapped_stt, override_text) = TextOverrideStt::new(shared_stt.clone());
         Self {
             engine: LocalConversationEngine::new(wrapped_stt, llm, tts),
+            shared_stt,
             override_text,
         }
     }
 
     /// Borrow the underlying [`LocalConversationEngine`].
     #[must_use]
-    pub const fn engine(&self) -> &LocalConversationEngine<TextOverrideStt<S>, L, T> {
+    pub const fn engine(&self) -> &LocalConversationEngine<TextOverrideStt<SharedStt<S>>, L, T> {
         &self.engine
     }
 }
@@ -204,6 +270,26 @@ where
     L: LlmBackend + Send + 'static,
     T: TtsEngine + Send + 'static,
 {
+    fn set_tool_dispatcher(
+        &mut self,
+        dispatcher: Option<Box<dyn ToolTurnDispatcher>>,
+        max_tool_steps: usize,
+    ) {
+        self.engine.set_tool_dispatcher(dispatcher);
+        self.engine.set_max_tool_steps(max_tool_steps);
+    }
+
+    fn set_max_tool_steps(&mut self, max_tool_steps: usize) {
+        self.engine.set_max_tool_steps(max_tool_steps);
+    }
+
+    fn confirmation_transcriber(&self) -> Option<ConfirmationTranscriber> {
+        let stt = self.shared_stt.clone();
+        Some(Arc::new(move |pcm, cancel| {
+            let mut guard = stt.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.transcribe(pcm, cancel)
+        }))
+    }
     fn run_audio_turn(
         &mut self,
         pcm_16khz: &[f32],
@@ -352,13 +438,21 @@ impl TtsEngine for BoxTts {
 /// # Panics
 ///
 /// Panics if the OS refuses to spawn the worker thread.
+#[allow(clippy::too_many_lines)]
 pub fn spawn_worker<E: DaemonConversationEngine>(
     mut engine: E,
     s2s_provider: Arc<dyn S2sProvider>,
+    tools_runtime: Arc<ToolsRuntime>,
     worker_rx: Receiver<WorkerCmd>,
     supervisor_tx: SyncSender<SupervisorMsg>,
     mut audio_sink: PlaybackAudioSink,
 ) -> JoinHandle<()> {
+    engine.set_tool_dispatcher(
+        Some(Box::new(DaemonToolDispatcher::new(Arc::clone(
+            &tools_runtime,
+        )))),
+        tools_runtime.max_tool_steps(),
+    );
     thread::Builder::new()
         .name("softwaked-conv-worker".to_owned())
         .spawn(move || {
@@ -367,6 +461,7 @@ pub fn spawn_worker<E: DaemonConversationEngine>(
                 match cmd {
                     WorkerCmd::PrepareSession => {
                         engine.prepare();
+                        tools_runtime.ensure_mcp_connected();
                     }
                     WorkerCmd::RunAudioTurn {
                         turn_id,
@@ -429,6 +524,14 @@ pub fn spawn_worker<E: DaemonConversationEngine>(
                         if let Some(handle) = &active_s2s {
                             handle.send_text_turn(text);
                         }
+                    }
+                    WorkerCmd::S2sRefreshTools => {
+                        if let Some(handle) = &active_s2s {
+                            handle.refresh_tools();
+                        }
+                    }
+                    WorkerCmd::UpdateMaxToolSteps(steps) => {
+                        engine.set_max_tool_steps(steps);
                     }
                     WorkerCmd::Shutdown { ack } => {
                         let start = Instant::now();

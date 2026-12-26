@@ -19,7 +19,8 @@ pub use socket::{
     resolve_socket_path_from,
 };
 pub use types::{
-    BargeInSettings, ClientMessage, Command, DaemonEvent, Event, IpcError, ModelCheckStatus,
-    PROTOCOL_VERSION, ResponseBody, ServerMessage, SetupStatus, SoulReport, Status, TurnPhase,
-    VoiceBackend, VoiceState, WakePhrasesSettings,
+    BargeInSettings, ClientMessage, Command, DaemonEvent, Event, IpcError, McpServerSummary,
+    ModelCheckStatus, PROTOCOL_VERSION, ResponseBody, ServerMessage, SetupStatus, SoulReport,
+    Status, ToolConfirmRequest, ToolTierWire, ToolsSettings, TurnPhase, VoiceBackend, VoiceState,
+    WakePhrasesSettings,
 };
