@@ -153,6 +153,7 @@ let phrasesDirty = false;
 let toolsDirty = false;
 let currentMcpServers = [];
 let currentPerToolOverrides = {};
+const dirtyOverrideTools = new Set();
 let selectedShellMode = "ask";
 let persistedShellMode = "ask";
 let currentAecDelayMs = null;
@@ -344,6 +345,7 @@ function renderPerToolPolicyRows() {
       btn.setAttribute("aria-pressed", String(isActive));
       btn.addEventListener("click", () => {
         currentPerToolOverrides[item.name] = choice.value;
+        dirtyOverrideTools.add(item.name);
         markToolsDirty();
       });
       seg.appendChild(btn);
@@ -518,8 +520,27 @@ function syncToolsFromDaemon(tools) {
   persistedShellMode = tools.shell_enabled
     ? normalizeShellMode(tools.shell_mode)
     : "ask";
-  if (toolsDirty) return;
-  applyToolsToInputs(tools);
+  if (!toolsDirty) {
+    dirtyOverrideTools.clear();
+    applyToolsToInputs(tools);
+    return;
+  }
+  if (tools.per_tool_overrides && typeof tools.per_tool_overrides === "object") {
+    let merged = false;
+    for (const [key, val] of Object.entries(tools.per_tool_overrides)) {
+      if (dirtyOverrideTools.has(key)) continue;
+      if (key === "run_shell" && val === "read_only") continue;
+      if (val === "read_only" || val === "confirm_required" || val === "disabled") {
+        if (currentPerToolOverrides[key] !== val) {
+          currentPerToolOverrides[key] = val;
+          merged = true;
+        }
+      }
+    }
+    if (merged) {
+      renderPerToolPolicyRows();
+    }
+  }
 }
 
 function renderPhase(phase) {
@@ -1006,6 +1027,7 @@ async function submitTools() {
   try {
     const status = await invoke("set_tools_settings", { tools: payload });
     toolsDirty = false;
+    dirtyOverrideTools.clear();
     persistedShellMode = shellMode;
     setError(null);
     renderStatus(status);
@@ -1037,6 +1059,7 @@ btnToolsApply.addEventListener("click", () => {
 
 btnToolsReset.addEventListener("click", async () => {
   toolsDirty = true;
+  dirtyOverrideTools.clear();
   applyToolsToInputs({
     ...DEFAULT_TOOLS,
     mcp_servers: currentMcpServers,

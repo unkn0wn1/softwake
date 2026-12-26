@@ -8,6 +8,7 @@ const miniConfirmTool = document.getElementById("mini-confirm-tool");
 const miniConfirmTitle = document.getElementById("mini-confirm-title");
 const miniConfirmTaint = document.getElementById("mini-confirm-taint");
 const miniConfirmSummary = document.getElementById("mini-confirm-summary");
+const miniConfirmScrollHint = document.getElementById("mini-confirm-scroll-hint");
 const miniConfirmCountdown = document.getElementById("mini-confirm-countdown");
 const miniConfirmProgress = document.getElementById("mini-confirm-progress");
 const miniConfirmAlways = document.getElementById("mini-confirm-always");
@@ -45,6 +46,7 @@ const hudConfirmTitle = document.getElementById("hud-confirm-title");
 const hudConfirmTaint = document.getElementById("hud-confirm-taint");
 const hudConfirmCountdown = document.getElementById("hud-confirm-countdown");
 const hudConfirmSummary = document.getElementById("hud-confirm-summary");
+const hudConfirmScrollHint = document.getElementById("hud-confirm-scroll-hint");
 const hudConfirmProgress = document.getElementById("hud-confirm-progress");
 const hudConfirmAlways = document.getElementById("hud-confirm-always");
 const hudConfirmApprove = document.getElementById("hud-confirm-approve");
@@ -66,6 +68,9 @@ const MAX_FEED_ITEMS = 40;
 const CONFIRM_TICK_MS = 250;
 const SCREEN_CAPTURE_MIN_MS = 1400;
 const SCREEN_CAPTURE_SAFETY_MS = 10000;
+const SHELL_SCROLL_HINT_TEXT =
+  "Command continues below — scroll to the end to review before running";
+const SHELL_SCROLL_LOCK_TITLE = "Scroll to the end of the command to enable Run";
 
 const GLYPH_SLEEP = `
   <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -136,7 +141,6 @@ let lastTurnCompleted = false;
 let activeConfirm = null;
 let confirmTimer = null;
 let confirmSubmitting = false;
-let confirmHovered = false;
 
 // Phase 2.5 YOLO warning badge state
 let currentTools = null;
@@ -162,19 +166,92 @@ function setMode(mode) {
   if (normalized === "mini" && activeConfirm) {
     syncMiniConfirmExpansion(true, activeConfirm.tall);
   }
+  if (activeConfirm && activeConfirm.isShell) {
+    requestAnimationFrame(() => {
+      evaluateShellScrollGate();
+      focusSafeCancelIfShell();
+    });
+  }
 }
 
-function setConfirmButtonsDisabled(disabled) {
-  miniConfirmAlways.disabled = disabled;
-  miniConfirmApprove.disabled = disabled;
-  miniConfirmCancel.disabled = disabled;
-  hudConfirmAlways.disabled = disabled;
-  hudConfirmApprove.disabled = disabled;
-  hudConfirmCancel.disabled = disabled;
+function applyConfirmButtonsState() {
+  const scrollLocked = Boolean(
+    activeConfirm && activeConfirm.scrollGateRequired && !activeConfirm.shellReviewed,
+  );
+  miniConfirmAlways.disabled = confirmSubmitting;
+  miniConfirmCancel.disabled = confirmSubmitting;
+  miniConfirmApprove.disabled = confirmSubmitting || scrollLocked;
+  miniConfirmApprove.title = scrollLocked ? SHELL_SCROLL_LOCK_TITLE : "";
+
+  hudConfirmAlways.disabled = confirmSubmitting;
+  hudConfirmCancel.disabled = confirmSubmitting;
+  hudConfirmApprove.disabled = confirmSubmitting || scrollLocked;
+  hudConfirmApprove.title = scrollLocked ? SHELL_SCROLL_LOCK_TITLE : "";
+}
+
+function setConfirmScrollHintsVisible(visible) {
+  const text = visible ? SHELL_SCROLL_HINT_TEXT : "";
+  miniConfirmScrollHint.textContent = text;
+  miniConfirmScrollHint.hidden = !visible;
+  hudConfirmScrollHint.textContent = text;
+  hudConfirmScrollHint.hidden = !visible;
+}
+
+function evaluateShellScrollGate() {
+  if (!activeConfirm || !activeConfirm.isShell) {
+    if (activeConfirm) {
+      activeConfirm.scrollGateRequired = false;
+    }
+    setConfirmScrollHintsVisible(false);
+    applyConfirmButtonsState();
+    return;
+  }
+
+  if (activeConfirm.shellReviewed) {
+    activeConfirm.scrollGateRequired = false;
+    setConfirmScrollHintsVisible(false);
+    applyConfirmButtonsState();
+    return;
+  }
+
+  const summaryEl =
+    currentMode === "mini" ? miniConfirmSummary : hudConfirmSummary;
+  const overflows = summaryEl.scrollHeight > summaryEl.clientHeight + 2;
+  const atBottom =
+    summaryEl.scrollTop + summaryEl.clientHeight >= summaryEl.scrollHeight - 4;
+
+  if (overflows && !atBottom) {
+    activeConfirm.scrollGateRequired = true;
+    setConfirmScrollHintsVisible(true);
+  } else {
+    if (overflows && atBottom) {
+      activeConfirm.shellReviewed = true;
+    }
+    activeConfirm.scrollGateRequired = false;
+    setConfirmScrollHintsVisible(false);
+  }
+  applyConfirmButtonsState();
+}
+
+function handleConfirmSummaryScroll(summaryEl) {
+  if (
+    !activeConfirm ||
+    !activeConfirm.isShell ||
+    !activeConfirm.scrollGateRequired ||
+    activeConfirm.shellReviewed
+  ) {
+    return;
+  }
+  if (summaryEl.scrollTop + summaryEl.clientHeight >= summaryEl.scrollHeight - 4) {
+    activeConfirm.shellReviewed = true;
+    activeConfirm.scrollGateRequired = false;
+    setConfirmScrollHintsVisible(false);
+    applyConfirmButtonsState();
+  }
 }
 
 function updateConfirmCountdown() {
-  if (!activeConfirm || confirmHovered) return;
+  if (!activeConfirm) return;
   const remainingMs = Math.max(0, activeConfirm.deadlineMs - Date.now());
   const remainingSecs = Math.ceil(remainingMs / 1000);
   const pct =
@@ -214,6 +291,9 @@ function showPendingConfirm(req) {
     if (currentMode === "mini") {
       syncMiniConfirmExpansion(true, activeConfirm.tall);
     }
+    if (activeConfirm.isShell) {
+      requestAnimationFrame(evaluateShellScrollGate);
+    }
     return;
   }
 
@@ -237,11 +317,12 @@ function showPendingConfirm(req) {
     taintReason,
     canAlwaysAllow,
     tall,
+    scrollGateRequired: false,
+    shellReviewed: false,
     timeoutMs,
     deadlineMs: Date.now() + timeoutMs,
   };
   confirmSubmitting = false;
-  confirmHovered = false;
 
   miniConfirmBar.classList.toggle("is-shell-danger", isShell);
   hudConfirmCard.classList.toggle("is-shell-danger", isShell);
@@ -255,6 +336,7 @@ function showPendingConfirm(req) {
   miniConfirmSummary.textContent = activeConfirm.summary;
   miniConfirmSummary.title = activeConfirm.summary;
   miniConfirmSummary.classList.toggle("is-shell-command", isShell);
+  miniConfirmSummary.scrollTop = 0;
 
   hudConfirmTool.textContent = toolName;
   hudConfirmTool.title = toolName;
@@ -264,6 +346,9 @@ function showPendingConfirm(req) {
   hudConfirmTaint.hidden = !taintReason;
   hudConfirmSummary.textContent = activeConfirm.summary;
   hudConfirmSummary.classList.toggle("is-shell-command", isShell);
+  hudConfirmSummary.scrollTop = 0;
+
+  setConfirmScrollHintsVisible(false);
 
   const alwaysTooltip = `Don't ask again for ${toolName}. Change this in Controls.`;
   miniConfirmAlways.hidden = !canAlwaysAllow;
@@ -277,13 +362,18 @@ function showPendingConfirm(req) {
   hudConfirmApprove.textContent = approveLabel;
   hudConfirmApprove.classList.toggle("is-shell-run", isShell);
 
-  setConfirmButtonsDisabled(false);
+  applyConfirmButtonsState();
   updateConfirmCountdown();
 
   miniConfirmBar.hidden = false;
   hudConfirmCard.hidden = false;
   syncMiniConfirmExpansion(true, tall);
-  focusSafeCancelIfShell();
+  if (isShell) {
+    requestAnimationFrame(() => {
+      evaluateShellScrollGate();
+      focusSafeCancelIfShell();
+    });
+  }
 
   confirmTimer = setInterval(updateConfirmCountdown, CONFIRM_TICK_MS);
 }
@@ -296,14 +386,16 @@ function clearPendingConfirm(expectedCallId = null) {
   stopConfirmTimer();
   activeConfirm = null;
   confirmSubmitting = false;
-  confirmHovered = false;
-  setConfirmButtonsDisabled(false);
+  setConfirmScrollHintsVisible(false);
+  applyConfirmButtonsState();
+
   miniConfirmBar.hidden = true;
   miniConfirmBar.classList.remove("is-shell-danger");
   miniConfirmTitle.hidden = true;
   miniConfirmTaint.hidden = true;
   miniConfirmTaint.textContent = "";
   miniConfirmSummary.classList.remove("is-shell-command");
+  miniConfirmSummary.scrollTop = 0;
   miniConfirmAlways.hidden = true;
   miniConfirmApprove.textContent = "Confirm";
   miniConfirmApprove.classList.remove("is-shell-run");
@@ -314,6 +406,7 @@ function clearPendingConfirm(expectedCallId = null) {
   hudConfirmTaint.hidden = true;
   hudConfirmTaint.textContent = "";
   hudConfirmSummary.classList.remove("is-shell-command");
+  hudConfirmSummary.scrollTop = 0;
   hudConfirmAlways.hidden = true;
   hudConfirmApprove.textContent = "Confirm";
   hudConfirmApprove.classList.remove("is-shell-run");
@@ -327,10 +420,13 @@ function clearPendingConfirm(expectedCallId = null) {
 
 async function respondToConfirm(approved, alwaysAllow = false) {
   if (!activeConfirm || confirmSubmitting || !invoke) return;
+  if (approved && activeConfirm.scrollGateRequired && !activeConfirm.shellReviewed) {
+    return;
+  }
   const callId = activeConfirm.callId;
   const allowPersist = Boolean(approved && alwaysAllow && activeConfirm.canAlwaysAllow);
   confirmSubmitting = true;
-  setConfirmButtonsDisabled(true);
+  applyConfirmButtonsState();
   try {
     const status = await invoke("respond_tool_confirm", {
       callId,
@@ -344,7 +440,7 @@ async function respondToConfirm(approved, alwaysAllow = false) {
     appendBubble("error", message);
     if (activeConfirm && activeConfirm.callId === callId) {
       confirmSubmitting = false;
-      setConfirmButtonsDisabled(false);
+      applyConfirmButtonsState();
     }
   }
 }
@@ -917,15 +1013,17 @@ hudConfirmAlways.addEventListener("click", () => respondToConfirm(true, true));
 hudConfirmApprove.addEventListener("click", () => respondToConfirm(true, false));
 hudConfirmCancel.addEventListener("click", () => respondToConfirm(false, false));
 
-for (const container of [miniConfirmBar, hudConfirmCard]) {
-  container.addEventListener("mouseenter", () => {
-    confirmHovered = true;
-  });
-  container.addEventListener("mouseleave", () => {
-    confirmHovered = false;
-    updateConfirmCountdown();
-  });
-}
+miniConfirmSummary.addEventListener("scroll", () =>
+  handleConfirmSummaryScroll(miniConfirmSummary),
+);
+hudConfirmSummary.addEventListener("scroll", () =>
+  handleConfirmSummaryScroll(hudConfirmSummary),
+);
+window.addEventListener("resize", () => {
+  if (activeConfirm && activeConfirm.isShell) {
+    requestAnimationFrame(evaluateShellScrollGate);
+  }
+});
 
 function openShellControls() {
   if (invoke) {

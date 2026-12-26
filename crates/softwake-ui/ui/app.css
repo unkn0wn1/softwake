@@ -249,6 +249,11 @@ input[type="text"]::placeholder {
   gap: 6px;
 }
 
+.tool-policy-taint-hint {
+  margin-top: 2px;
+  font-size: 0.74rem;
+}
+
 .tool-policy-row {
   display: flex;
   align-items: center;

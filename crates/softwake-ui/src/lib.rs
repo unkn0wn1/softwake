@@ -25,7 +25,7 @@ const HUD_MARGIN: f64 = 16.0;
 const MINI_WIDTH: f64 = 440.0;
 const MINI_HEIGHT: f64 = 64.0;
 const MINI_CONFIRM_HEIGHT: f64 = 156.0;
-const MINI_CONFIRM_TALL_HEIGHT: f64 = 196.0;
+const MINI_CONFIRM_TALL_HEIGHT: f64 = 228.0;
 const HUD_WIDTH: f64 = 360.0;
 const HUD_HEIGHT: f64 = 460.0;
 const MOVE_SAVE_DEBOUNCE: Duration = Duration::from_millis(200);
@@ -757,7 +757,7 @@ mod tests {
         );
         assert_eq!(
             effective_hud_dimensions(HudMode::Mini, ConfirmExpansion::Tall),
-            (440.0, 196.0)
+            (440.0, 228.0)
         );
         assert_eq!(
             effective_hud_dimensions(HudMode::Full, ConfirmExpansion::Collapsed),

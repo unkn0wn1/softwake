@@ -43,7 +43,7 @@ body[data-mode="full"] .mini-stack {
 }
 
 /* ==========================================================================
-   Compact Frameless Glass Mini-Bar (440x64, expands to 440x156 or 440x196 on confirm)
+   Compact Frameless Glass Mini-Bar (440x64, expands to 440x156 or 440x228 on confirm)
    ========================================================================== */
 
 .mini-stack {
@@ -205,12 +205,34 @@ body[data-mode="full"] .mini-stack {
 }
 
 .mini-confirm-summary.is-shell-command {
-  max-height: 54px;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 96px;
 }
 
 .hud-confirm-summary.is-shell-command {
   margin: 0 10px 6px;
-  max-height: 88px;
+  max-height: 136px;
+}
+
+.confirm-scroll-hint {
+  flex-shrink: 0;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: rgba(244, 63, 94, 0.14);
+  border: 1px solid rgba(244, 63, 94, 0.42);
+  color: #fecdd3;
+  font-size: 0.65rem;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.confirm-scroll-hint[hidden] {
+  display: none !important;
+}
+
+.hud-confirm-scroll-hint {
+  margin: 0 10px 6px;
 }
 
 .confirm-countdown {
