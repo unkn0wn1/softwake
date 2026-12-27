@@ -28,8 +28,56 @@ const btnHudMini = document.getElementById("btn-hud-mini");
 const btnHudFull = document.getElementById("btn-hud-full");
 const btnHudHide = document.getElementById("btn-hud-hide");
 
+const backendFieldGrid = document.getElementById("backend-field-grid");
 const backendSelect = document.getElementById("backend-select");
+const xaiVoiceField = document.getElementById("xai-voice-field");
 const xaiVoiceSelect = document.getElementById("xai-voice-select");
+const backendDesc = document.getElementById("backend-desc");
+const cascadedFields = document.getElementById("cascaded-fields");
+const btnPresetHybrid = document.getElementById("btn-preset-hybrid");
+const btnPresetCloudFast = document.getElementById("btn-preset-cloud-fast");
+const btnPresetCustom = document.getElementById("btn-preset-custom");
+const cascadedPresetHint = document.getElementById("cascaded-preset-hint");
+
+const cascadedSttBadge = document.getElementById("cascaded-stt-badge");
+const cascadedSttProvider = document.getElementById("cascaded-stt-provider");
+const cascadedSttKeySlot = document.getElementById("cascaded-stt-key-slot");
+const cascadedSttExtra = document.getElementById("cascaded-stt-extra");
+const cascadedSttModel = document.getElementById("cascaded-stt-model");
+const cascadedSttUrlOpen = document.getElementById("cascaded-stt-url-open");
+const cascadedSttAdvanced = document.getElementById("cascaded-stt-advanced");
+const cascadedSttAdvancedBody = document.getElementById("cascaded-stt-advanced-body");
+const cascadedSttUrlField = document.getElementById("cascaded-stt-url-field");
+const cascadedSttBaseUrl = document.getElementById("cascaded-stt-base-url");
+
+const cascadedLlmBadge = document.getElementById("cascaded-llm-badge");
+const cascadedLlmProvider = document.getElementById("cascaded-llm-provider");
+const cascadedLlmKeySlot = document.getElementById("cascaded-llm-key-slot");
+const cascadedLlmExtra = document.getElementById("cascaded-llm-extra");
+const cascadedLlmModel = document.getElementById("cascaded-llm-model");
+const cascadedLlmUrlOpen = document.getElementById("cascaded-llm-url-open");
+const cascadedLlmAdvanced = document.getElementById("cascaded-llm-advanced");
+const cascadedLlmAdvancedBody = document.getElementById("cascaded-llm-advanced-body");
+const cascadedLlmUrlField = document.getElementById("cascaded-llm-url-field");
+const cascadedLlmBaseUrl = document.getElementById("cascaded-llm-base-url");
+
+const cascadedTtsBadge = document.getElementById("cascaded-tts-badge");
+const cascadedTtsProvider = document.getElementById("cascaded-tts-provider");
+const cascadedTtsKeySlot = document.getElementById("cascaded-tts-key-slot");
+const cascadedTtsExtra = document.getElementById("cascaded-tts-extra");
+const cascadedTtsVoice = document.getElementById("cascaded-tts-voice");
+const cascadedTtsModel = document.getElementById("cascaded-tts-model");
+const cascadedTtsUrlOpen = document.getElementById("cascaded-tts-url-open");
+const cascadedTtsAdvanced = document.getElementById("cascaded-tts-advanced");
+const cascadedTtsAdvancedBody = document.getElementById("cascaded-tts-advanced-body");
+const cascadedTtsUrlField = document.getElementById("cascaded-tts-url-field");
+const cascadedTtsBaseUrl = document.getElementById("cascaded-tts-base-url");
+
+const allApiKeysSummary = document.getElementById("all-api-keys-summary");
+const allApiKeysList = document.getElementById("all-api-keys-list");
+
+const backendOk = document.getElementById("backend-ok");
+const backendError = document.getElementById("backend-error");
 const btnApplyBackend = document.getElementById("btn-apply-backend");
 
 const bargeInEnabled = document.getElementById("barge-in-enabled");
@@ -42,6 +90,8 @@ const bargeInMsVal = document.getElementById("barge-in-ms-val");
 const bargeInThresholdRow = document.getElementById("barge-in-threshold-row");
 const bargeInThreshold = document.getElementById("barge-in-threshold");
 const bargeInThresholdVal = document.getElementById("barge-in-threshold-val");
+const thinkingBargeInGroup = document.getElementById("thinking-barge-in-group");
+const cascadedThinkingBargeIn = document.getElementById("cascaded-thinking-barge-in");
 const bargeInOk = document.getElementById("barge-in-ok");
 const bargeInError = document.getElementById("barge-in-error");
 const btnApplyBargeIn = document.getElementById("btn-apply-barge-in");
@@ -91,6 +141,7 @@ const yoloConfirmDialog = document.getElementById("yolo-confirm-dialog");
 const btnYoloConfirmCancel = document.getElementById("btn-yolo-confirm-cancel");
 const btnYoloConfirmArm = document.getElementById("btn-yolo-confirm-arm");
 
+const cardXaiAccount = document.getElementById("card-xai-account");
 const xaiAuthBadge = document.getElementById("xai-auth-badge");
 const xaiAuthDetail = document.getElementById("xai-auth-detail");
 const xaiOauthBox = document.getElementById("xai-oauth-box");
@@ -99,6 +150,111 @@ const btnOpenXaiUrl = document.getElementById("btn-open-xai-url");
 const xaiOauthStatus = document.getElementById("xai-oauth-status");
 const btnXaiSignin = document.getElementById("btn-xai-signin");
 const btnXaiSignout = document.getElementById("btn-xai-signout");
+
+const BACKEND_DESCRIPTIONS = {
+  local: "Private. Nothing leaves this computer. The language model needs a GPU.",
+  cascaded:
+    "Softwake turns your speech into text, a cloud model writes the reply, and a voice reads it out. Pick a preset or set each part.",
+  "xai-s2s":
+    "One xAI connection listens and speaks. Fastest replies. Needs xAI sign-in.",
+};
+
+const CASCADED_PRESETS = {
+  hybrid: {
+    stt_provider: "local-moonshine",
+    llm_provider: "xai",
+    tts_provider: "local-kokoro",
+  },
+  cloud_fast: {
+    stt_provider: "deepgram",
+    llm_provider: "xai",
+    tts_provider: "elevenlabs",
+  },
+};
+
+const CASCADED_PRESET_HINTS = {
+  hybrid:
+    "Recommended. Listens and speaks on this computer, thinks in the cloud. Replies in about a second, and only the language model costs money.",
+  cloud_fast:
+    "All three parts in the cloud. Best on a laptop without a GPU. Each part is billed by its provider.",
+  custom: "You've changed a part. Pick a preset to reset all three.",
+};
+
+const DEFAULT_CASCADED = {
+  stt_provider: "local-moonshine",
+  stt_model: null,
+  stt_base_url: null,
+  stt_language: null,
+  llm_provider: "xai",
+  llm_model: null,
+  llm_base_url: null,
+  tts_provider: "local-kokoro",
+  tts_model: null,
+  tts_voice: null,
+  tts_base_url: null,
+  allow_thinking_barge_in: true,
+};
+
+const PROVIDER_KEYS_META = [
+  { id: "openai", name: "OpenAI", article: "an", envVar: "OPENAI_API_KEY" },
+  { id: "anthropic", name: "Anthropic", article: "an", envVar: "ANTHROPIC_API_KEY" },
+  {
+    id: "gemini",
+    name: "Google Gemini",
+    article: "a",
+    envVar: "GEMINI_API_KEY",
+    extraHint: "Also used by Screen vision.",
+  },
+  { id: "openrouter", name: "OpenRouter", article: "an", envVar: "OPENROUTER_API_KEY" },
+  { id: "xai", name: "xAI", article: "an", envVar: "XAI_API_KEY" },
+  { id: "deepgram", name: "Deepgram", article: "a", envVar: "DEEPGRAM_API_KEY" },
+  { id: "elevenlabs", name: "ElevenLabs", article: "an", envVar: "ELEVENLABS_API_KEY" },
+];
+
+const PROVIDER_META_BY_ID = Object.fromEntries(
+  PROVIDER_KEYS_META.map((item) => [item.id, item]),
+);
+
+const LOCAL_STAGE_PROVIDERS = new Set(["local-moonshine", "local-kokoro", "local-llama"]);
+
+const STT_PLACEHOLDERS = {
+  deepgram: { model: "nova-3", baseUrl: "https://api.deepgram.com/v1" },
+  openai: { model: "gpt-4o-mini-transcribe", baseUrl: "https://api.openai.com/v1" },
+  xai: { model: "whisper-1", baseUrl: "https://api.x.ai/v1" },
+  "custom-openai": { model: "whisper-1", baseUrl: "http://127.0.0.1:8080/v1" },
+};
+
+const LLM_PLACEHOLDERS = {
+  xai: { model: "grok-3-mini-fast", baseUrl: "https://api.x.ai/v1" },
+  gemini: {
+    model: "gemini-4-neon",
+    baseUrl: "https://generativelanguage.googleapis.com",
+  },
+  anthropic: { model: "claude-sonnet-4-5", baseUrl: "https://api.anthropic.com" },
+  openai: { model: "gpt-4o-mini", baseUrl: "https://api.openai.com/v1" },
+  openrouter: { model: "openai/gpt-4o-mini", baseUrl: "https://openrouter.ai/api/v1" },
+  "custom-openai": { model: "gpt-4o-mini", baseUrl: "http://127.0.0.1:8080/v1" },
+  "local-llama": { model: "qwen2.5-3b-instruct", baseUrl: "http://127.0.0.1:8080/v1" },
+};
+
+const TTS_PLACEHOLDERS = {
+  openai: {
+    voice: "alloy",
+    model: "gpt-4o-mini-tts",
+    baseUrl: "https://api.openai.com/v1",
+  },
+  xai: { voice: "eve", model: "tts-1", baseUrl: "https://api.x.ai/v1" },
+  elevenlabs: {
+    voice: "JBFqnCBsd6RMkjVDRZzb",
+    model: "eleven_flash_v2_5",
+    baseUrl: "https://api.elevenlabs.io",
+  },
+  "custom-openai": {
+    voice: "alloy",
+    model: "gpt-4o-mini-tts",
+    baseUrl: "http://127.0.0.1:8080/v1",
+  },
+};
 
 const DEFAULT_BARGE_IN = {
   enabled: true,
@@ -153,6 +309,8 @@ const DEFAULT_TOOLS = {
 
 let lastStatus = null;
 let backendDirty = false;
+let cascadedDirty = false;
+let thinkingBargeInDirty = false;
 let bargeInDirty = false;
 let phrasesDirty = false;
 let toolsDirty = false;
@@ -166,6 +324,24 @@ let currentAecDelayMs = null;
 let currentVerificationUrl = null;
 let oauthPollTimer = null;
 const inlineTimers = new Map();
+
+let persistedCascaded = { ...DEFAULT_CASCADED };
+let activeStageProviders = {
+  stt: DEFAULT_CASCADED.stt_provider,
+  llm: DEFAULT_CASCADED.llm_provider,
+  tts: DEFAULT_CASCADED.tts_provider,
+};
+const stageFieldCache = { stt: {}, llm: {}, tts: {} };
+let providerKeyStatuses = PROVIDER_KEYS_META.map((item) => ({
+  provider: item.id,
+  configured: false,
+  source: "none",
+}));
+const stageKeyUiState = new Map();
+const allKeysUiState = new Map();
+const keyInlineErrors = new Map();
+let lastStageKeySignature = "";
+let lastAllKeysSignature = "";
 
 function setError(message) {
   if (!message) {
@@ -391,13 +567,871 @@ function updateShellModeControls() {
   toolsShellTimeoutRow.classList.toggle("is-disabled", !shellOn);
 }
 
+function getProviderKeyStatus(providerId) {
+  const found = providerKeyStatuses.find((item) => item.provider === providerId);
+  if (found) return found;
+  return { provider: providerId, configured: false, source: "none" };
+}
+
+function requiredKeyForStageProvider(provider) {
+  if (PROVIDER_META_BY_ID[provider]) {
+    return provider;
+  }
+  return null;
+}
+
+function focusXaiAccountCard() {
+  if (!cardXaiAccount) return;
+  cardXaiAccount.scrollIntoView({ behavior: "smooth", block: "center" });
+  cardXaiAccount.classList.remove("section-focus-highlight");
+  void cardXaiAccount.offsetWidth;
+  cardXaiAccount.classList.add("section-focus-highlight");
+  if (btnXaiSignin && !btnXaiSignin.disabled) {
+    btnXaiSignin.focus({ preventScroll: true });
+  }
+}
+
+function setStageBadge(badgeEl, provider) {
+  if (LOCAL_STAGE_PROVIDERS.has(provider)) {
+    badgeEl.textContent = "On this computer";
+    badgeEl.className = "badge badge-muted";
+    return;
+  }
+  const keyProvider = requiredKeyForStageProvider(provider);
+  if (!keyProvider) {
+    badgeEl.textContent = "Custom endpoint";
+    badgeEl.className = "badge badge-muted";
+    return;
+  }
+  const status = getProviderKeyStatus(keyProvider);
+  if (status.source === "oauth") {
+    badgeEl.textContent = "Signed in";
+    badgeEl.className = "badge badge-ok";
+  } else if (status.source === "file") {
+    badgeEl.textContent = "Key saved";
+    badgeEl.className = "badge badge-ok";
+  } else if (status.source === "env") {
+    badgeEl.textContent = "From environment";
+    badgeEl.className = "badge badge-ok";
+  } else {
+    badgeEl.textContent = "Needs a key";
+    badgeEl.className = "badge badge-warn";
+  }
+}
+
+function normalizeProviderKeyStatuses(list) {
+  const byId = new Map();
+  if (Array.isArray(list)) {
+    for (const item of list) {
+      if (item && typeof item.provider === "string") {
+        byId.set(item.provider, {
+          provider: item.provider,
+          configured: Boolean(item.configured),
+          source: typeof item.source === "string" ? item.source : "none",
+        });
+      }
+    }
+  }
+  return PROVIDER_KEYS_META.map(
+    (meta) =>
+      byId.get(meta.id) || {
+        provider: meta.id,
+        configured: false,
+        source: "none",
+      },
+  );
+}
+
+function syncProviderKeysFromDaemon(statuses) {
+  if (!Array.isArray(statuses)) return;
+  providerKeyStatuses = normalizeProviderKeyStatuses(statuses);
+  updateGeminiStatusHint();
+  renderCascadedKeyControls();
+  renderAllApiKeysList();
+}
+
+async function refreshProviderKeyStatuses() {
+  if (!invoke) return;
+  try {
+    const statuses = await invoke("get_provider_key_statuses");
+    syncProviderKeysFromDaemon(statuses);
+  } catch {
+    // Updated on daemon status push once connected.
+  }
+}
+
+function buildPasswordKeyRow(providerId, scopeKey, { showCancel = false, onCancel = null, autoFocus = false } = {}) {
+  const meta = PROVIDER_META_BY_ID[providerId];
+  const row = document.createElement("div");
+  row.className = "key-row";
+
+  const input = document.createElement("input");
+  input.type = "password";
+  input.autocomplete = "off";
+  input.spellcheck = false;
+  input.placeholder = `Paste your ${meta.name} API key`;
+  input.setAttribute("aria-label", `${meta.name} API key`);
+
+  const saveBtn = document.createElement("button");
+  saveBtn.type = "button";
+  saveBtn.textContent = "Save key";
+
+  const doSave = async () => {
+    const rawKey = input.value;
+    // Clear the secret input immediately on submit so it never lingers in the DOM.
+    input.value = "";
+    const trimmed = rawKey.trim();
+    if (!trimmed) {
+      keyInlineErrors.set(
+        scopeKey,
+        `Paste a ${meta.name} API key first, or set ${meta.envVar}.`,
+      );
+      renderCascadedKeyControls(true);
+      renderAllApiKeysList(true);
+      return;
+    }
+    if (!invoke) return;
+    saveBtn.disabled = true;
+    input.disabled = true;
+    keyInlineErrors.delete(scopeKey);
+    try {
+      const updated = await invoke("set_provider_key", {
+        provider: providerId,
+        apiKey: trimmed,
+      });
+      stageKeyUiState.delete(providerId);
+      allKeysUiState.delete(providerId);
+      keyInlineErrors.delete(`stage:${providerId}`);
+      keyInlineErrors.delete(`all:${providerId}`);
+      clearInlineFeedback(backendOk, backendError, "backend");
+      syncProviderKeysFromDaemon(updated);
+    } catch (err) {
+      keyInlineErrors.set(scopeKey, String(err));
+      renderCascadedKeyControls(true);
+      renderAllApiKeysList(true);
+    }
+  };
+
+  saveBtn.addEventListener("click", doSave);
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      doSave();
+    } else if (e.key === "Escape" && showCancel && onCancel) {
+      e.preventDefault();
+      input.value = "";
+      onCancel();
+    }
+  });
+
+  row.appendChild(input);
+  row.appendChild(saveBtn);
+
+  if (showCancel && onCancel) {
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.textContent = "Cancel";
+    cancelBtn.addEventListener("click", () => {
+      input.value = "";
+      onCancel();
+    });
+    row.appendChild(cancelBtn);
+  }
+
+  if (autoFocus) {
+    requestAnimationFrame(() => input.focus());
+  }
+
+  return row;
+}
+
+function buildRemoveConfirmRow(providerId, scopeKey, uiStateMap) {
+  const meta = PROVIDER_META_BY_ID[providerId];
+  const box = document.createElement("div");
+  box.className = "key-confirm-row";
+
+  const prompt = document.createElement("span");
+  prompt.className = "hint";
+  prompt.textContent = `Remove the saved ${meta.name} key?`;
+
+  const actions = document.createElement("div");
+  actions.className = "key-confirm-actions";
+
+  const confirmBtn = document.createElement("button");
+  confirmBtn.type = "button";
+  confirmBtn.className = "btn-danger";
+  confirmBtn.textContent = "Remove";
+  confirmBtn.addEventListener("click", async () => {
+    if (!invoke) return;
+    confirmBtn.disabled = true;
+    keyInlineErrors.delete(scopeKey);
+    try {
+      const updated = await invoke("remove_provider_key", { provider: providerId });
+      stageKeyUiState.delete(providerId);
+      allKeysUiState.delete(providerId);
+      keyInlineErrors.delete(`stage:${providerId}`);
+      keyInlineErrors.delete(`all:${providerId}`);
+      syncProviderKeysFromDaemon(updated);
+    } catch (err) {
+      keyInlineErrors.set(scopeKey, String(err));
+      renderCascadedKeyControls(true);
+      renderAllApiKeysList(true);
+    }
+  });
+
+  const cancelBtn = document.createElement("button");
+  cancelBtn.type = "button";
+  cancelBtn.textContent = "Cancel";
+  cancelBtn.addEventListener("click", () => {
+    uiStateMap.delete(providerId);
+    keyInlineErrors.delete(scopeKey);
+    renderCascadedKeyControls(true);
+    renderAllApiKeysList(true);
+  });
+
+  actions.appendChild(confirmBtn);
+  actions.appendChild(cancelBtn);
+  box.appendChild(prompt);
+  box.appendChild(actions);
+  return box;
+}
+
+function renderInlineKeySlot(slotEl, providerId, alreadyShownAbove) {
+  slotEl.textContent = "";
+  const meta = PROVIDER_META_BY_ID[providerId];
+  if (!meta) {
+    slotEl.hidden = true;
+    return;
+  }
+  slotEl.hidden = false;
+
+  if (alreadyShownAbove) {
+    const sharedHint = document.createElement("p");
+    sharedHint.className = "hint";
+    sharedHint.textContent = `Uses the ${meta.name} key above.`;
+    slotEl.appendChild(sharedHint);
+    return;
+  }
+
+  const status = getProviderKeyStatus(providerId);
+  const scopeKey = `stage:${providerId}`;
+  const uiMode = stageKeyUiState.get(providerId) || null;
+
+  if (status.source === "oauth") {
+    const hint = document.createElement("p");
+    hint.className = "hint";
+    hint.textContent = "Manage this in xAI Account below.";
+    slotEl.appendChild(hint);
+  } else if (status.source === "env") {
+    const hint = document.createElement("p");
+    hint.className = "hint";
+    hint.textContent = `Set by ${meta.envVar}. Change it where you set environment variables.`;
+    slotEl.appendChild(hint);
+  } else if (status.source === "file") {
+    if (uiMode === "replace") {
+      slotEl.appendChild(
+        buildPasswordKeyRow(providerId, scopeKey, {
+          showCancel: true,
+          autoFocus: true,
+          onCancel: () => {
+            stageKeyUiState.delete(providerId);
+            keyInlineErrors.delete(scopeKey);
+            renderCascadedKeyControls(true);
+          },
+        }),
+      );
+    } else if (uiMode === "confirm-remove") {
+      slotEl.appendChild(buildRemoveConfirmRow(providerId, scopeKey, stageKeyUiState));
+    } else {
+      const row = document.createElement("p");
+      row.className = "hint key-inline-hint";
+      row.appendChild(document.createTextNode("Saved. "));
+
+      const replaceBtn = document.createElement("button");
+      replaceBtn.type = "button";
+      replaceBtn.className = "btn-link";
+      replaceBtn.textContent = "Replace";
+      replaceBtn.addEventListener("click", () => {
+        stageKeyUiState.set(providerId, "replace");
+        keyInlineErrors.delete(scopeKey);
+        renderCascadedKeyControls(true);
+      });
+
+      const sep = document.createElement("span");
+      sep.textContent = "·";
+
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "btn-link btn-link-danger";
+      removeBtn.textContent = "Remove";
+      removeBtn.addEventListener("click", () => {
+        stageKeyUiState.set(providerId, "confirm-remove");
+        keyInlineErrors.delete(scopeKey);
+        renderCascadedKeyControls(true);
+      });
+
+      row.appendChild(replaceBtn);
+      row.appendChild(sep);
+      row.appendChild(removeBtn);
+      slotEl.appendChild(row);
+    }
+  } else {
+    // status.source === "none"
+    if (providerId === "xai") {
+      const xaiRow = document.createElement("div");
+      xaiRow.className = "key-xai-signin-row";
+      const signinBtn = document.createElement("button");
+      signinBtn.type = "button";
+      signinBtn.textContent = "Sign in with xAI";
+      signinBtn.addEventListener("click", focusXaiAccountCard);
+      const orText = document.createElement("span");
+      orText.className = "hint";
+      orText.textContent = "or paste a key";
+      xaiRow.appendChild(signinBtn);
+      xaiRow.appendChild(orText);
+      slotEl.appendChild(xaiRow);
+    }
+
+    slotEl.appendChild(buildPasswordKeyRow(providerId, scopeKey));
+
+    const hint = document.createElement("p");
+    hint.className = "hint";
+    hint.textContent = `Saved in Softwake's state folder, readable only by you. Or set ${meta.envVar}.`;
+    slotEl.appendChild(hint);
+  }
+
+  const errMsg = keyInlineErrors.get(scopeKey);
+  if (errMsg) {
+    const errEl = document.createElement("p");
+    errEl.className = "inline-error";
+    errEl.textContent = errMsg;
+    slotEl.appendChild(errEl);
+  }
+}
+
+function renderCascadedKeyControls(force = false) {
+  const sttProv = cascadedSttProvider.value;
+  const llmProv = cascadedLlmProvider.value;
+  const ttsProv = cascadedTtsProvider.value;
+
+  setStageBadge(cascadedSttBadge, sttProv);
+  setStageBadge(cascadedLlmBadge, llmProv);
+  setStageBadge(cascadedTtsBadge, ttsProv);
+
+  const signature = JSON.stringify({
+    sttProv,
+    llmProv,
+    ttsProv,
+    statuses: providerKeyStatuses,
+    ui: Array.from(stageKeyUiState.entries()),
+    errs: Array.from(keyInlineErrors.entries()).filter(([k]) => k.startsWith("stage:")),
+  });
+  if (!force && signature === lastStageKeySignature) {
+    return;
+  }
+  lastStageKeySignature = signature;
+
+  const seenKeyProviders = new Set();
+  const stageSlots = [
+    { slot: cascadedSttKeySlot, prov: sttProv },
+    { slot: cascadedLlmKeySlot, prov: llmProv },
+    { slot: cascadedTtsKeySlot, prov: ttsProv },
+  ];
+
+  for (const item of stageSlots) {
+    const keyProv = requiredKeyForStageProvider(item.prov);
+    if (!keyProv) {
+      item.slot.textContent = "";
+      item.slot.hidden = true;
+      continue;
+    }
+    const alreadyShown = seenKeyProviders.has(keyProv);
+    seenKeyProviders.add(keyProv);
+    renderInlineKeySlot(item.slot, keyProv, alreadyShown);
+  }
+}
+
+function renderAllApiKeysList(force = false) {
+  const configuredCount = providerKeyStatuses.filter((item) => item.configured).length;
+  allApiKeysSummary.textContent = `All API keys (${configuredCount} of ${PROVIDER_KEYS_META.length} set)`;
+
+  const activeNeeded = new Set(
+    [
+      requiredKeyForStageProvider(cascadedSttProvider.value),
+      requiredKeyForStageProvider(cascadedLlmProvider.value),
+      requiredKeyForStageProvider(cascadedTtsProvider.value),
+    ].filter(Boolean),
+  );
+
+  const signature = JSON.stringify({
+    statuses: providerKeyStatuses,
+    active: Array.from(activeNeeded),
+    ui: Array.from(allKeysUiState.entries()),
+    errs: Array.from(keyInlineErrors.entries()).filter(([k]) => k.startsWith("all:")),
+  });
+  if (!force && signature === lastAllKeysSignature) {
+    return;
+  }
+  lastAllKeysSignature = signature;
+
+  allApiKeysList.textContent = "";
+
+  for (const meta of PROVIDER_KEYS_META) {
+    const status = getProviderKeyStatus(meta.id);
+    const scopeKey = `all:${meta.id}`;
+    const uiMode = allKeysUiState.get(meta.id) || null;
+
+    const row = document.createElement("div");
+    row.className = "all-keys-row";
+
+    const head = document.createElement("div");
+    head.className = "all-keys-row-head";
+
+    const name = document.createElement("span");
+    name.className = "all-keys-row-name";
+    name.textContent = meta.name;
+
+    const right = document.createElement("div");
+    right.className = "all-keys-row-right";
+
+    const badge = document.createElement("span");
+    if (status.source === "oauth") {
+      badge.className = "badge badge-ok";
+      badge.textContent = "Signed in";
+    } else if (status.source === "file") {
+      badge.className = "badge badge-ok";
+      badge.textContent = "Key saved";
+    } else if (status.source === "env") {
+      badge.className = "badge badge-ok";
+      badge.textContent = "From environment";
+    } else if (activeNeeded.has(meta.id)) {
+      badge.className = "badge badge-warn";
+      badge.textContent = "Needs a key";
+    } else {
+      badge.className = "badge badge-muted";
+      badge.textContent = "Not set";
+    }
+    right.appendChild(badge);
+
+    if (status.source === "none" && uiMode !== "add") {
+      const addBtn = document.createElement("button");
+      addBtn.type = "button";
+      addBtn.className = "btn-link";
+      addBtn.textContent = "Add";
+      addBtn.addEventListener("click", () => {
+        allKeysUiState.set(meta.id, "add");
+        keyInlineErrors.delete(scopeKey);
+        renderAllApiKeysList(true);
+      });
+      right.appendChild(addBtn);
+    } else if (status.source === "file" && uiMode === null) {
+      const replaceBtn = document.createElement("button");
+      replaceBtn.type = "button";
+      replaceBtn.className = "btn-link";
+      replaceBtn.textContent = "Replace";
+      replaceBtn.addEventListener("click", () => {
+        allKeysUiState.set(meta.id, "replace");
+        keyInlineErrors.delete(scopeKey);
+        renderAllApiKeysList(true);
+      });
+      const sep = document.createElement("span");
+      sep.className = "hint";
+      sep.textContent = "·";
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "btn-link btn-link-danger";
+      removeBtn.textContent = "Remove";
+      removeBtn.addEventListener("click", () => {
+        allKeysUiState.set(meta.id, "confirm-remove");
+        keyInlineErrors.delete(scopeKey);
+        renderAllApiKeysList(true);
+      });
+      right.appendChild(replaceBtn);
+      right.appendChild(sep);
+      right.appendChild(removeBtn);
+    }
+
+    head.appendChild(name);
+    head.appendChild(right);
+    row.appendChild(head);
+
+    if (meta.extraHint) {
+      const extraHint = document.createElement("p");
+      extraHint.className = "hint";
+      extraHint.textContent = meta.extraHint;
+      row.appendChild(extraHint);
+    }
+
+    if (status.source === "oauth") {
+      const hint = document.createElement("p");
+      hint.className = "hint";
+      hint.textContent = "Manage this in xAI Account below.";
+      row.appendChild(hint);
+    } else if (status.source === "env") {
+      const hint = document.createElement("p");
+      hint.className = "hint";
+      hint.textContent = `Set by ${meta.envVar}. Change it where you set environment variables.`;
+      row.appendChild(hint);
+    } else if (uiMode === "add" || uiMode === "replace") {
+      if (meta.id === "xai" && status.source === "none") {
+        const xaiRow = document.createElement("div");
+        xaiRow.className = "key-xai-signin-row";
+        const signinBtn = document.createElement("button");
+        signinBtn.type = "button";
+        signinBtn.textContent = "Sign in with xAI";
+        signinBtn.addEventListener("click", focusXaiAccountCard);
+        const orText = document.createElement("span");
+        orText.className = "hint";
+        orText.textContent = "or paste a key";
+        xaiRow.appendChild(signinBtn);
+        xaiRow.appendChild(orText);
+        row.appendChild(xaiRow);
+      }
+      row.appendChild(
+        buildPasswordKeyRow(meta.id, scopeKey, {
+          showCancel: true,
+          autoFocus: true,
+          onCancel: () => {
+            allKeysUiState.delete(meta.id);
+            keyInlineErrors.delete(scopeKey);
+            renderAllApiKeysList(true);
+          },
+        }),
+      );
+      const hint = document.createElement("p");
+      hint.className = "hint";
+      hint.textContent = `Saved in Softwake's state folder, readable only by you. Or set ${meta.envVar}.`;
+      row.appendChild(hint);
+    } else if (uiMode === "confirm-remove") {
+      row.appendChild(buildRemoveConfirmRow(meta.id, scopeKey, allKeysUiState));
+    }
+
+    const errMsg = keyInlineErrors.get(scopeKey);
+    if (errMsg) {
+      const errEl = document.createElement("p");
+      errEl.className = "inline-error";
+      errEl.textContent = errMsg;
+      row.appendChild(errEl);
+    }
+
+    allApiKeysList.appendChild(row);
+  }
+}
+
+function saveCurrentStageFieldsToCache(stage, provider) {
+  if (!provider) return;
+  if (stage === "stt") {
+    stageFieldCache.stt[provider] = {
+      model: cascadedSttModel.value,
+      baseUrl: cascadedSttBaseUrl.value,
+    };
+  } else if (stage === "llm") {
+    stageFieldCache.llm[provider] = {
+      model: cascadedLlmModel.value,
+      baseUrl: cascadedLlmBaseUrl.value,
+    };
+  } else if (stage === "tts") {
+    stageFieldCache.tts[provider] = {
+      voice: cascadedTtsVoice.value,
+      model: cascadedTtsModel.value,
+      baseUrl: cascadedTtsBaseUrl.value,
+    };
+  }
+}
+
+function restoreStageFieldsFromCache(stage, provider) {
+  const cached = stageFieldCache[stage][provider];
+  if (stage === "stt") {
+    cascadedSttModel.value = cached?.model || "";
+    cascadedSttBaseUrl.value = cached?.baseUrl || "";
+  } else if (stage === "llm") {
+    cascadedLlmModel.value = cached?.model || "";
+    cascadedLlmBaseUrl.value = cached?.baseUrl || "";
+  } else if (stage === "tts") {
+    cascadedTtsVoice.value = cached?.voice || "";
+    cascadedTtsModel.value = cached?.model || "";
+    cascadedTtsBaseUrl.value = cached?.baseUrl || "";
+  }
+}
+
+function switchStageProvider(stage, nextProvider) {
+  const prevProvider = activeStageProviders[stage];
+  if (prevProvider === nextProvider) return;
+  saveCurrentStageFieldsToCache(stage, prevProvider);
+  activeStageProviders[stage] = nextProvider;
+  if (stage === "stt") {
+    cascadedSttProvider.value = nextProvider;
+  } else if (stage === "llm") {
+    cascadedLlmProvider.value = nextProvider;
+  } else if (stage === "tts") {
+    cascadedTtsProvider.value = nextProvider;
+  }
+  restoreStageFieldsFromCache(stage, nextProvider);
+}
+
+function detectCascadedPreset() {
+  const stt = cascadedSttProvider.value;
+  const llm = cascadedLlmProvider.value;
+  const tts = cascadedTtsProvider.value;
+  if (
+    stt === CASCADED_PRESETS.hybrid.stt_provider &&
+    llm === CASCADED_PRESETS.hybrid.llm_provider &&
+    tts === CASCADED_PRESETS.hybrid.tts_provider
+  ) {
+    return "hybrid";
+  }
+  if (
+    stt === CASCADED_PRESETS.cloud_fast.stt_provider &&
+    llm === CASCADED_PRESETS.cloud_fast.llm_provider &&
+    tts === CASCADED_PRESETS.cloud_fast.tts_provider
+  ) {
+    return "cloud_fast";
+  }
+  return "custom";
+}
+
+function positionStageBaseUrlField({
+  openSlot,
+  advancedDetails,
+  advancedBody,
+  urlField,
+  urlInput,
+  openRequired,
+  placeholder,
+}) {
+  urlInput.placeholder = placeholder;
+  urlInput.required = Boolean(openRequired);
+  if (openRequired) {
+    if (urlField.parentElement !== openSlot) {
+      openSlot.appendChild(urlField);
+    }
+    openSlot.hidden = false;
+    advancedDetails.hidden = true;
+  } else {
+    if (urlField.parentElement !== advancedBody) {
+      advancedBody.appendChild(urlField);
+    }
+    openSlot.hidden = true;
+    advancedDetails.hidden = false;
+  }
+}
+
+function updateCascadedStageLayout() {
+  const sttProv = cascadedSttProvider.value;
+  const llmProv = cascadedLlmProvider.value;
+  const ttsProv = cascadedTtsProvider.value;
+
+  // Listen progressive disclosure
+  const sttIsLocal = sttProv === "local-moonshine";
+  cascadedSttExtra.hidden = sttIsLocal;
+  if (!sttIsLocal) {
+    const ph = STT_PLACEHOLDERS[sttProv] || STT_PLACEHOLDERS["custom-openai"];
+    cascadedSttModel.placeholder = ph.model;
+    positionStageBaseUrlField({
+      openSlot: cascadedSttUrlOpen,
+      advancedDetails: cascadedSttAdvanced,
+      advancedBody: cascadedSttAdvancedBody,
+      urlField: cascadedSttUrlField,
+      urlInput: cascadedSttBaseUrl,
+      openRequired: sttProv === "custom-openai",
+      placeholder: ph.baseUrl,
+    });
+  }
+
+  // Think progressive disclosure (Model always shown)
+  cascadedLlmExtra.hidden = false;
+  const llmPh = LLM_PLACEHOLDERS[llmProv] || LLM_PLACEHOLDERS.xai;
+  cascadedLlmModel.placeholder = llmPh.model;
+  positionStageBaseUrlField({
+    openSlot: cascadedLlmUrlOpen,
+    advancedDetails: cascadedLlmAdvanced,
+    advancedBody: cascadedLlmAdvancedBody,
+    urlField: cascadedLlmUrlField,
+    urlInput: cascadedLlmBaseUrl,
+    openRequired: llmProv === "custom-openai" || llmProv === "local-llama",
+    placeholder: llmPh.baseUrl,
+  });
+
+  // Speak progressive disclosure
+  const ttsIsLocal = ttsProv === "local-kokoro";
+  cascadedTtsExtra.hidden = ttsIsLocal;
+  if (!ttsIsLocal) {
+    const ph = TTS_PLACEHOLDERS[ttsProv] || TTS_PLACEHOLDERS["custom-openai"];
+    cascadedTtsVoice.placeholder = ph.voice;
+    cascadedTtsModel.placeholder = ph.model;
+    positionStageBaseUrlField({
+      openSlot: cascadedTtsUrlOpen,
+      advancedDetails: cascadedTtsAdvanced,
+      advancedBody: cascadedTtsAdvancedBody,
+      urlField: cascadedTtsUrlField,
+      urlInput: cascadedTtsBaseUrl,
+      openRequired: ttsProv === "custom-openai",
+      placeholder: ph.baseUrl,
+    });
+  }
+
+  // Preset buttons & hint
+  const preset = detectCascadedPreset();
+  btnPresetHybrid.classList.toggle("is-active", preset === "hybrid");
+  btnPresetCloudFast.classList.toggle("is-active", preset === "cloud_fast");
+  btnPresetCustom.classList.toggle("is-active", preset === "custom");
+  btnPresetHybrid.setAttribute("aria-pressed", String(preset === "hybrid"));
+  btnPresetCloudFast.setAttribute("aria-pressed", String(preset === "cloud_fast"));
+  btnPresetCustom.setAttribute("aria-pressed", String(preset === "custom"));
+  cascadedPresetHint.textContent =
+    CASCADED_PRESET_HINTS[preset] || CASCADED_PRESET_HINTS.hybrid;
+
+  renderCascadedKeyControls();
+  renderAllApiKeysList();
+}
+
+function updateBackendUiState() {
+  const engine = backendSelect.value || "local";
+  const isXaiS2s = engine === "xai-s2s";
+  const isCascaded = engine === "cascaded";
+
+  xaiVoiceField.hidden = !isXaiS2s;
+  backendFieldGrid.classList.toggle("is-single", !isXaiS2s);
+  backendDesc.textContent = BACKEND_DESCRIPTIONS[engine] || BACKEND_DESCRIPTIONS.local;
+  cascadedFields.hidden = !isCascaded;
+  thinkingBargeInGroup.hidden = !isCascaded;
+
+  if (isCascaded) {
+    updateCascadedStageLayout();
+  }
+}
+
+function applyCascadedToInputs(settings) {
+  const cfg = { ...DEFAULT_CASCADED, ...(settings || {}) };
+  cascadedSttProvider.value = cfg.stt_provider || DEFAULT_CASCADED.stt_provider;
+  cascadedSttModel.value = typeof cfg.stt_model === "string" ? cfg.stt_model : "";
+  cascadedSttBaseUrl.value =
+    typeof cfg.stt_base_url === "string" ? cfg.stt_base_url : "";
+
+  cascadedLlmProvider.value = cfg.llm_provider || DEFAULT_CASCADED.llm_provider;
+  cascadedLlmModel.value = typeof cfg.llm_model === "string" ? cfg.llm_model : "";
+  cascadedLlmBaseUrl.value =
+    typeof cfg.llm_base_url === "string" ? cfg.llm_base_url : "";
+
+  cascadedTtsProvider.value = cfg.tts_provider || DEFAULT_CASCADED.tts_provider;
+  cascadedTtsVoice.value = typeof cfg.tts_voice === "string" ? cfg.tts_voice : "";
+  cascadedTtsModel.value = typeof cfg.tts_model === "string" ? cfg.tts_model : "";
+  cascadedTtsBaseUrl.value =
+    typeof cfg.tts_base_url === "string" ? cfg.tts_base_url : "";
+
+  activeStageProviders = {
+    stt: cascadedSttProvider.value,
+    llm: cascadedLlmProvider.value,
+    tts: cascadedTtsProvider.value,
+  };
+  saveCurrentStageFieldsToCache("stt", activeStageProviders.stt);
+  saveCurrentStageFieldsToCache("llm", activeStageProviders.llm);
+  saveCurrentStageFieldsToCache("tts", activeStageProviders.tts);
+
+  if (!thinkingBargeInDirty) {
+    cascadedThinkingBargeIn.checked =
+      typeof cfg.allow_thinking_barge_in === "boolean"
+        ? cfg.allow_thinking_barge_in
+        : true;
+  }
+
+  updateCascadedStageLayout();
+}
+
+function syncCascadedFromDaemon(settings) {
+  if (!settings) return;
+  persistedCascaded = { ...DEFAULT_CASCADED, ...settings };
+  if (!thinkingBargeInDirty && typeof settings.allow_thinking_barge_in === "boolean") {
+    cascadedThinkingBargeIn.checked = settings.allow_thinking_barge_in;
+  }
+  if (!cascadedDirty) {
+    applyCascadedToInputs(persistedCascaded);
+  }
+}
+
+function trimOrNull(value) {
+  const trimmed = String(value || "").trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function buildCascadedPayload() {
+  const sttProv = cascadedSttProvider.value;
+  const llmProv = cascadedLlmProvider.value;
+  const ttsProv = cascadedTtsProvider.value;
+
+  const sttIsLocal = sttProv === "local-moonshine";
+  const ttsIsLocal = ttsProv === "local-kokoro";
+
+  return {
+    stt_provider: sttProv,
+    stt_model: sttIsLocal ? null : trimOrNull(cascadedSttModel.value),
+    stt_base_url: sttIsLocal ? null : trimOrNull(cascadedSttBaseUrl.value),
+    stt_language: persistedCascaded.stt_language ?? null,
+    llm_provider: llmProv,
+    llm_model: trimOrNull(cascadedLlmModel.value),
+    llm_base_url: trimOrNull(cascadedLlmBaseUrl.value),
+    tts_provider: ttsProv,
+    tts_model: ttsIsLocal ? null : trimOrNull(cascadedTtsModel.value),
+    tts_voice: ttsIsLocal ? null : trimOrNull(cascadedTtsVoice.value),
+    tts_base_url: ttsIsLocal ? null : trimOrNull(cascadedTtsBaseUrl.value),
+    allow_thinking_barge_in: cascadedThinkingBargeIn.checked,
+  };
+}
+
+function validateCascadedBeforeApply(payload) {
+  const stages = [
+    {
+      label: "Listen",
+      provider: payload.stt_provider,
+      baseUrl: payload.stt_base_url,
+      localFallback: "Local",
+    },
+    {
+      label: "Think",
+      provider: payload.llm_provider,
+      baseUrl: payload.llm_base_url,
+      localFallback: "Local (llama-server)",
+    },
+    {
+      label: "Speak",
+      provider: payload.tts_provider,
+      baseUrl: payload.tts_base_url,
+      localFallback: "Local",
+    },
+  ];
+
+  for (const stage of stages) {
+    if (stage.provider === "custom-openai" && !stage.baseUrl) {
+      return `${stage.label} needs a base URL for Custom OpenAI-compatible. Enter one above, or switch ${stage.label} to ${stage.localFallback}.`;
+    }
+    const keyProv = requiredKeyForStageProvider(stage.provider);
+    if (!keyProv) continue;
+    const status = getProviderKeyStatus(keyProv);
+    if (!status.configured) {
+      const meta = PROVIDER_META_BY_ID[keyProv];
+      if (keyProv === "xai") {
+        return `${stage.label} needs ${meta.article} ${meta.name} key (or xAI sign-in). Paste one above, or switch ${stage.label} to ${stage.localFallback}.`;
+      }
+      return `${stage.label} needs ${meta.article} ${meta.name} key. Paste one above, or switch ${stage.label} to ${stage.localFallback}.`;
+    }
+  }
+  return null;
+}
+
 function updateGeminiStatusHint(configured) {
   if (typeof configured === "boolean") {
     currentGeminiConfigured = configured;
   }
-  toolsVisionGeminiStatus.textContent = currentGeminiConfigured
-    ? "GEMINI_API_KEY detected"
-    : "Set GEMINI_API_KEY in your environment";
+  const geminiStatus = getProviderKeyStatus("gemini");
+  if (geminiStatus.source === "file") {
+    toolsVisionGeminiStatus.textContent =
+      "Google Gemini key saved (shared with Cascaded).";
+  } else if (geminiStatus.source === "env" || currentGeminiConfigured) {
+    toolsVisionGeminiStatus.textContent = "Set from GEMINI_API_KEY in your environment.";
+  } else {
+    toolsVisionGeminiStatus.textContent =
+      "Needs a Google Gemini key. Add one under Voice Backend → All API keys, or set GEMINI_API_KEY.";
+  }
 }
 
 function updateToolsUiState() {
@@ -589,14 +1623,21 @@ function renderStatus(status) {
 
   const backend = status.backend || "local";
   const voice = status.xai_voice || "eve";
-  backendValue.textContent =
-    backend === "xai-s2s" ? `xai-s2s (${voice})` : "local";
+  if (backend === "cascaded") {
+    backendValue.textContent = "Cascaded";
+  } else if (backend === "xai-s2s") {
+    backendValue.textContent = `xai-s2s (${voice})`;
+  } else {
+    backendValue.textContent = "local";
+  }
 
   if (!backendDirty) {
-    backendSelect.value = backend === "xai-s2s" ? "xai-s2s" : "local";
+    backendSelect.value =
+      backend === "cascaded" || backend === "xai-s2s" ? backend : "local";
     if (["eve", "ara", "rex", "sal", "leo"].includes(voice)) {
       xaiVoiceSelect.value = voice;
     }
+    updateBackendUiState();
   }
 
   captureValue.textContent = status.capture_running ? "running" : "stopped";
@@ -630,6 +1671,12 @@ function renderStatus(status) {
   if (status.tools) {
     syncToolsFromDaemon(status.tools);
   }
+  if (status.cascaded_settings) {
+    syncCascadedFromDaemon(status.cascaded_settings);
+  }
+  if (Array.isArray(status.provider_keys)) {
+    syncProviderKeysFromDaemon(status.provider_keys);
+  }
 }
 
 function renderSetup(setup) {
@@ -656,18 +1703,20 @@ function renderXaiAuth(auth) {
         ? ` Access token renews automatically on wake (expires ${new Date(auth.expires_at_ms).toLocaleTimeString()}).`
         : " Access token renews automatically on wake.";
     xaiAuthDetail.textContent = `OAuth credentials stored locally (0600).${expiry}`;
+    xaiAuthDetail.hidden = false;
     btnXaiSignout.disabled = false;
   } else if (auth.source === "api_key") {
     xaiAuthBadge.textContent = "Signed in (XAI_API_KEY)";
     xaiAuthBadge.className = "badge badge-ok";
     xaiAuthDetail.textContent =
       "Authenticated via XAI_API_KEY environment variable.";
+    xaiAuthDetail.hidden = false;
     btnXaiSignout.disabled = true;
   } else {
     xaiAuthBadge.textContent = "Not signed in";
     xaiAuthBadge.className = "badge badge-muted";
-    xaiAuthDetail.textContent =
-      "Sign in with xAI (SuperGrok OAuth) or set XAI_API_KEY to use grok-voice-latest while Awake.";
+    xaiAuthDetail.textContent = "";
+    xaiAuthDetail.hidden = true;
     btnXaiSignout.disabled = true;
   }
 }
@@ -833,25 +1882,106 @@ btnHudHide.addEventListener("click", async () => {
   }
 });
 
+function markBackendDirty() {
+  backendDirty = true;
+  clearInlineFeedback(backendOk, backendError, "backend");
+}
+
+function markCascadedDirty() {
+  backendDirty = true;
+  cascadedDirty = true;
+  clearInlineFeedback(backendOk, backendError, "backend");
+}
+
 backendSelect.addEventListener("change", () => {
-  backendDirty = true;
+  markBackendDirty();
+  updateBackendUiState();
 });
-xaiVoiceSelect.addEventListener("change", () => {
-  backendDirty = true;
+xaiVoiceSelect.addEventListener("change", markBackendDirty);
+
+btnPresetHybrid.addEventListener("click", () => {
+  switchStageProvider("stt", CASCADED_PRESETS.hybrid.stt_provider);
+  switchStageProvider("llm", CASCADED_PRESETS.hybrid.llm_provider);
+  switchStageProvider("tts", CASCADED_PRESETS.hybrid.tts_provider);
+  markCascadedDirty();
+  updateCascadedStageLayout();
 });
+
+btnPresetCloudFast.addEventListener("click", () => {
+  switchStageProvider("stt", CASCADED_PRESETS.cloud_fast.stt_provider);
+  switchStageProvider("llm", CASCADED_PRESETS.cloud_fast.llm_provider);
+  switchStageProvider("tts", CASCADED_PRESETS.cloud_fast.tts_provider);
+  markCascadedDirty();
+  updateCascadedStageLayout();
+});
+
+btnPresetCustom.addEventListener("click", () => {
+  // Custom activates automatically on divergence; clicking Custom leaves values unchanged.
+});
+
+cascadedSttProvider.addEventListener("change", () => {
+  switchStageProvider("stt", cascadedSttProvider.value);
+  markCascadedDirty();
+  updateCascadedStageLayout();
+});
+cascadedLlmProvider.addEventListener("change", () => {
+  switchStageProvider("llm", cascadedLlmProvider.value);
+  markCascadedDirty();
+  updateCascadedStageLayout();
+});
+cascadedTtsProvider.addEventListener("change", () => {
+  switchStageProvider("tts", cascadedTtsProvider.value);
+  markCascadedDirty();
+  updateCascadedStageLayout();
+});
+
+for (const [stage, el] of [
+  ["stt", cascadedSttModel],
+  ["stt", cascadedSttBaseUrl],
+  ["llm", cascadedLlmModel],
+  ["llm", cascadedLlmBaseUrl],
+  ["tts", cascadedTtsVoice],
+  ["tts", cascadedTtsModel],
+  ["tts", cascadedTtsBaseUrl],
+]) {
+  el.addEventListener("input", () => {
+    saveCurrentStageFieldsToCache(stage, activeStageProviders[stage]);
+    markCascadedDirty();
+  });
+}
 
 btnApplyBackend.addEventListener("click", async () => {
   if (!invoke) return;
   const backend = backendSelect.value;
-  const voice = xaiVoiceSelect.value;
+  clearInlineFeedback(backendOk, backendError, "backend");
   btnApplyBackend.disabled = true;
   try {
-    const status = await invoke("set_backend", { backend, voice });
-    backendDirty = false;
-    setError(null);
-    renderStatus(status);
+    if (backend === "cascaded") {
+      await refreshProviderKeyStatuses();
+      const cascadedPayload = buildCascadedPayload();
+      const precheckErr = validateCascadedBeforeApply(cascadedPayload);
+      if (precheckErr) {
+        showInlineError(backendOk, backendError, "backend", precheckErr);
+        return;
+      }
+      await invoke("set_cascaded_settings", { settings: cascadedPayload });
+      const status = await invoke("set_backend", { backend: "cascaded", voice: null });
+      backendDirty = false;
+      cascadedDirty = false;
+      thinkingBargeInDirty = false;
+      setError(null);
+      renderStatus(status);
+      showInlineOk(backendOk, backendError, "backend", "Saved");
+    } else {
+      const voice = backend === "xai-s2s" ? xaiVoiceSelect.value : null;
+      const status = await invoke("set_backend", { backend, voice });
+      backendDirty = false;
+      setError(null);
+      renderStatus(status);
+      showInlineOk(backendOk, backendError, "backend", "Saved");
+    }
   } catch (err) {
-    setError(err);
+    showInlineError(backendOk, backendError, "backend", err);
   } finally {
     btnApplyBackend.disabled = false;
   }
@@ -867,6 +1997,10 @@ bargeInEnabled.addEventListener("change", markBargeInDirty);
 bargeInRms.addEventListener("input", markBargeInDirty);
 bargeInMs.addEventListener("input", markBargeInDirty);
 bargeInThreshold.addEventListener("input", markBargeInDirty);
+cascadedThinkingBargeIn.addEventListener("change", () => {
+  thinkingBargeInDirty = true;
+  clearInlineFeedback(bargeInOk, bargeInError, "barge-in");
+});
 
 async function submitBargeIn() {
   if (!invoke) return;
@@ -882,8 +2016,23 @@ async function submitBargeIn() {
   btnApplyBargeIn.disabled = true;
   btnResetBargeIn.disabled = true;
   try {
-    const status = await invoke("set_barge_in", { bargeIn: payload });
+    let status = await invoke("set_barge_in", { bargeIn: payload });
     bargeInDirty = false;
+
+    const desiredThinking = cascadedThinkingBargeIn.checked;
+    const shouldSaveThinking =
+      thinkingBargeInDirty ||
+      (backendSelect.value === "cascaded" &&
+        desiredThinking !== Boolean(persistedCascaded.allow_thinking_barge_in));
+    if (shouldSaveThinking) {
+      const nextCascaded = {
+        ...persistedCascaded,
+        allow_thinking_barge_in: desiredThinking,
+      };
+      status = await invoke("set_cascaded_settings", { settings: nextCascaded });
+      thinkingBargeInDirty = false;
+    }
+
     setError(null);
     renderStatus(status);
     showInlineOk(bargeInOk, bargeInError, "barge-in", "Saved");
@@ -899,6 +2048,10 @@ btnApplyBargeIn.addEventListener("click", submitBargeIn);
 btnResetBargeIn.addEventListener("click", async () => {
   bargeInDirty = true;
   applyBargeInToInputs(DEFAULT_BARGE_IN);
+  if (backendSelect.value === "cascaded") {
+    cascadedThinkingBargeIn.checked = DEFAULT_CASCADED.allow_thinking_barge_in;
+    thinkingBargeInDirty = true;
+  }
   await submitBargeIn();
 });
 
@@ -1176,7 +2329,10 @@ async function init() {
         cardShell.classList.add("section-focus-highlight");
       }
     });
-    await listen("softwake://xai-auth", (e) => renderXaiAuth(e.payload));
+    await listen("softwake://xai-auth", (e) => {
+      renderXaiAuth(e.payload);
+      refreshProviderKeyStatuses();
+    });
     await listen("softwake://disconnected", () => {
       setError("Daemon unreachable — reconnecting…");
     });
@@ -1226,12 +2382,33 @@ async function init() {
         if (ev.tools) {
           syncToolsFromDaemon(ev.tools);
         }
+      } else if (ev.event === "cascaded_settings_changed") {
+        if (lastStatus && ev.settings) {
+          lastStatus = {
+            ...lastStatus,
+            cascaded_settings: ev.settings,
+          };
+        }
+        if (ev.settings) {
+          syncCascadedFromDaemon(ev.settings);
+        }
+      } else if (ev.event === "provider_keys_changed") {
+        if (lastStatus && Array.isArray(ev.statuses)) {
+          lastStatus = {
+            ...lastStatus,
+            provider_keys: ev.statuses,
+          };
+        }
+        if (Array.isArray(ev.statuses)) {
+          syncProviderKeysFromDaemon(ev.statuses);
+        }
       } else if (ev.event === "error") {
         setError(ev.message);
       }
     });
   }
 
+  updateBackendUiState();
   updateBargeInReadouts();
   updateToolsUiState();
 
@@ -1246,6 +2423,7 @@ async function init() {
       .catch(() => {});
     await refreshXaiAuth();
     await refreshDaemonStatus();
+    await refreshProviderKeyStatuses();
     try {
       renderSetup(await invoke("setup_status"));
     } catch {

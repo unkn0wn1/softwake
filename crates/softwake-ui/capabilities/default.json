@@ -34,6 +34,10 @@
     "allow-open-soul-folder",
     "allow-respond-tool-confirm",
     "allow-set-tools-settings",
-    "allow-set-hud-confirm-expanded"
+    "allow-set-hud-confirm-expanded",
+    "allow-set-cascaded-settings",
+    "allow-get-provider-key-statuses",
+    "allow-set-provider-key",
+    "allow-remove-provider-key"
   ]
 }

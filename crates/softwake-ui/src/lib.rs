@@ -138,6 +138,10 @@ pub fn run() {
             commands::respond_tool_confirm,
             commands::set_tools_settings,
             commands::set_hud_confirm_expanded,
+            commands::set_cascaded_settings,
+            commands::get_provider_key_statuses,
+            commands::set_provider_key,
+            commands::remove_provider_key,
         ])
         .setup(|app| {
             ensure_daemon::ensure_daemon_running();
@@ -687,6 +691,10 @@ mod tests {
         "respond_tool_confirm",
         "set_tools_settings",
         "set_hud_confirm_expanded",
+        "set_cascaded_settings",
+        "get_provider_key_statuses",
+        "set_provider_key",
+        "remove_provider_key",
     ];
 
     const PERMISSIONS: &[&str] = &[
@@ -717,26 +725,102 @@ mod tests {
         "allow-respond-tool-confirm",
         "allow-set-tools-settings",
         "allow-set-hud-confirm-expanded",
+        "allow-set-cascaded-settings",
+        "allow-get-provider-key-statuses",
+        "allow-set-provider-key",
+        "allow-remove-provider-key",
     ];
 
     #[test]
-    fn capability_allows_phase1_commands() {
+    fn capability_allows_all_registered_commands_in_4_way_sync() {
+        let lib_src = include_str!("lib.rs");
+        let commands_src = include_str!("commands.rs");
         let permissions = include_str!("../permissions/commands.toml");
         let capability = include_str!("../capabilities/default.json");
-        assert_eq!(COMMANDS.len(), 27);
-        assert_eq!(PERMISSIONS.len(), 27);
-        for command in COMMANDS {
-            let needle = format!("\"{command}\"");
-            assert!(
-                permissions.contains(needle.as_str()),
-                "permissions missing {command}"
+
+        assert_eq!(COMMANDS.len(), 31);
+        assert_eq!(PERMISSIONS.len(), 31);
+
+        // Extract `commands::<name>` lines registered in tauri::generate_handler![...].
+        let handler_start = lib_src
+            .find("tauri::generate_handler![")
+            .expect("generate_handler! present in lib.rs");
+        let handler_tail = &lib_src[handler_start..];
+        let handler_end = handler_tail
+            .find("])")
+            .expect("generate_handler! closing delimiter");
+        let handler_block = &handler_tail[..handler_end];
+        let registered_count = handler_block
+            .lines()
+            .filter(|line| line.trim().starts_with("commands::"))
+            .count();
+        assert_eq!(
+            registered_count,
+            COMMANDS.len(),
+            "lib.rs generate_handler! command count mismatch"
+        );
+
+        let toml_permission_count = permissions
+            .lines()
+            .filter(|line| line.trim() == "[[permission]]")
+            .count();
+        assert_eq!(
+            toml_permission_count,
+            PERMISSIONS.len(),
+            "permissions/commands.toml permission count mismatch"
+        );
+
+        let cap_json: serde_json::Value =
+            serde_json::from_str(capability).expect("valid capabilities/default.json");
+        let cap_perms: Vec<&str> = cap_json["permissions"]
+            .as_array()
+            .expect("permissions array")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .filter(|perm| perm.starts_with("allow-"))
+            .collect();
+        assert_eq!(
+            cap_perms.len(),
+            PERMISSIONS.len(),
+            "capabilities/default.json allow-* count mismatch"
+        );
+
+        for (command, permission) in COMMANDS.iter().zip(PERMISSIONS.iter()) {
+            let expected_perm = format!("allow-{}", command.replace('_', "-"));
+            assert_eq!(
+                *permission, expected_perm,
+                "permission naming mismatch for {command}"
             );
-        }
-        for permission in PERMISSIONS {
-            let needle = format!("\"{permission}\"");
+
+            let handler_entry = format!("commands::{command},");
             assert!(
-                capability.contains(needle.as_str()),
-                "capability missing {permission}"
+                handler_block.contains(handler_entry.as_str()),
+                "lib.rs generate_handler! missing {command}"
+            );
+
+            let sync_sig = format!("pub fn {command}(");
+            let async_sig = format!("pub async fn {command}(");
+            assert!(
+                commands_src.contains(sync_sig.as_str())
+                    || commands_src.contains(async_sig.as_str()),
+                "commands.rs missing #[tauri::command] fn {command}"
+            );
+
+            let cmd_needle = format!("[\"{command}\"]");
+            assert!(
+                permissions.contains(cmd_needle.as_str()),
+                "permissions/commands.toml missing command {command}"
+            );
+
+            let perm_id_needle = format!("identifier = \"{permission}\"");
+            assert!(
+                permissions.contains(perm_id_needle.as_str()),
+                "permissions/commands.toml missing identifier {permission}"
+            );
+
+            assert!(
+                cap_perms.contains(permission),
+                "capabilities/default.json missing {permission}"
             );
         }
         assert!(
@@ -784,5 +868,49 @@ mod tests {
             clamp_to_work_area(1800.0, -10.0, 440.0, 64.0, area),
             (1480.0, 0.0)
         );
+    }
+
+    #[test]
+    fn controls_ui_dom_ids_xss_and_copy_invariants() {
+        let html = include_str!("../ui/index.html");
+        let js = include_str!("../ui/app.js");
+        let css = include_str!("../ui/app.css");
+
+        // Every getElementById("...") referenced in app.js must exist in index.html.
+        let mut cursor = js;
+        let mut checked_ids = 0usize;
+        while let Some(pos) = cursor.find("getElementById(\"") {
+            let after = &cursor[pos + "getElementById(\"".len()..];
+            let end = after.find('"').expect("closing quote for getElementById");
+            let id = &after[..end];
+            let needle = format!("id=\"{id}\"");
+            assert!(
+                html.contains(needle.as_str()),
+                "index.html missing DOM id referenced in app.js: {id}"
+            );
+            checked_ids += 1;
+            cursor = &after[end + 1..];
+        }
+        assert!(
+            checked_ids >= 100,
+            "expected at least 100 DOM IDs in app.js, found {checked_ids}"
+        );
+
+        // Zero innerHTML usage in Controls UI JS (XSS-safe textContent / DOM builders only).
+        assert!(
+            !js.to_ascii_lowercase().contains("innerhtml"),
+            "app.js must not use innerHTML"
+        );
+
+        // Zero banned copy words across Controls UI files.
+        for (file_name, content) in [("index.html", html), ("app.js", js), ("app.css", css)] {
+            let lower = content.to_ascii_lowercase();
+            for banned in ["seamless", "powerful", "unlock"] {
+                assert!(
+                    !lower.contains(banned),
+                    "{file_name} must not contain banned copy word `{banned}`"
+                );
+            }
+        }
     }
 }

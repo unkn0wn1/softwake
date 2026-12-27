@@ -7,8 +7,8 @@ use std::sync::{Mutex, PoisonError};
 
 use serde::Serialize;
 use softwake_ipc::{
-    BargeInSettings, Client, Command, SetupStatus, Status, ToolsSettings, VoiceBackend,
-    WakePhrasesSettings, resolve_socket_path,
+    BargeInSettings, CallError, CascadedSettings, Client, Command, IpcError, ProviderKeyStatusDto,
+    SetupStatus, Status, ToolsSettings, VoiceBackend, WakePhrasesSettings, resolve_socket_path,
 };
 use softwake_soul::resolve_soul_dir;
 use softwake_voice::{
@@ -44,6 +44,38 @@ fn connect() -> Result<Client, String> {
 fn call(command: Command) -> Result<Status, String> {
     let mut client = connect()?;
     client.call(command).map_err(|error| error.to_string())
+}
+
+fn format_call_error(error: &CallError) -> String {
+    match error {
+        CallError::Rejected(IpcError::Protocol { message }) => message.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn redact_secret(text: String, secret: &str) -> String {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return text;
+    }
+    text.replace(secret, "<redacted>")
+        .replace(trimmed, "<redacted>")
+}
+
+/// Write-only secret wrapper whose [`std::fmt::Debug`] never exposes secret bytes.
+#[derive(Clone)]
+struct RedactedSecret(String);
+
+impl RedactedSecret {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for RedactedSecret {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("<redacted>")
+    }
 }
 
 fn parse_backend_arg(raw: &str) -> Result<VoiceBackend, String> {
@@ -411,7 +443,79 @@ pub fn set_backend(backend: String, voice: Option<String>) -> Result<Status, Str
     let mut client = connect()?;
     client
         .set_backend(parsed, cleaned_voice)
-        .map_err(|error| error.to_string())
+        .map_err(|error| format_call_error(&error))
+}
+
+/// Validate, persist, and (when Cascaded is active) hot-swap cascaded voice settings.
+///
+/// # Errors
+///
+/// Returns the daemon validation, credential, or socket error as text.
+#[tauri::command]
+pub fn set_cascaded_settings(settings: CascadedSettings) -> Result<Status, String> {
+    let mut client = connect()?;
+    client
+        .set_cascaded_settings(settings)
+        .map_err(|error| format_call_error(&error))
+}
+
+/// Query read-only credential readiness statuses for all supported cloud providers.
+///
+/// Strictly zero secrets ever cross IPC or return to the UI webview.
+///
+/// # Errors
+///
+/// Returns the daemon or socket error as text.
+#[tauri::command]
+pub fn get_provider_key_statuses() -> Result<Vec<ProviderKeyStatusDto>, String> {
+    let mut client = connect()?;
+    client
+        .get_provider_key_statuses()
+        .map_err(|error| format_call_error(&error))
+}
+
+/// Save a cloud provider API key atomically to `0600` `provider-keys.json` and
+/// return the refreshed read-only provider key status list.
+///
+/// Never logs `api_key` or echoes it in errors or return values.
+///
+/// # Errors
+///
+/// Returns a secret-redacted validation, I/O, or socket error as text.
+#[tauri::command]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects owned String command arguments"
+)]
+pub fn set_provider_key(
+    provider: String,
+    api_key: String,
+) -> Result<Vec<ProviderKeyStatusDto>, String> {
+    let secret = RedactedSecret(api_key);
+    let mut client = connect().map_err(|error| redact_secret(error, secret.as_str()))?;
+    let status = client
+        .set_provider_key(provider, secret.as_str())
+        .map_err(|error| redact_secret(format_call_error(&error), secret.as_str()))?;
+    Ok(status.provider_keys.unwrap_or_default())
+}
+
+/// Remove a saved cloud provider API key from `provider-keys.json` and return
+/// the refreshed read-only provider key status list.
+///
+/// # Errors
+///
+/// Returns the daemon validation, I/O, or socket error as text.
+#[tauri::command]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects owned String command arguments"
+)]
+pub fn remove_provider_key(provider: String) -> Result<Vec<ProviderKeyStatusDto>, String> {
+    let mut client = connect()?;
+    let status = client
+        .remove_provider_key(provider)
+        .map_err(|error| format_call_error(&error))?;
+    Ok(status.provider_keys.unwrap_or_default())
 }
 
 /// Local-only xAI authentication status returned to the UI (never includes tokens).
@@ -696,5 +800,153 @@ pub fn app_build_info() -> AppBuildInfo {
         git_sha,
         built_at,
         label,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use softwake_ipc::{
+        CallError, CascadedSettings, ClientMessage, DaemonEvent, IpcError, ProviderKeyStatusDto,
+        Status, ToolsSettings, TurnPhase, VoiceBackend, VoiceState,
+    };
+
+    use super::{RedactedSecret, format_call_error, parse_backend_arg, redact_secret};
+
+    #[test]
+    fn parse_backend_arg_supports_cascaded_and_rejects_unknown() {
+        assert_eq!(parse_backend_arg("local"), Ok(VoiceBackend::Local));
+        assert_eq!(parse_backend_arg("cascaded"), Ok(VoiceBackend::Cascaded));
+        assert_eq!(parse_backend_arg("  CASCADED "), Ok(VoiceBackend::Cascaded));
+        assert_eq!(parse_backend_arg("xai-s2s"), Ok(VoiceBackend::XaiS2s));
+        assert_eq!(parse_backend_arg("xai_s2s"), Ok(VoiceBackend::XaiS2s));
+
+        let err = parse_backend_arg("cloud").expect_err("unknown backend must fail");
+        assert!(
+            err.contains("cascaded"),
+            "error should mention cascaded: {err}"
+        );
+    }
+
+    #[test]
+    fn set_provider_key_debug_and_error_redaction_never_leaks_secret() {
+        let secret_val = "sk-super-secret-value-998877";
+        let wrapped = RedactedSecret(secret_val.to_owned());
+        let debug_wrapped = format!("{wrapped:?}");
+        assert!(!debug_wrapped.contains(secret_val));
+        assert_eq!(debug_wrapped, "<redacted>");
+
+        let msg = ClientMessage::SetProviderKey {
+            id: 42,
+            provider: "deepgram".to_owned(),
+            api_key: secret_val.to_owned(),
+        };
+        let debug_msg = format!("{msg:?}");
+        assert!(!debug_msg.contains(secret_val));
+        assert!(debug_msg.contains("<redacted>"));
+
+        let err_with_secret = format!("failed saving key {secret_val} for deepgram");
+        let redacted = redact_secret(err_with_secret, &format!("  {secret_val}  "));
+        assert!(!redacted.contains(secret_val));
+        assert!(redacted.contains("<redacted>"));
+
+        let call_err = CallError::Rejected(IpcError::protocol(
+            "Listen needs a Deepgram key. Paste one above, or switch Listen to Local.",
+        ));
+        assert_eq!(
+            format_call_error(&call_err),
+            "Listen needs a Deepgram key. Paste one above, or switch Listen to Local."
+        );
+    }
+
+    #[test]
+    fn cascaded_status_and_events_round_trip() {
+        let key_statuses = vec![
+            ProviderKeyStatusDto {
+                provider: "xai".to_owned(),
+                configured: true,
+                source: "oauth".to_owned(),
+            },
+            ProviderKeyStatusDto {
+                provider: "deepgram".to_owned(),
+                configured: false,
+                source: "none".to_owned(),
+            },
+            ProviderKeyStatusDto {
+                provider: "gemini".to_owned(),
+                configured: true,
+                source: "file".to_owned(),
+            },
+        ];
+
+        let cascaded = CascadedSettings {
+            stt_provider: "deepgram".to_owned(),
+            stt_model: Some("nova-3".to_owned()),
+            stt_base_url: None,
+            stt_language: Some("en".to_owned()),
+            llm_provider: "gemini".to_owned(),
+            llm_model: Some("gemini-4-neon".to_owned()),
+            llm_base_url: None,
+            tts_provider: "elevenlabs".to_owned(),
+            tts_model: Some("eleven_flash_v2_5".to_owned()),
+            tts_voice: Some("JBFqnCBsd6RMkjVDRZzb".to_owned()),
+            tts_base_url: None,
+            allow_thinking_barge_in: true,
+        };
+
+        let status = Status {
+            state: VoiceState::Sleep,
+            turn_phase: TurnPhase::Idle,
+            capture_running: true,
+            capture_level: None,
+            mic_muted: false,
+            soul_reload_pending: false,
+            soul: None,
+            setup: None,
+            detail: Some("backend=cascaded".to_owned()),
+            build: None,
+            backend: VoiceBackend::Cascaded,
+            xai_signed_in: true,
+            xai_voice: "eve".to_owned(),
+            soul_dir: None,
+            barge_in: None,
+            phrases: None,
+            tools: Some(ToolsSettings::default()),
+            pending_confirm: None,
+            cascaded_settings: Some(cascaded.clone()),
+            provider_keys: Some(key_statuses.clone()),
+        };
+
+        let status_json = serde_json::to_string(&status).expect("serialize status");
+        assert!(status_json.contains("\"backend\":\"cascaded\""));
+        let decoded_status: Status = serde_json::from_str(&status_json).expect("decode status");
+        assert_eq!(decoded_status, status);
+
+        let ev_cascaded = DaemonEvent::CascadedSettingsChanged { settings: cascaded };
+        let ev_cascaded_json = serde_json::to_string(&ev_cascaded).expect("serialize event");
+        assert!(ev_cascaded_json.contains("\"event\":\"cascaded_settings_changed\""));
+        assert_eq!(
+            serde_json::from_str::<DaemonEvent>(&ev_cascaded_json).expect("decode"),
+            ev_cascaded
+        );
+
+        let ev_keys = DaemonEvent::ProviderKeysChanged {
+            statuses: key_statuses,
+        };
+        let ev_keys_json = serde_json::to_string(&ev_keys).expect("serialize event");
+        assert!(ev_keys_json.contains("\"event\":\"provider_keys_changed\""));
+        assert_eq!(
+            serde_json::from_str::<DaemonEvent>(&ev_keys_json).expect("decode"),
+            ev_keys
+        );
+
+        let ev_tools = DaemonEvent::ToolsSettingsChanged {
+            tools: ToolsSettings::default(),
+        };
+        let ev_tools_json = serde_json::to_string(&ev_tools).expect("serialize event");
+        assert!(ev_tools_json.contains("\"event\":\"tools_settings_changed\""));
+        assert_eq!(
+            serde_json::from_str::<DaemonEvent>(&ev_tools_json).expect("decode"),
+            ev_tools
+        );
     }
 }

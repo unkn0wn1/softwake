@@ -604,6 +604,28 @@ function renderSetupBanner() {
     return;
   }
 
+  if (currentBackend === "cascaded") {
+    const issues = [];
+    if (!lastSetup.soul_ready) {
+      issues.push("soul pack");
+    }
+    if (Array.isArray(lastSetup.models)) {
+      for (const m of lastSetup.models) {
+        if ((m.stage === "vad" || m.stage === "kws") && !m.installed) {
+          issues.push(m.name || m.id);
+        }
+      }
+    }
+    if (issues.length === 0) {
+      hudSetupBanner.hidden = true;
+      return;
+    }
+    hudSetupBanner.hidden = false;
+    hudSetupTitle.textContent = "Local Sleep Gate setup needed";
+    hudSetupDetail.textContent = `Missing: ${issues.join(", ")} (run \`softwaked setup\`).`;
+    return;
+  }
+
   if (lastSetup.ready) {
     hudSetupBanner.hidden = true;
     return;
@@ -692,7 +714,13 @@ function updateControls() {
   hudPhase.className = `phase-pill phase-${phase}`;
 
   hudBackend.textContent = currentBackend;
-  hudBackend.className = `backend-pill backend-${currentBackend === "xai-s2s" ? "xai-s2s" : "local"}`;
+  const backendClass =
+    currentBackend === "xai-s2s"
+      ? "xai-s2s"
+      : currentBackend === "cascaded"
+        ? "cascaded"
+        : "local";
+  hudBackend.className = `backend-pill backend-${backendClass}`;
 
   const isSleep = connected && currentState === "sleep";
   const isAwake = connected && currentState === "awake";

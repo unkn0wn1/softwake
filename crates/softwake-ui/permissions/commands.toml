@@ -132,3 +132,23 @@ commands.allow = ["set_tools_settings"]
 identifier = "allow-set-hud-confirm-expanded"
 description = "Temporarily expand or collapse the Mini-Bar HUD height for Tier 2 tool confirmations."
 commands.allow = ["set_hud_confirm_expanded"]
+
+[[permission]]
+identifier = "allow-set-cascaded-settings"
+description = "Update cascaded voice pipeline stage settings live and persist them to config.json."
+commands.allow = ["set_cascaded_settings"]
+
+[[permission]]
+identifier = "allow-get-provider-key-statuses"
+description = "Read non-secret cloud provider API key readiness statuses from the daemon."
+commands.allow = ["get_provider_key_statuses"]
+
+[[permission]]
+identifier = "allow-set-provider-key"
+description = "Save a cloud provider API key atomically to 0600 provider-keys.json."
+commands.allow = ["set_provider_key"]
+
+[[permission]]
+identifier = "allow-remove-provider-key"
+description = "Remove a saved cloud provider API key from provider-keys.json."
+commands.allow = ["remove_provider_key"]

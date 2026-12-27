@@ -2,7 +2,7 @@
 
 Privacy-first voice daemon and frameless Glass Mini-Bar desktop HUD in Rust: **Sleep -> Wake -> Full-Duplex Conversation (with AEC barge-in) -> Sleep**.
 
-Softwake always boots strictly in **`Sleep`** with zero network calls. While asleep, only the local neural Sleep Gate (`Silero VAD v5` + tightened `sherpa-onnx` KWS) listens on CPU. Saying `"Hey Softwake"` plays a local chime and opens an awake conversation session — either 100% locally (STT + Vulkan/Metal/CPU LLM + Kokoro TTS) or via the swappable **xAI `grok-voice-latest` realtime S2S** backend. Interrupting mid-sentence flushes playback in `<20 ms` via pure-Rust WebRTC AEC3; saying `"Softwake sleep"` synchronously tears down active streams and returns to zero-network `Sleep`.
+Softwake always boots strictly in **`Sleep`** with zero network calls. While asleep, only the local neural Sleep Gate (`Silero VAD v5` + tightened `sherpa-onnx` KWS) listens on CPU. Saying `"Hey Softwake"` plays a local chime and opens an awake conversation session using any of three swappable awake engines: **Local** (100% on-device STT + Vulkan/Metal/CPU LLM + Kokoro TTS), **Cascaded** (mix and match local or cloud Listen/Think/Speak stages, defaulting to local Moonshine STT + cloud LLM + local Kokoro TTS), or **xAI Realtime** (`grok-voice-latest` S2S). Interrupting mid-sentence flushes playback in `<20 ms` via pure-Rust WebRTC AEC3; saying `"Softwake sleep"` synchronously tears down active streams and returns to zero-network `Sleep`.
 
 ## Architecture
 
@@ -12,10 +12,10 @@ Softwake always boots strictly in **`Sleep`** with zero network calls. While asl
 | `softwake-soul` | Four-file context pack (`soul.md`, `user.md`, `rules.md`, `glossary.md`) rendered into awake instructions |
 | `softwake-audio` | Cross-platform full-duplex `cpal` I/O (WASAPI / CoreAudio / ALSA), lock-free `ringbuf`, pure-Rust WebRTC `aec3`, stateful streaming resampler, procedural earcons |
 | `softwake-wake` | Always-on local Sleep Gate: `Silero VAD v5` + 300 ms pre-roll + tightened `sherpa-onnx` Zipformer KWS |
-| `softwake-voice` | Swappable awake engines: 100% local (`Smart Turn v3.2` + `Moonshine`/`Parakeet` STT + managed `llama-server` LLM + streaming `Kokoro-82M` TTS) or xAI SuperGrok Device-Code OAuth + `grok-voice-latest` realtime S2S WebSocket, plus multimodal `OpenAiVisionClient` |
+| `softwake-voice` | Three swappable awake engines: 100% local (`Smart Turn v3.2` + `Moonshine`/`Parakeet` STT + managed `llama-server` LLM + streaming `Kokoro-82M` TTS), Modular Cascaded (local/cloud STT, xAI/Gemini/Anthropic/OpenAI/OpenRouter/custom/local LLM, local/cloud streaming TTS, atomic `0600` `provider-keys.json`), and xAI SuperGrok Device-Code OAuth + `grok-voice-latest` realtime S2S WebSocket, plus multimodal Vision |
 | `softwake-tools` | Guarded tool engine (`ReadOnly` / `ConfirmRequired`), per-tool policy & sticky awake-session taint guard, MCP client (`stdio` + Streamable HTTP), built-in tools (`orca_bridge`, `clipboard_helper`, `open_app_or_url`), opt-in on-demand `capture_screen`, and opt-in `run_shell` |
 | `softwake-ipc` | Newline-delimited JSON push-event IPC over Unix domain sockets (Linux/macOS) and localhost TCP port files (Windows) |
-| `softwake-daemon` | Three-thread event-driven actor daemon (`audio_loop`, `supervisor`, `worker`) + `softwaked setup`, `doctor`, `login`/`logout`/`auth`, and `ctl` |
+| `softwake-daemon` | Three-thread event-driven actor daemon (`audio_loop`, `supervisor`, `worker`) + `softwaked setup`, `doctor`, `login`/`logout`/`auth`, `keys`, and `ctl` |
 | `softwake-ui` | Tauri 2 system tray, frameless Glass Mini-Bar / Full HUD, and Controls window driven by `softwake://event` push notifications (zero polling) |
 
 ---
@@ -78,7 +78,58 @@ softwaked serve --llm-url http://127.0.0.1:11434/v1/chat/completions --llm-model
 softwaked doctor
 ```
 
-Checks default mic/speakers, pure-Rust WebRTC AEC3 self-check, four-file soul pack, ONNX models, managed ONNX Runtime v1.22.0 (`libonnxruntime`), `llama-server` / `--llm-url` reachability, xAI OAuth / `XAI_API_KEY` readiness, and `[Tool Backends (media_control & capture_screen)]` (display session, D-Bus, and resolved OS media/screenshot binaries).
+Checks default mic/speakers, pure-Rust WebRTC AEC3 self-check, four-file soul pack, ONNX models, managed ONNX Runtime v1.22.0 (`libonnxruntime`), `llama-server` / `--llm-url` reachability, xAI OAuth / `XAI_API_KEY` readiness, Cascaded stage settings & cloud provider key statuses, and `[Tool Backends (media_control & capture_screen)]` (display session, D-Bus, and resolved OS media/screenshot binaries).
+
+---
+
+## Modular Cascaded Voice Mode (`cascaded`)
+
+Softwake supports three swappable awake engines while keeping the local Sleep Gate (`Silero VAD v5` + `sherpa-onnx` KWS) 100% offline in every mode:
+
+| Engine | Wire ID | Summary |
+|--------|---------|---------|
+| **Local** | `local` | 100% on-device (`Moonshine`/`Parakeet` STT + `llama-server` LLM + `Kokoro-82M` TTS). Private; needs a GPU for fast local LLM inference. |
+| **Cascaded** | `cascaded` | Modular 3-stage pipeline (**Listen -> Think -> Speak**) mixing local ONNX models and cloud frontier providers without spawning `llama-server` when a cloud LLM is chosen. |
+| **xAI Realtime** | `xai-s2s` | Single xAI `grok-voice-latest` realtime Speech-to-Speech WebSocket connection. |
+
+### Presets & Supported Modular Providers
+
+- **Hybrid (default):** local `Moonshine` STT (`local-moonshine`) -> cloud frontier LLM (`xai`) -> local `Kokoro-82M` TTS (`local-kokoro`). Listens and speaks on this computer, thinks in the cloud.
+- **Cloud fast:** cloud STT (`deepgram`) -> cloud LLM (`xai`) -> streaming cloud TTS (`elevenlabs`). Runs comfortably on laptops without a GPU.
+- **Custom:** set each stage independently in **Controls -> Voice Backend** or `config.json`.
+
+| Stage | Supported Providers |
+|-------|---------------------|
+| **1 Listen (STT)** | `local-moonshine`, `openai` (`gpt-4o-mini-transcribe`), `xai` (`whisper-1`), `deepgram` (`nova-3`), `custom-openai` |
+| **2 Think (LLM)** | `xai` (`grok-3-mini-fast`), `gemini` (`gemini-4-neon`), `anthropic` (`claude-sonnet-4-5`), `openai` (`gpt-4o-mini`), `openrouter` (`openai/gpt-4o-mini`), `custom-openai`, `local-llama` |
+| **3 Speak (TTS)** | `local-kokoro`, `openai` (`gpt-4o-mini-tts` / `alloy`), `xai` (`tts-1` / `eve`), `elevenlabs` (`eleven_flash_v2_5`), `custom-openai` |
+
+### CLI Usage (`cascaded` & Provider Keys)
+
+```bash
+# Start directly in Modular Cascaded mode (remember --features local-full when building softwake-daemon)
+softwaked serve --backend cascaded
+
+# Switch to Cascaded live (or back to local / xai-s2s) without restarting softwaked
+softwaked ctl backend cascaded
+
+# Manage local 0600 cloud provider API keys (never pass plaintext keys in CLI argv)
+softwaked keys status
+softwaked keys set deepgram                 # interactive prompt
+printf '%s' "$DEEPGRAM_API_KEY" | softwaked keys set deepgram --stdin
+softwaked keys remove deepgram
+
+# Verify hardware, local models, cascaded stages, and key readiness (zero network I/O)
+softwaked doctor
+```
+
+### Security Model & Thinking-Phase Barge-In
+
+- **Atomic `0600` key store:** Saved provider keys live in `<state_dir>/softwake/provider-keys.json` (Linux: `$XDG_STATE_HOME/softwake/provider-keys.json` or `~/.local/state/softwake/provider-keys.json`; Windows: `%LOCALAPPDATA%\softwake\provider-keys.json`), written atomically inside a `0700` directory with `0600` permissions before writing secret bytes and rejecting symlink targets.
+- **Credential precedence:** **`xai-auth.json` OAuth** (for `xai`) **>** **`provider-keys.json`** **>** **environment variables** (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `XAI_API_KEY`, `DEEPGRAM_API_KEY`, `ELEVENLABS_API_KEY`). A saved Google Gemini key is also shared with **Screen vision**.
+- **Zero secret exposure:** Secrets are never stored in `config.json`, never returned over IPC or to the UI webview, never refilled into password inputs, and never logged.
+- **Zero network I/O in `Sleep` / `Hibernate`:** Cloud STT, LLM, and TTS clients perform zero network calls until Softwake is `Awake`, and return synchronously to zero-network `Sleep` on `"Softwake sleep"`.
+- **Thinking-phase barge-in (`allow_thinking_barge_in`, default `true`):** Speaking while a cloud STT/LLM turn is in flight cancels the active request cleanly so you can redirect mid-thought, while preserving Tier 2 tool confirmation safety and sticky awake-session `TurnTaint`.
 
 ---
 
@@ -279,7 +330,7 @@ Launch `softwaked serve` and `softwake-ui`:
 - **Status & quick actions:** Left status toggle switches `Sleep <-> Awake` (or `Resume` from `Hibernate`) with expressive state colors and animated pulse rings (`Listening`, `Thinking`, `Speaking`); right icons toggle mic mute, expand to Full HUD, or hide to the system tray.
 - **Drag persistence (Windows/X11 vs Wayland):** Drag the pill or HUD header anywhere on screen. On Windows and Linux X11, coordinates and mode persist atomically to `$XDG_CONFIG_HOME/softwake/hud-position.json` (clamped to monitor bounds, bottom-right anchored across mode toggles). On Linux Wayland, compositor-managed placement is respected gracefully without errors while persisting your chosen mode (`mini` / `full`).
 - **System tray:** Left-click the tray icon to hide/restore the bar in its current mode; right-click for `Show Mini-Bar`, `Show Full HUD`, `Hide Bar`, `Wake`, `Sleep`, `Controls…`, and `Quit`.
-- **Controls window:** Switch awake backends (`local` / `xai-s2s`) and xAI voice (`eve`, `ara`, `rex`, `sal`, `leo`), toggle HUD view, view the resolved soul directory with **Open Soul Folder** and **Reload Soul**, tune playback **Barge-In** sliders (`min_rms`, `hold_ms`, `vad_threshold`), edit and live-reload **Wake, Sleep & Hibernate Phrases**, manage three dedicated tool cards (**Tools** with confirmation timeout, `"Run tools without asking"`, per-tool `[Ask | Always | Off]` rules for built-in tools plus overridden `mcp__*` tools, Orca bridge, and MCP server toggles; **Screen vision** with `capture_screen` opt-in and Vision provider/models; and **Shell commands** with `run_shell` opt-in, 3-way `Ask` / `Taint-Aware YOLO` / `Full YOLO` selector with 2-step Full YOLO confirmation, `reset_yolo_on_sleep`, and command timeout), and run xAI Device-Code OAuth sign-in / sign-out directly from the desktop UI.
+- **Controls window:** Switch awake engines (`local` / `cascaded` / `xai-s2s`), configure Cascaded presets (**Hybrid**, **Cloud fast**, **Custom**), per-stage **Listen / Think / Speak** providers and models, and write-only provider API keys (plus **All API keys** overview and shared Gemini key for Screen vision), select xAI voice (`eve`, `ara`, `rex`, `sal`, `leo`), toggle HUD view, view the resolved soul directory with **Open Soul Folder** and **Reload Soul**, tune playback **Barge-In** sliders (`min_rms`, `hold_ms`, `vad_threshold`) and the Cascaded **thinking-phase barge-in** toggle, edit and live-reload **Wake, Sleep & Hibernate Phrases**, manage three dedicated tool cards (**Tools** with confirmation timeout, `"Run tools without asking"`, per-tool `[Ask | Always | Off]` rules for built-in tools plus overridden `mcp__*` tools, Orca bridge, and MCP server toggles; **Screen vision** with `capture_screen` opt-in and Vision provider/models; and **Shell commands** with `run_shell` opt-in, 3-way `Ask` / `Taint-Aware YOLO` / `Full YOLO` selector with 2-step Full YOLO confirmation, `reset_yolo_on_sleep`, and command timeout), and run xAI Device-Code OAuth sign-in / sign-out directly from the desktop UI.
 
 ### CLI Controls
 
@@ -288,10 +339,15 @@ softwaked ctl status
 softwaked ctl setup-status
 softwaked ctl wake
 softwaked ctl say "Give me a one-sentence status update."
+softwaked ctl backend cascaded
 softwaked ctl backend xai-s2s --voice eve
+softwaked ctl backend local
 softwaked ctl sleep
 softwaked ctl hibernate
 softwaked ctl resume
+softwaked keys status
+softwaked keys set openai --stdin
+softwaked keys remove openai
 ```
 
 ---
