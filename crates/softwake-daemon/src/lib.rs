@@ -15,6 +15,7 @@
 
 pub mod audio_loop;
 pub mod audio_sink;
+pub mod cascaded;
 pub mod cli;
 pub mod config;
 pub mod doctor;
@@ -29,19 +30,28 @@ pub use audio_loop::BargeInConfig;
 pub use audio_sink::{
     ActiveCancel, AudioControl, AwakeAudioMode, DirectPlaybackSink, PlaybackAudioSink,
 };
+pub use cascaded::{
+    DEFAULT_OPENAI_LLM_MODEL, DEFAULT_OPENROUTER_LLM_MODEL, DEFAULT_XAI_LLM_MODEL,
+    DEFAULT_XAI_STT_MODEL, DEFAULT_XAI_TTS_MODEL, LazySharedStt, LazySharedTts, LocalLlmFactory,
+    OPENAI_LLM_API_BASE, OPENROUTER_API_BASE, ProviderKeyStoreConfig, SwappableConversationEngine,
+    provider_key_source_str, provider_key_status_to_dto, required_llm_provider_key,
+    required_stt_provider_key, required_tts_provider_key, validate_cascaded_credentials,
+};
 pub use cli::execute;
 pub use config::{
-    CONFIG_FILE_NAME, DEFAULT_CONFIRM_TIMEOUT_SECS, DEFAULT_SHELL_TIMEOUT_SECS,
-    MAX_CONFIRM_TIMEOUT_SECS, MAX_SHELL_TIMEOUT_SECS, MIN_CONFIRM_TIMEOUT_SECS,
-    MIN_SHELL_TIMEOUT_SECS, PersistedBargeInConfig, PersistedOrcaConfig, PersistedPhrasesConfig,
+    CASCADED_LLM_PROVIDERS, CASCADED_STT_PROVIDERS, CASCADED_TTS_PROVIDERS, CONFIG_FILE_NAME,
+    DEFAULT_CONFIRM_TIMEOUT_SECS, DEFAULT_SHELL_TIMEOUT_SECS, MAX_CONFIRM_TIMEOUT_SECS,
+    MAX_SHELL_TIMEOUT_SECS, MIN_CONFIRM_TIMEOUT_SECS, MIN_SHELL_TIMEOUT_SECS,
+    PersistedBargeInConfig, PersistedCascadedConfig, PersistedOrcaConfig, PersistedPhrasesConfig,
     PersistedToolsConfig, PersistedVisionConfig, USER_CONFIG_VERSION, UserConfig,
     default_config_dir, default_config_path, load as load_config, load_from as load_config_from,
     save as save_config, save_to as save_config_to, shell_mode_from_wire, shell_mode_to_wire,
     tool_policy_override_from_wire, tool_policy_override_to_wire, tool_tier_to_wire,
-    validate_barge_in, validate_phrases, validate_tools,
+    validate_barge_in, validate_cascaded, validate_phrases, validate_tools,
 };
 pub use doctor::{
-    DoctorOptions, DoctorReport, VisionDoctorStatus, format_doctor_report, run_doctor,
+    CascadedDoctorStatus, CascadedStageStatus, DoctorOptions, DoctorReport, VisionDoctorStatus,
+    build_cascaded_doctor_status, format_doctor_report, run_doctor,
 };
 pub use s2s_bridge::{
     LiveS2sProvider, S2sBridgeEvent, S2sBridgeHandle, S2sProvider, S2sSessionConfig,

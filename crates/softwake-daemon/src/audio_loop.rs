@@ -18,6 +18,8 @@
 //!      finalized utterances to the Supervisor.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -142,6 +144,7 @@ pub fn spawn_audio_loop<D, V, K, T>(
     audio_rx: Receiver<AudioControl>,
     supervisor_tx: SyncSender<SupervisorMsg>,
     active_cancel: ActiveCancel,
+    awaiting_confirmation_flag: Arc<AtomicBool>,
 ) -> JoinHandle<()>
 where
     D: AudioDuplex + Send + 'static,
@@ -169,9 +172,12 @@ where
                 audio_rx,
                 supervisor_tx,
                 active_cancel,
+                awaiting_confirmation_flag,
                 state: VoiceState::Sleep,
                 turn_phase: TurnPhase::Idle,
                 awaiting_confirmation: false,
+                was_awaiting_confirmation: false,
+                thinking_barge_in_enabled: false,
                 awake_mode: AwakeAudioMode::Utterance,
                 stream_tx: None,
                 stream_batch: Vec::with_capacity(STREAM_BATCH_SAMPLES),
@@ -208,9 +214,12 @@ struct AudioActor<D, V, T> {
     audio_rx: Receiver<AudioControl>,
     supervisor_tx: SyncSender<SupervisorMsg>,
     active_cancel: ActiveCancel,
+    awaiting_confirmation_flag: Arc<AtomicBool>,
     state: VoiceState,
     turn_phase: TurnPhase,
     awaiting_confirmation: bool,
+    was_awaiting_confirmation: bool,
+    thinking_barge_in_enabled: bool,
     awake_mode: AwakeAudioMode,
     stream_tx: Option<SyncSender<Vec<i16>>>,
     stream_batch: Vec<i16>,
@@ -321,6 +330,8 @@ where
                 self.dsp.reset();
                 self.sleep_gate.reset();
                 self.awaiting_confirmation = false;
+                self.was_awaiting_confirmation = false;
+                self.thinking_barge_in_enabled = false;
                 self.clear_utterance_and_barge_in();
                 self.tts_playback_gen = None;
                 if let Some(reply) = ack {
@@ -331,6 +342,7 @@ where
                 if next != self.state {
                     self.state = next;
                     self.awaiting_confirmation = false;
+                    self.was_awaiting_confirmation = false;
                     self.clear_utterance_and_barge_in();
                     self.sleep_gate.reset();
                     match next {
@@ -339,6 +351,7 @@ where
                         }
                         VoiceState::Sleep | VoiceState::Hibernate => {
                             self.turn_phase = TurnPhase::Idle;
+                            self.thinking_barge_in_enabled = false;
                             self.tts_playback_gen = None;
                         }
                     }
@@ -346,19 +359,44 @@ where
             }
             AudioControl::SetTurnPhase(phase) => {
                 self.turn_phase = phase;
-                if phase != TurnPhase::Speaking
-                    && self.echo_tail_remaining == 0
-                    && !self.duplex.is_playing()
-                {
+                let keep_guard = phase == TurnPhase::Speaking
+                    || (self.thinking_barge_in_enabled
+                        && phase == TurnPhase::Thinking
+                        && !self.is_awaiting_confirmation())
+                    || self.echo_tail_remaining > 0
+                    || self.duplex.is_playing();
+                if !keep_guard {
                     self.barge_in_streak = 0;
                     self.barge_in_preroll.clear();
                 }
             }
             AudioControl::SetAwaitingConfirmation(awaiting) => {
                 self.awaiting_confirmation = awaiting;
-                self.utterance_buf.clear();
-                self.utterance_active = false;
-                self.trailing_silence_ms = 0;
+                let effective = self.is_awaiting_confirmation();
+                if effective && !self.was_awaiting_confirmation {
+                    self.was_awaiting_confirmation = true;
+                    self.utterance_buf.clear();
+                    self.utterance_active = false;
+                    self.trailing_silence_ms = 0;
+                    self.barge_in_streak = 0;
+                    self.barge_in_preroll.clear();
+                } else if !effective {
+                    self.was_awaiting_confirmation = false;
+                    self.utterance_buf.clear();
+                    self.utterance_active = false;
+                    self.trailing_silence_ms = 0;
+                }
+            }
+            AudioControl::SetThinkingBargeIn(enabled) => {
+                self.thinking_barge_in_enabled = enabled;
+                if !enabled
+                    && self.turn_phase == TurnPhase::Thinking
+                    && self.echo_tail_remaining == 0
+                    && !self.duplex.is_playing()
+                {
+                    self.barge_in_streak = 0;
+                    self.barge_in_preroll.clear();
+                }
             }
             AudioControl::SetAwakeAudioMode(mode) => {
                 self.awake_mode = mode;
@@ -457,6 +495,10 @@ where
             );
             self.last_ring_drops = drops;
         }
+    }
+
+    fn is_awaiting_confirmation(&self) -> bool {
+        self.awaiting_confirmation || self.awaiting_confirmation_flag.load(Ordering::Acquire)
     }
 
     fn reset_playback_guard(&mut self) {
@@ -619,8 +661,32 @@ where
             self.echo_tail_remaining = self.barge_in.echo_tail_frames();
         }
 
-        let barge_in_eligible = self.turn_phase == TurnPhase::Speaking || tts_playing;
+        let awaiting_confirmation = self.is_awaiting_confirmation();
+        if awaiting_confirmation && !self.was_awaiting_confirmation {
+            // Synchronously detected confirmation entry via atomic flag (even before
+            // AudioControl::SetAwaitingConfirmation is drained): reset Thinking barge-in
+            // streak/preroll and start a fresh confirmation utterance buffer once.
+            self.was_awaiting_confirmation = true;
+            self.barge_in_streak = 0;
+            self.barge_in_preroll.clear();
+            self.utterance_buf.clear();
+            self.utterance_active = false;
+            self.trailing_silence_ms = 0;
+        } else if !awaiting_confirmation && self.was_awaiting_confirmation {
+            self.was_awaiting_confirmation = false;
+        }
+
+        let speaking_barge_in_eligible = self.turn_phase == TurnPhase::Speaking || tts_playing;
+        let thinking_barge_in_eligible = self.thinking_barge_in_enabled
+            && self.turn_phase == TurnPhase::Thinking
+            && !awaiting_confirmation;
+        let barge_in_eligible = speaking_barge_in_eligible || thinking_barge_in_eligible;
         let in_playback_guard = barge_in_eligible || self.echo_tail_remaining > 0;
+
+        if !speaking_barge_in_eligible {
+            // Keep onset_grace_frames() fresh whenever Speaking/playback actually begins.
+            self.speaking_frames = 0;
+        }
 
         if in_playback_guard && !self.was_in_playback_guard {
             self.was_in_playback_guard = true;
@@ -645,10 +711,13 @@ where
         if in_playback_guard {
             self.push_barge_in_preroll(samples);
 
-            let in_grace = if barge_in_eligible {
+            let in_grace = if speaking_barge_in_eligible {
                 let grace = self.speaking_frames < self.barge_in.onset_grace_frames();
                 self.speaking_frames = self.speaking_frames.saturating_add(1);
                 grace
+            } else if thinking_barge_in_eligible {
+                // Speakers are silent while waiting on cloud STT/LLM; no AEC3 convergence grace needed.
+                false
             } else {
                 self.echo_tail_remaining = self.echo_tail_remaining.saturating_sub(1);
                 false
@@ -705,6 +774,16 @@ where
             let echo_tail_ms = self.echo_tail_remaining.saturating_mul(10);
 
             if barge_in_eligible && self.barge_in_streak >= self.barge_in.hold_frames() {
+                // Final atomic double-check right before cancelling: if a Tier 2
+                // confirmation registered concurrently on the worker thread, abort
+                // Thinking barge-in so spoken "confirm"/"cancel" is never cancelled.
+                if !speaking_barge_in_eligible && self.is_awaiting_confirmation() {
+                    self.was_awaiting_confirmation = true;
+                    self.barge_in_streak = 0;
+                    self.barge_in_preroll.clear();
+                    return;
+                }
+
                 // Instantaneous (<20 ms) barge-in flush + cancel!
                 let flush_start = Instant::now();
                 let new_gen = self.duplex.flush();
@@ -792,7 +871,7 @@ where
 
         // 4. Do not start overlapping utterances while the worker is thinking,
         //    unless a Tier 2 tool confirmation is actively awaiting spoken "confirm"/"cancel".
-        if self.turn_phase == TurnPhase::Thinking && !self.awaiting_confirmation {
+        if self.turn_phase == TurnPhase::Thinking && !awaiting_confirmation {
             return;
         }
 
@@ -856,7 +935,7 @@ where
             samples = pcm.len(),
             "turn finalized; dispatching utterance"
         );
-        if !self.awaiting_confirmation {
+        if !self.is_awaiting_confirmation() {
             self.turn_phase = TurnPhase::Thinking;
         }
         let _ = self

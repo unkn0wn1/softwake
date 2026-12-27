@@ -8,7 +8,7 @@
 //! - `softwaked ctl [--socket <path>] <status|setup-status|wake|sleep|hibernate|resume|mute|unmute|reload-soul|say "...">`
 //! - `softwaked --help`
 
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 use std::thread;
@@ -20,22 +20,37 @@ use softwake_ipc::{
 use softwake_soul::resolve_soul_dir;
 use softwake_state::{CooldownConfig, Machine};
 use softwake_voice::{
-    DevicePoll, GpuBackend, UreqXaiTransport, XaiAuthStatus, current_xai_auth_status,
-    delete_xai_tokens, now_unix_ms, poll_device_token, save_xai_tokens, start_device_auth,
-    validate_xai_verification_url, validate_xai_voice, xai_auth_path,
+    DevicePoll, GpuBackend, ProviderKeyId, ProviderKeySource, UreqXaiTransport, XaiAuthStatus,
+    all_provider_key_statuses, current_xai_auth_status, delete_xai_tokens, now_unix_ms,
+    poll_device_token, provider_key_status, provider_keys_path, remove_key, save_xai_tokens,
+    set_key, start_device_auth, system_env_lookup, validate_xai_verification_url,
+    validate_xai_voice, xai_auth_path,
 };
 use softwake_wake::DefaultPhrases;
 use tracing_subscriber::EnvFilter;
 
 use crate::audio_loop::BargeInConfig;
+use crate::cascaded::provider_key_source_str;
 use crate::config::{
-    PersistedBargeInConfig, PersistedPhrasesConfig, PersistedToolsConfig, UserConfig,
-    default_config_path, load_from as load_config_from, validate_barge_in, validate_phrases,
-    validate_tools,
+    PersistedBargeInConfig, PersistedCascadedConfig, PersistedPhrasesConfig, PersistedToolsConfig,
+    UserConfig, default_config_path, load_from as load_config_from, validate_barge_in,
+    validate_cascaded, validate_phrases, validate_tools,
 };
 use crate::doctor::{DoctorOptions, format_doctor_report, run_doctor};
 use crate::serve::{self, ServeOptions};
 use crate::setup::{DEFAULT_LLM_URL, SetupOptions, SttChoice, format_setup_report, run_setup};
+
+#[derive(Debug, PartialEq, Eq)]
+enum KeysAction {
+    Status,
+    Set {
+        provider: ProviderKeyId,
+        from_stdin: bool,
+    },
+    Remove {
+        provider: ProviderKeyId,
+    },
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum CtlAction {
@@ -109,6 +124,9 @@ enum Mode {
     LoginXai,
     LogoutXai,
     AuthStatus,
+    Keys {
+        action: KeysAction,
+    },
     Ctl {
         socket: Option<PathBuf>,
         action: CtlAction,
@@ -230,17 +248,15 @@ where
             opts.keep_llm_warm = keep_llm_warm;
             opts.mock_audio = mock_audio;
             opts.mock_voice = mock_voice;
-            if let Some(b) = backend {
-                opts.backend = b;
-            }
             if let Some(voice) = xai_voice {
                 opts.xai_voice = voice;
             }
 
             let config_path = default_config_path();
             opts.config_path.clone_from(&config_path);
-            let (resolved_barge_in, resolved_phrases, resolved_tools) = match resolve_serve_settings(
+            let resolved = match resolve_serve_settings(
                 config_path.as_deref(),
+                backend,
                 barge_in_enabled,
                 barge_in_ms,
                 barge_in_rms,
@@ -256,9 +272,11 @@ where
                     return ExitCode::from(2);
                 }
             };
-            opts.barge_in = resolved_barge_in;
-            opts.phrases = resolved_phrases;
-            opts.tools = resolved_tools;
+            opts.backend = resolved.backend;
+            opts.barge_in = resolved.barge_in;
+            opts.phrases = resolved.phrases;
+            opts.tools = resolved.tools;
+            opts.cascaded = resolved.cascaded;
 
             match serve::run(&opts) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -332,7 +350,126 @@ where
         Mode::LoginXai => run_login_xai(),
         Mode::LogoutXai => run_logout_xai(),
         Mode::AuthStatus => run_auth_status(),
+        Mode::Keys { action } => run_keys(&action),
         Mode::Ctl { socket, action } => run_ctl(socket.as_deref(), &action),
+    }
+}
+
+fn run_keys(action: &KeysAction) -> ExitCode {
+    let keys_path = provider_keys_path();
+    let xai_path = xai_auth_path();
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    run_keys_with_io(
+        action,
+        &keys_path,
+        &xai_path,
+        system_env_lookup,
+        &mut reader,
+        &mut stdout,
+        &mut stderr,
+    )
+}
+
+fn run_keys_with_io<F>(
+    action: &KeysAction,
+    keys_path: &Path,
+    xai_auth_file: &Path,
+    env_lookup: F,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err_out: &mut dyn Write,
+) -> ExitCode
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match action {
+        KeysAction::Status => {
+            let statuses = all_provider_key_statuses(keys_path, xai_auth_file, &env_lookup);
+            for status in statuses {
+                if status.configured {
+                    let _ = writeln!(
+                        out,
+                        "{:<11}: configured ({})",
+                        status.provider.as_str(),
+                        provider_key_source_str(status.source)
+                    );
+                } else {
+                    let _ = writeln!(out, "{:<11}: not configured", status.provider.as_str());
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        KeysAction::Set {
+            provider,
+            from_stdin,
+        } => {
+            if !*from_stdin {
+                let _ = write!(
+                    err_out,
+                    "Enter {} API key (press Enter to save): ",
+                    provider.as_str()
+                );
+                let _ = err_out.flush();
+            }
+            let mut raw = String::new();
+            if let Err(err) = input.read_line(&mut raw) {
+                let _ = writeln!(err_out, "softwaked keys set: failed to read stdin: {err}");
+                return ExitCode::from(1);
+            }
+            let trimmed = raw.trim_end_matches(['\r', '\n']);
+            if let Err(err) = set_key(keys_path, *provider, trimmed) {
+                let _ = writeln!(err_out, "softwaked keys set {}: {err}", provider.as_str());
+                return ExitCode::from(1);
+            }
+            let effective = provider_key_status(keys_path, xai_auth_file, *provider, &env_lookup);
+            let _ = writeln!(
+                out,
+                "Saved API key for {} -> configured ({}) [{}]",
+                provider.as_str(),
+                provider_key_source_str(effective.source),
+                keys_path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        KeysAction::Remove { provider } => match remove_key(keys_path, *provider) {
+            Ok(removed) => {
+                let effective =
+                    provider_key_status(keys_path, xai_auth_file, *provider, &env_lookup);
+                let suffix = match effective.source {
+                    ProviderKeySource::Env => {
+                        format!("still configured (env: {})", provider.env_var())
+                    }
+                    ProviderKeySource::OAuth => "still configured (oauth)".to_owned(),
+                    ProviderKeySource::File => "still configured (file)".to_owned(),
+                    ProviderKeySource::None => "not configured".to_owned(),
+                };
+                if removed {
+                    let _ = writeln!(
+                        out,
+                        "Removed saved API key for {} ({suffix}).",
+                        provider.as_str()
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "No saved API key for {} ({suffix}).",
+                        provider.as_str()
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                let _ = writeln!(
+                    err_out,
+                    "softwaked keys remove {}: {err}",
+                    provider.as_str()
+                );
+                ExitCode::from(1)
+            }
+        },
     }
 }
 
@@ -669,6 +806,7 @@ where
         "login" => parse_login(iter, &mut verbosity)?,
         "logout" => parse_logout(iter, &mut verbosity)?,
         "auth" => parse_auth(iter, &mut verbosity)?,
+        "keys" => parse_keys(iter, &mut verbosity)?,
         "ctl" => parse_ctl(iter, &mut verbosity)?,
         other => return Err(format!("unknown subcommand `{other}`")),
     };
@@ -766,7 +904,7 @@ where
             "--backend" => {
                 let raw = next_value(&mut iter, "--backend")?;
                 let parsed = VoiceBackend::parse(&raw).ok_or_else(|| {
-                    format!("unknown --backend value `{raw}` (expected local|xai-s2s)")
+                    format!("unknown --backend value `{raw}` (expected local|cascaded|xai-s2s)")
                 })?;
                 backend = Some(parsed);
             }
@@ -866,14 +1004,23 @@ where
     })
 }
 
-/// Resolve effective startup barge-in and phrase settings with precedence:
-/// `UserConfig::default()` -> persisted `config.json` -> explicit CLI overrides.
+struct ResolvedServeSettings {
+    backend: VoiceBackend,
+    barge_in: BargeInConfig,
+    phrases: DefaultPhrases,
+    tools: PersistedToolsConfig,
+    cascaded: PersistedCascadedConfig,
+}
+
+/// Resolve effective startup backend, barge-in, phrases, tools, and cascaded settings
+/// with precedence: `UserConfig::default()` -> persisted `config.json` -> explicit CLI overrides.
 ///
 /// Invalid persisted values log a warning and fall back to defaults rather than
 /// crashing daemon boot; invalid CLI overrides return a crisp error.
 #[allow(clippy::too_many_arguments)]
 fn resolve_serve_settings(
     config_path: Option<&Path>,
+    cli_backend: Option<VoiceBackend>,
     barge_in_enabled: Option<bool>,
     hold_ms: Option<u32>,
     min_rms: Option<f32>,
@@ -882,7 +1029,7 @@ fn resolve_serve_settings(
     wake_phrases: &[String],
     sleep_phrases: &[String],
     hibernate_phrases: &[String],
-) -> Result<(BargeInConfig, DefaultPhrases, PersistedToolsConfig), String> {
+) -> Result<ResolvedServeSettings, String> {
     let loaded = match config_path {
         Some(path) => match load_config_from(path) {
             Ok(cfg) => cfg,
@@ -897,6 +1044,10 @@ fn resolve_serve_settings(
         },
         None => UserConfig::default(),
     };
+
+    let backend = cli_backend
+        .or(loaded.backend)
+        .unwrap_or(VoiceBackend::Local);
 
     let mut persisted_barge_in = match validate_barge_in(&loaded.barge_in) {
         Ok(()) => loaded.barge_in,
@@ -931,6 +1082,18 @@ fn resolve_serve_settings(
         }
     };
 
+    let normalized_cascaded = loaded.cascaded.normalized();
+    let persisted_cascaded = match validate_cascaded(&normalized_cascaded) {
+        Ok(()) => normalized_cascaded,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "invalid cascaded settings in persisted config.json; falling back to defaults"
+            );
+            PersistedCascadedConfig::default()
+        }
+    };
+
     // Layer 3: Explicit CLI overrides.
     if let Some(enabled) = barge_in_enabled {
         persisted_barge_in.enabled = enabled;
@@ -960,11 +1123,13 @@ fn resolve_serve_settings(
     }
     let validated_phrases = validate_phrases(&persisted_phrases)?;
 
-    Ok((
-        persisted_barge_in.to_runtime(),
-        validated_phrases,
-        persisted_tools,
-    ))
+    Ok(ResolvedServeSettings {
+        backend,
+        barge_in: persisted_barge_in.to_runtime(),
+        phrases: validated_phrases,
+        tools: persisted_tools,
+        cascaded: persisted_cascaded,
+    })
 }
 
 fn parse_setup<I>(mut iter: I, verbosity: &mut u8) -> Result<Mode, String>
@@ -1132,6 +1297,111 @@ where
     }
 }
 
+fn parse_keys<I>(mut iter: I, verbosity: &mut u8) -> Result<Mode, String>
+where
+    I: Iterator<Item = String>,
+{
+    let sub = loop {
+        let Some(arg) = iter.next() else {
+            return Err(
+                "keys requires a subcommand (`softwaked keys status|set <provider> [--stdin]|remove <provider>`)"
+                    .to_owned(),
+            );
+        };
+        if let Some(inc) = parse_verbose_flag(&arg) {
+            *verbosity = verbosity.saturating_add(inc);
+            continue;
+        }
+        break arg;
+    };
+
+    match sub.as_str() {
+        "-h" | "--help" => Ok(Mode::Help),
+        "status" => {
+            for extra in iter {
+                if let Some(inc) = parse_verbose_flag(&extra) {
+                    *verbosity = verbosity.saturating_add(inc);
+                } else {
+                    return Err(format!("unexpected keys status argument `{extra}`"));
+                }
+            }
+            Ok(Mode::Keys {
+                action: KeysAction::Status,
+            })
+        }
+        "set" => {
+            let mut provider: Option<ProviderKeyId> = None;
+            let mut from_stdin = false;
+            for arg in iter {
+                if let Some(inc) = parse_verbose_flag(&arg) {
+                    *verbosity = verbosity.saturating_add(inc);
+                    continue;
+                }
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Mode::Help),
+                    "--stdin" => from_stdin = true,
+                    other if provider.is_none() => {
+                        let parsed = other
+                            .parse::<ProviderKeyId>()
+                            .map_err(|err| err.to_string())?;
+                        provider = Some(parsed);
+                    }
+                    other => {
+                        return Err(format!(
+                            "unexpected argument `{other}` to `keys set` (never pass plaintext keys in CLI args; use `--stdin` or enter at the prompt)"
+                        ));
+                    }
+                }
+            }
+            let Some(provider) = provider else {
+                return Err(
+                    "keys set requires a provider (openai|anthropic|gemini|openrouter|xai|deepgram|elevenlabs)"
+                        .to_owned(),
+                );
+            };
+            Ok(Mode::Keys {
+                action: KeysAction::Set {
+                    provider,
+                    from_stdin,
+                },
+            })
+        }
+        "remove" => {
+            let mut provider: Option<ProviderKeyId> = None;
+            for arg in iter {
+                if let Some(inc) = parse_verbose_flag(&arg) {
+                    *verbosity = verbosity.saturating_add(inc);
+                    continue;
+                }
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Mode::Help),
+                    other if provider.is_none() => {
+                        let parsed = other
+                            .parse::<ProviderKeyId>()
+                            .map_err(|err| err.to_string())?;
+                        provider = Some(parsed);
+                    }
+                    other => {
+                        return Err(format!("unexpected argument `{other}` to `keys remove`"));
+                    }
+                }
+            }
+            let Some(provider) = provider else {
+                return Err(
+                    "keys remove requires a provider (openai|anthropic|gemini|openrouter|xai|deepgram|elevenlabs)"
+                        .to_owned(),
+                );
+            };
+            Ok(Mode::Keys {
+                action: KeysAction::Remove { provider },
+            })
+        }
+        other => Err(format!(
+            "unknown keys command `{other}` (expected status|set|remove)"
+        )),
+    }
+}
+
 fn parse_ctl<I>(mut iter: I, verbosity: &mut u8) -> Result<Mode, String>
 where
     I: Iterator<Item = String>,
@@ -1160,7 +1430,7 @@ where
             "backend" => {
                 let raw = next_value(&mut iter, "backend")?;
                 let backend = VoiceBackend::parse(&raw).ok_or_else(|| {
-                    format!("unknown ctl backend `{raw}` (expected local|xai-s2s)")
+                    format!("unknown ctl backend `{raw}` (expected local|cascaded|xai-s2s)")
                 })?;
                 let mut voice = None;
                 while let Some(flag) = iter.next() {
@@ -1223,7 +1493,7 @@ softwaked - Softwake Phase-1 local voice daemon
 USAGE:
   softwaked [-v|-vv|--verbose] [status]
   softwaked [-v|-vv|--verbose] serve [--socket <path>] [--soul-dir <dir>] [--data-dir <dir>]
-                  [--backend local|xai-s2s] [--xai-voice eve|ara|leo|rex|sal]
+                  [--backend local|cascaded|xai-s2s] [--xai-voice eve|ara|leo|rex|sal]
                   [--llm-url <url>] [--llm-model <name>] [--llama-bin <path>]
                   [--gguf <path>] [--gpu-backend auto|vulkan|metal|cpu]
                   [--ctx-size <n>] [--llama-device <name>] [--keep-llm-warm]
@@ -1235,12 +1505,13 @@ USAGE:
   softwaked [-v|-vv|--verbose] login xai
   softwaked [-v|-vv|--verbose] logout xai
   softwaked [-v|-vv|--verbose] auth status
+  softwaked [-v|-vv|--verbose] keys <status|set <provider> [--stdin]|remove <provider>>
   softwaked [-v|-vv|--verbose] setup [--dry-run] [--with-llm] [--stt tiny|base|parakeet]
                   [--soul-dir <dir>] [--data-dir <dir>] [-v|-vv|--verbose]
   softwaked [-v|-vv|--verbose] doctor [--soul-dir <dir>] [--data-dir <dir>]
                   [--llm-url <url>] [-v|-vv|--verbose]
   softwaked [-v|-vv|--verbose] ctl [--socket <path>] [-v|-vv|--verbose]
-                <status|setup-status|wake|sleep|hibernate|resume|mute|unmute|reload-soul|backend <local|xai-s2s> [--voice <name>]|say \"...\">
+                <status|setup-status|wake|sleep|hibernate|resume|mute|unmute|reload-soul|backend <local|cascaded|xai-s2s> [--voice <name>]|say \"...\">
 "
     );
 }
@@ -1248,17 +1519,21 @@ USAGE:
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::Cursor;
     use std::path::PathBuf;
+    use std::process::ExitCode;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use softwake_ipc::VoiceBackend;
-    use softwake_voice::GpuBackend;
+    use softwake_voice::{GpuBackend, ProviderKeyId};
 
     use super::{
-        CtlAction, Mode, ParsedCli, default_log_directive, parse_args, resolve_serve_settings,
+        CtlAction, KeysAction, Mode, ParsedCli, default_log_directive, parse_args,
+        resolve_serve_settings, run_keys_with_io,
     };
     use crate::config::{
-        PersistedBargeInConfig, PersistedPhrasesConfig, PersistedToolsConfig, UserConfig, save_to,
+        PersistedBargeInConfig, PersistedCascadedConfig, PersistedPhrasesConfig,
+        PersistedToolsConfig, UserConfig, save_to,
     };
     use crate::setup::SttChoice;
 
@@ -1635,9 +1910,23 @@ mod tests {
         let cfg_path = dir.join("config.json");
 
         // 1. Missing config.json -> tuned defaults.
-        let (default_bi, default_ph, _default_tools) =
-            resolve_serve_settings(Some(&cfg_path), None, None, None, None, None, &[], &[], &[])
-                .expect("defaults");
+        let defaults = resolve_serve_settings(
+            Some(&cfg_path),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            &[],
+            &[],
+        )
+        .expect("defaults");
+        let default_bi = defaults.barge_in;
+        let default_ph = defaults.phrases;
+        assert_eq!(defaults.backend, VoiceBackend::Local);
+        assert_eq!(defaults.cascaded, PersistedCascadedConfig::default());
         assert!(default_bi.enabled);
         assert_eq!(default_bi.hold_ms, 200);
         assert!((default_bi.min_rms - 0.015).abs() < 1e-6);
@@ -1655,6 +1944,7 @@ mod tests {
         // 2. Persisted config.json overrides defaults.
         let persisted = UserConfig {
             version: 1,
+            backend: Some(VoiceBackend::Cascaded),
             barge_in: PersistedBargeInConfig {
                 enabled: false,
                 hold_ms: 350,
@@ -1668,12 +1958,30 @@ mod tests {
                 hibernate: vec!["nova hibernate".to_owned()],
             },
             tools: PersistedToolsConfig::default(),
+            cascaded: PersistedCascadedConfig {
+                llm_provider: "gemini".to_owned(),
+                ..PersistedCascadedConfig::default()
+            },
         };
         save_to(&cfg_path, &persisted).expect("save config.json");
 
-        let (from_disk_bi, from_disk_ph, _from_disk_tools) =
-            resolve_serve_settings(Some(&cfg_path), None, None, None, None, None, &[], &[], &[])
-                .expect("from disk");
+        let from_disk = resolve_serve_settings(
+            Some(&cfg_path),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            &[],
+            &[],
+        )
+        .expect("from disk");
+        let from_disk_bi = from_disk.barge_in;
+        let from_disk_ph = from_disk.phrases;
+        assert_eq!(from_disk.backend, VoiceBackend::Cascaded);
+        assert_eq!(from_disk.cascaded.llm_provider, "gemini");
         assert!(!from_disk_bi.enabled);
         assert_eq!(from_disk_bi.hold_ms, 350);
         assert!((from_disk_bi.min_rms - 0.025).abs() < 1e-6);
@@ -1697,8 +2005,9 @@ mod tests {
         );
 
         // 3. Explicit CLI overrides win over config.json while preserving un-overridden fields.
-        let (cli_bi, cli_ph, _cli_tools) = resolve_serve_settings(
+        let cli = resolve_serve_settings(
             Some(&cfg_path),
+            Some(VoiceBackend::Local),
             Some(true),
             Some(180),
             None,
@@ -1709,6 +2018,9 @@ mod tests {
             &[],
         )
         .expect("cli overrides");
+        let cli_bi = cli.barge_in;
+        let cli_ph = cli.phrases;
+        assert_eq!(cli.backend, VoiceBackend::Local);
         assert!(cli_bi.enabled);
         assert_eq!(cli_bi.hold_ms, 180);
         assert!((cli_bi.min_rms - 0.025).abs() < 1e-6);
@@ -1739,16 +2051,19 @@ mod tests {
             None,
             None,
             None,
+            None,
             &["hi".to_owned()],
             &[],
             &[],
         )
-        .expect_err("invalid CLI phrase");
+        .err()
+        .expect("invalid CLI phrase");
         assert!(err.contains("hi"), "{err}");
 
         // 5. Invalid persisted phrases in config.json warn and fall back to defaults instead of crashing.
         let bad_disk = UserConfig {
             version: 1,
+            backend: None,
             barge_in: PersistedBargeInConfig::default(),
             phrases: PersistedPhrasesConfig {
                 wake: vec!["hi".to_owned()],
@@ -1756,11 +2071,23 @@ mod tests {
                 hibernate: vec![],
             },
             tools: PersistedToolsConfig::default(),
+            cascaded: PersistedCascadedConfig::default(),
         };
         save_to(&cfg_path, &bad_disk).expect("save bad config.json");
-        let (_bi, fallback_ph, _fallback_tools) =
-            resolve_serve_settings(Some(&cfg_path), None, None, None, None, None, &[], &[], &[])
-                .expect("fallback on invalid saved phrases");
+        let fallback = resolve_serve_settings(
+            Some(&cfg_path),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            &[],
+            &[],
+        )
+        .expect("fallback on invalid saved phrases");
+        let fallback_ph = fallback.phrases;
         assert_eq!(
             fallback_ph
                 .wake
@@ -1771,5 +2098,180 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn parses_cascaded_backend_and_keys_cli_commands_and_never_prints_secrets() {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+
+        // `--backend cascaded` and `ctl backend cascaded`
+        let serve_cascaded =
+            parse_args(args(&["serve", "--backend", "cascaded"])).expect("serve cascaded");
+        assert!(matches!(
+            serve_cascaded.mode,
+            Mode::Serve {
+                backend: Some(VoiceBackend::Cascaded),
+                ..
+            }
+        ));
+        let ctl_cascaded =
+            parse_args(args(&["ctl", "backend", "cascaded"])).expect("ctl backend cascaded");
+        assert_eq!(
+            ctl_cascaded.mode,
+            Mode::Ctl {
+                socket: None,
+                action: CtlAction::Backend {
+                    backend: VoiceBackend::Cascaded,
+                    voice: None,
+                },
+            }
+        );
+
+        // `keys status`, `keys set <provider> --stdin`, `keys remove <provider>`
+        assert_eq!(
+            parse_args(args(&["keys", "status"]))
+                .expect("keys status")
+                .mode,
+            Mode::Keys {
+                action: KeysAction::Status,
+            }
+        );
+        assert_eq!(
+            parse_args(args(&["keys", "set", "deepgram", "--stdin"]))
+                .expect("keys set")
+                .mode,
+            Mode::Keys {
+                action: KeysAction::Set {
+                    provider: ProviderKeyId::Deepgram,
+                    from_stdin: true,
+                },
+            }
+        );
+        assert_eq!(
+            parse_args(args(&["keys", "remove", "deepgram"]))
+                .expect("keys remove")
+                .mode,
+            Mode::Keys {
+                action: KeysAction::Remove {
+                    provider: ProviderKeyId::Deepgram,
+                },
+            }
+        );
+        // Plaintext secret in CLI argv must be rejected!
+        assert!(parse_args(args(&["keys", "set", "openai", "sk-secret-in-argv"])).is_err());
+        assert!(parse_args(args(&["keys", "set", "unknown-provider"])).is_err());
+        assert!(parse_args(args(&["keys"])).is_err());
+
+        // End-to-end `keys set --stdin` -> `keys status` -> `keys remove` with zero secrets printed.
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("softwake-cli-keys-{}-{id}", std::process::id()));
+        let keys_path = root.join("provider-keys.json");
+        let xai_path = root.join("xai-auth.json");
+        let secret = "dg-ultra-secret-token-778899";
+
+        let env_lookup = |var: &str| {
+            if var == "OPENAI_API_KEY" {
+                Some("sk-env-secret-value-112233".to_owned())
+            } else {
+                None
+            }
+        };
+
+        // Set Deepgram key via --stdin
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut input = Cursor::new(format!("{secret}\n"));
+        let code = run_keys_with_io(
+            &KeysAction::Set {
+                provider: ProviderKeyId::Deepgram,
+                from_stdin: true,
+            },
+            &keys_path,
+            &xai_path,
+            env_lookup,
+            &mut input,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let out_str = String::from_utf8(out).expect("utf8");
+        let err_str = String::from_utf8(err).expect("utf8");
+        assert!(out_str.contains("deepgram"), "{out_str}");
+        assert!(out_str.contains("configured (file)"), "{out_str}");
+        assert!(!out_str.contains(secret), "stdout leaked secret: {out_str}");
+        assert!(!err_str.contains(secret), "stderr leaked secret: {err_str}");
+
+        // Status lists all 7 providers and zero secret bytes.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut empty_in = Cursor::new(Vec::<u8>::new());
+        let code = run_keys_with_io(
+            &KeysAction::Status,
+            &keys_path,
+            &xai_path,
+            env_lookup,
+            &mut empty_in,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let status_str = String::from_utf8(out).expect("utf8");
+        assert!(
+            status_str.contains("deepgram   : configured (file)"),
+            "{status_str}"
+        );
+        assert!(
+            status_str.contains("openai     : configured (env)"),
+            "{status_str}"
+        );
+        assert!(
+            status_str.contains("anthropic  : not configured"),
+            "{status_str}"
+        );
+        assert!(!status_str.contains(secret));
+        assert!(!status_str.contains("sk-env-secret-value-112233"));
+
+        // Remove Deepgram key -> reports not configured.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_keys_with_io(
+            &KeysAction::Remove {
+                provider: ProviderKeyId::Deepgram,
+            },
+            &keys_path,
+            &xai_path,
+            env_lookup,
+            &mut empty_in,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let rm_str = String::from_utf8(out).expect("utf8");
+        assert!(rm_str.contains("Removed saved API key for deepgram"));
+        assert!(rm_str.contains("not configured"));
+        assert!(!rm_str.contains(secret));
+
+        // Remove OpenAI (not in file, env set) -> notes env still configured.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_keys_with_io(
+            &KeysAction::Remove {
+                provider: ProviderKeyId::OpenAi,
+            },
+            &keys_path,
+            &xai_path,
+            env_lookup,
+            &mut empty_in,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let rm_openai = String::from_utf8(out).expect("utf8");
+        assert!(rm_openai.contains("still configured (env: OPENAI_API_KEY)"));
+        assert!(!rm_openai.contains("sk-env-secret-value-112233"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

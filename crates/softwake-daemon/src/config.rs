@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use softwake_ipc::{
-    BargeInSettings, McpServerSummary, ShellModeWire, ToolPolicyOverrideWire, ToolTierWire,
-    ToolsSettings, WakePhrasesSettings,
+    BargeInSettings, CascadedSettings, McpServerSummary, ShellModeWire, ToolPolicyOverrideWire,
+    ToolTierWire, ToolsSettings, VoiceBackend, WakePhrasesSettings,
 };
 use softwake_soul::resolve_config_dir;
 use softwake_tools::{
@@ -27,7 +27,8 @@ use softwake_tools::{
 use softwake_voice::{
     DEFAULT_GEMINI_VISION_MODEL, DEFAULT_MAX_TOOL_STEPS, DEFAULT_XAI_VISION_MODEL, MAX_TOOL_STEPS,
     MIN_TOOL_STEPS, has_gemini_credentials, is_gemini_model_id, is_xai_model_id,
-    validate_gemini_model_id,
+    validate_deepgram_param, validate_elevenlabs_voice_id, validate_gemini_model_id,
+    validate_openai_stt_field,
 };
 use softwake_wake::{
     DEFAULT_HIBERNATE_PHRASES, DEFAULT_SLEEP_PHRASES, DEFAULT_WAKE_PHRASES, DefaultPhrases,
@@ -85,11 +86,17 @@ fn default_gemini_vision_model() -> String {
 }
 
 /// Top-level persisted user settings (`config.json`).
+///
+/// Strictly contains zero secrets (API keys live exclusively in `0600`
+/// `provider-keys.json` / `xai-auth.json` under the state directory).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserConfig {
     /// Schema version (currently `1`).
     pub version: u32,
+    /// Optional persisted awake voice backend (`local`, `cascaded`, or `xai-s2s`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<VoiceBackend>,
     /// Playback barge-in gating and optional manual AEC3 delay settings.
     pub barge_in: PersistedBargeInConfig,
     /// Configured wake, sleep, and hibernate phrases.
@@ -97,16 +104,171 @@ pub struct UserConfig {
     /// Guarded tools, Orca bridge, allowlisted apps, MCP servers, and vision settings.
     #[serde(default)]
     pub tools: PersistedToolsConfig,
+    /// Modular cascaded voice pipeline (`Listen` / `Think` / `Speak`) settings (zero secrets).
+    #[serde(default)]
+    pub cascaded: PersistedCascadedConfig,
 }
 
 impl Default for UserConfig {
     fn default() -> Self {
         Self {
             version: USER_CONFIG_VERSION,
+            backend: None,
             barge_in: PersistedBargeInConfig::default(),
             phrases: PersistedPhrasesConfig::default(),
             tools: PersistedToolsConfig::default(),
+            cascaded: PersistedCascadedConfig::default(),
         }
+    }
+}
+
+/// Allowed STT (`Listen`) provider identifiers for [`VoiceBackend::Cascaded`].
+pub const CASCADED_STT_PROVIDERS: &[&str] = &[
+    "local-moonshine",
+    "openai",
+    "xai",
+    "deepgram",
+    "custom-openai",
+];
+
+/// Allowed LLM (`Think`) provider identifiers for [`VoiceBackend::Cascaded`].
+pub const CASCADED_LLM_PROVIDERS: &[&str] = &[
+    "xai",
+    "gemini",
+    "anthropic",
+    "openai",
+    "openrouter",
+    "custom-openai",
+    "local-llama",
+];
+
+/// Allowed TTS (`Speak`) provider identifiers for [`VoiceBackend::Cascaded`].
+pub const CASCADED_TTS_PROVIDERS: &[&str] = &[
+    "local-kokoro",
+    "openai",
+    "xai",
+    "elevenlabs",
+    "custom-openai",
+];
+
+/// Persisted modular cascaded voice pipeline configuration (`config.json`).
+///
+/// Defaults to the **Hybrid** preset (`local-moonshine` STT -> `xai` LLM ->
+/// `local-kokoro` TTS, `allow_thinking_barge_in: true`) and stores strictly
+/// zero API keys or secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersistedCascadedConfig {
+    /// Listen (STT) provider ID (`"local-moonshine"` default).
+    pub stt_provider: String,
+    /// Optional STT model identifier override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stt_model: Option<String>,
+    /// Optional STT base URL (required for `"custom-openai"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stt_base_url: Option<String>,
+    /// Optional STT language hint (e.g. `"en"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stt_language: Option<String>,
+    /// Think (LLM) provider ID (`"xai"` default).
+    pub llm_provider: String,
+    /// Optional LLM model identifier override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_model: Option<String>,
+    /// Optional LLM base URL (required for `"custom-openai"`; optional for `"local-llama"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_base_url: Option<String>,
+    /// Speak (TTS) provider ID (`"local-kokoro"` default).
+    pub tts_provider: String,
+    /// Optional TTS model identifier override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_model: Option<String>,
+    /// Optional TTS voice identifier override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_voice: Option<String>,
+    /// Optional TTS base URL (required for `"custom-openai"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_base_url: Option<String>,
+    /// Allow interrupting in-flight thinking turns by speaking (default `true`).
+    pub allow_thinking_barge_in: bool,
+}
+
+impl Default for PersistedCascadedConfig {
+    fn default() -> Self {
+        Self {
+            stt_provider: "local-moonshine".to_owned(),
+            stt_model: None,
+            stt_base_url: None,
+            stt_language: None,
+            llm_provider: "xai".to_owned(),
+            llm_model: None,
+            llm_base_url: None,
+            tts_provider: "local-kokoro".to_owned(),
+            tts_model: None,
+            tts_voice: None,
+            tts_base_url: None,
+            allow_thinking_barge_in: true,
+        }
+    }
+}
+
+fn clean_opt_keep_ctrl(value: Option<&str>) -> Option<String> {
+    value.and_then(|raw| {
+        if raw.chars().any(char::is_control) {
+            // Preserve control characters so validation rejects them explicitly.
+            Some(raw.to_owned())
+        } else {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+    })
+}
+
+impl PersistedCascadedConfig {
+    /// Convert to wire [`CascadedSettings`].
+    #[must_use]
+    pub fn to_ipc(&self) -> CascadedSettings {
+        CascadedSettings {
+            stt_provider: self.stt_provider.clone(),
+            stt_model: self.stt_model.clone(),
+            stt_base_url: self.stt_base_url.clone(),
+            stt_language: self.stt_language.clone(),
+            llm_provider: self.llm_provider.clone(),
+            llm_model: self.llm_model.clone(),
+            llm_base_url: self.llm_base_url.clone(),
+            tts_provider: self.tts_provider.clone(),
+            tts_model: self.tts_model.clone(),
+            tts_voice: self.tts_voice.clone(),
+            tts_base_url: self.tts_base_url.clone(),
+            allow_thinking_barge_in: self.allow_thinking_barge_in,
+        }
+    }
+
+    /// Construct from wire [`CascadedSettings`], normalizing provider IDs to lowercase
+    /// and trimming blank optional values to `None` while preserving control chars for
+    /// strict rejection by [`validate_cascaded`].
+    #[must_use]
+    pub fn from_ipc(settings: &CascadedSettings) -> Self {
+        Self {
+            stt_provider: settings.stt_provider.trim().to_ascii_lowercase(),
+            stt_model: clean_opt_keep_ctrl(settings.stt_model.as_deref()),
+            stt_base_url: clean_opt_keep_ctrl(settings.stt_base_url.as_deref()),
+            stt_language: clean_opt_keep_ctrl(settings.stt_language.as_deref()),
+            llm_provider: settings.llm_provider.trim().to_ascii_lowercase(),
+            llm_model: clean_opt_keep_ctrl(settings.llm_model.as_deref()),
+            llm_base_url: clean_opt_keep_ctrl(settings.llm_base_url.as_deref()),
+            tts_provider: settings.tts_provider.trim().to_ascii_lowercase(),
+            tts_model: clean_opt_keep_ctrl(settings.tts_model.as_deref()),
+            tts_voice: clean_opt_keep_ctrl(settings.tts_voice.as_deref()),
+            tts_base_url: clean_opt_keep_ctrl(settings.tts_base_url.as_deref()),
+            allow_thinking_barge_in: settings.allow_thinking_barge_in,
+        }
+    }
+
+    /// Normalize provider casing and trim blank optional fields in place.
+    #[must_use]
+    pub fn normalized(&self) -> Self {
+        Self::from_ipc(&self.to_ipc())
     }
 }
 
@@ -310,9 +472,17 @@ impl PersistedToolsConfig {
         }
     }
 
-    /// Convert to secret-redacted wire [`ToolsSettings`].
+    /// Convert to secret-redacted wire [`ToolsSettings`] using default host
+    /// Gemini credential detection.
     #[must_use]
     pub fn to_ipc(&self) -> ToolsSettings {
+        self.to_ipc_with_gemini_configured(has_gemini_credentials())
+    }
+
+    /// Convert to secret-redacted wire [`ToolsSettings`] with an explicit
+    /// `vision_gemini_configured` status flag (zero secrets).
+    #[must_use]
+    pub fn to_ipc_with_gemini_configured(&self, gemini_configured: bool) -> ToolsSettings {
         let mcp_servers = self
             .mcp_servers
             .iter()
@@ -340,7 +510,7 @@ impl PersistedToolsConfig {
             vision_provider: self.vision.provider.clone(),
             vision_xai_model: self.vision.xai_model.clone(),
             vision_gemini_model: Some(self.vision.gemini_model.clone()),
-            vision_gemini_configured: Some(has_gemini_credentials()),
+            vision_gemini_configured: Some(gemini_configured),
             vision_local_endpoint: self.vision.local_endpoint.clone(),
             vision_local_model: self.vision.local_model.clone(),
             orca_enabled: self.orca.enabled,
@@ -771,6 +941,161 @@ pub fn validate_tools(cfg: &PersistedToolsConfig) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_no_control_chars(label: &str, value: &str) -> Result<(), String> {
+    if value.chars().any(char::is_control) {
+        return Err(format!(
+            "cascaded `{label}` cannot contain CR, LF, or control characters"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_http_base_url(label: &str, raw: &str) -> Result<(), String> {
+    validate_no_control_chars(label, raw)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("cascaded `{label}` cannot be empty"));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(format!("cascaded `{label}` cannot contain whitespace"));
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(|| format!("cascaded `{label}` must start with `http://` or `https://`"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return Err(format!(
+            "cascaded `{label}` cannot contain URL userinfo (`@`); store credentials in `provider-keys.json` instead"
+        ));
+    }
+    if authority.is_empty() || authority.starts_with(':') {
+        return Err(format!("cascaded `{label}` must include a valid host"));
+    }
+    Ok(())
+}
+
+/// Strictly validate [`PersistedCascadedConfig`] provider IDs, `custom-openai` URLs,
+/// Gemini model IDs, `ElevenLabs` voice IDs, `OpenAI`/xAI STT multipart fields, and
+/// Deepgram query parameters before persisting or applying live.
+///
+/// # Errors
+///
+/// Returns a clear, human-readable validation error describing the offending field.
+#[allow(clippy::too_many_lines)]
+pub fn validate_cascaded(cfg: &PersistedCascadedConfig) -> Result<(), String> {
+    let stt = cfg.stt_provider.trim().to_ascii_lowercase();
+    if !CASCADED_STT_PROVIDERS.contains(&stt.as_str()) {
+        return Err(format!(
+            "unknown cascaded stt_provider `{}` (expected one of: {})",
+            cfg.stt_provider,
+            CASCADED_STT_PROVIDERS.join(", ")
+        ));
+    }
+    let llm = cfg.llm_provider.trim().to_ascii_lowercase();
+    if !CASCADED_LLM_PROVIDERS.contains(&llm.as_str()) {
+        return Err(format!(
+            "unknown cascaded llm_provider `{}` (expected one of: {})",
+            cfg.llm_provider,
+            CASCADED_LLM_PROVIDERS.join(", ")
+        ));
+    }
+    let tts = cfg.tts_provider.trim().to_ascii_lowercase();
+    if !CASCADED_TTS_PROVIDERS.contains(&tts.as_str()) {
+        return Err(format!(
+            "unknown cascaded tts_provider `{}` (expected one of: {})",
+            cfg.tts_provider,
+            CASCADED_TTS_PROVIDERS.join(", ")
+        ));
+    }
+
+    // Validate base URLs: required for custom-openai, validated if provided for any provider.
+    if stt == "custom-openai" {
+        let Some(url) = cfg.stt_base_url.as_deref() else {
+            return Err(
+                "cascaded `stt_base_url` is required when `stt_provider` is `custom-openai`"
+                    .to_owned(),
+            );
+        };
+        validate_http_base_url("stt_base_url", url)?;
+    } else if let Some(url) = cfg.stt_base_url.as_deref() {
+        validate_http_base_url("stt_base_url", url)?;
+    }
+
+    if llm == "custom-openai" {
+        let Some(url) = cfg.llm_base_url.as_deref() else {
+            return Err(
+                "cascaded `llm_base_url` is required when `llm_provider` is `custom-openai`"
+                    .to_owned(),
+            );
+        };
+        validate_http_base_url("llm_base_url", url)?;
+    } else if let Some(url) = cfg.llm_base_url.as_deref() {
+        validate_http_base_url("llm_base_url", url)?;
+    }
+
+    if tts == "custom-openai" {
+        let Some(url) = cfg.tts_base_url.as_deref() else {
+            return Err(
+                "cascaded `tts_base_url` is required when `tts_provider` is `custom-openai`"
+                    .to_owned(),
+            );
+        };
+        validate_http_base_url("tts_base_url", url)?;
+    } else if let Some(url) = cfg.tts_base_url.as_deref() {
+        validate_http_base_url("tts_base_url", url)?;
+    }
+
+    // Validate STT fields.
+    if let Some(model) = cfg.stt_model.as_deref() {
+        validate_no_control_chars("stt_model", model)?;
+        match stt.as_str() {
+            "openai" | "xai" | "custom-openai" => {
+                validate_openai_stt_field("model", model).map_err(|err| err.to_string())?;
+            }
+            "deepgram" => {
+                validate_deepgram_param("model", model.trim()).map_err(|err| err.to_string())?;
+            }
+            _ => {}
+        }
+    }
+    if let Some(lang) = cfg.stt_language.as_deref() {
+        validate_no_control_chars("stt_language", lang)?;
+        match stt.as_str() {
+            "openai" | "xai" | "custom-openai" => {
+                validate_openai_stt_field("language", lang).map_err(|err| err.to_string())?;
+            }
+            "deepgram" => {
+                validate_deepgram_param("language", lang.trim()).map_err(|err| err.to_string())?;
+            }
+            _ => {}
+        }
+    }
+
+    // Validate LLM fields.
+    if let Some(model) = cfg.llm_model.as_deref() {
+        validate_no_control_chars("llm_model", model)?;
+        if llm == "gemini" {
+            validate_gemini_model_id(model)
+                .map_err(|err| format!("cascaded llm_model invalid: {err}"))?;
+        }
+    }
+
+    // Validate TTS fields.
+    if let Some(model) = cfg.tts_model.as_deref() {
+        validate_no_control_chars("tts_model", model)?;
+    }
+    if let Some(voice) = cfg.tts_voice.as_deref() {
+        validate_no_control_chars("tts_voice", voice)?;
+        if tts == "elevenlabs" {
+            validate_elevenlabs_voice_id(voice)
+                .map_err(|err| format!("cascaded tts_voice invalid: {err}"))?;
+        }
+    }
+
+    Ok(())
+}
+
 /// Load [`UserConfig`] from `path`.
 ///
 /// Returns `Ok(UserConfig::default())` if `path` does not exist.
@@ -870,7 +1195,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use softwake_ipc::{
-        McpServerSummary, ShellModeWire, ToolPolicyOverrideWire, ToolTierWire, ToolsSettings,
+        CascadedSettings, McpServerSummary, ShellModeWire, ToolPolicyOverrideWire, ToolTierWire,
+        ToolsSettings, VoiceBackend,
     };
     use softwake_tools::{
         AllowedAppConfig, McpServerConfig, McpTransport, SHELL_TOOL_NAME, ShellMode,
@@ -878,9 +1204,10 @@ mod tests {
     };
 
     use super::{
-        PersistedBargeInConfig, PersistedOrcaConfig, PersistedPhrasesConfig, PersistedToolsConfig,
-        PersistedVisionConfig, USER_CONFIG_VERSION, UserConfig, load_from, save_to,
-        validate_barge_in, validate_phrases, validate_tools,
+        PersistedBargeInConfig, PersistedCascadedConfig, PersistedOrcaConfig,
+        PersistedPhrasesConfig, PersistedToolsConfig, PersistedVisionConfig, USER_CONFIG_VERSION,
+        UserConfig, load_from, save_to, validate_barge_in, validate_cascaded, validate_phrases,
+        validate_tools,
     };
 
     fn temp_config_path(tag: &str) -> std::path::PathBuf {
@@ -937,6 +1264,7 @@ mod tests {
 
         let custom = UserConfig {
             version: 1,
+            backend: Some(VoiceBackend::Cascaded),
             barge_in: PersistedBargeInConfig {
                 enabled: false,
                 hold_ms: 320,
@@ -994,6 +1322,7 @@ mod tests {
                 reset_yolo_on_sleep: false,
                 shell_timeout_secs: 60,
             },
+            cascaded: PersistedCascadedConfig::default(),
         };
 
         save_to(&path, &custom).expect("save");
@@ -1549,5 +1878,198 @@ mod tests {
         })
         .expect_err("sleep/hibernate dup");
         assert!(dup_sh.contains("go to sleep"), "{dup_sh}");
+    }
+
+    #[test]
+    fn legacy_config_loads_hybrid_cascaded_defaults_and_persists_zero_secrets() {
+        let path = temp_config_path("cascaded-legacy");
+        let root = path.parent().expect("parent").to_path_buf();
+        fs::create_dir_all(&root).expect("mkdir");
+
+        // Legacy v1 config without `backend` or `cascaded` fields.
+        fs::write(
+            &path,
+            r#"{"version":1,"barge_in":{"enabled":true,"hold_ms":200}}"#,
+        )
+        .expect("write legacy");
+        let loaded = load_from(&path).expect("load legacy");
+        assert_eq!(loaded.version, 1);
+        assert_eq!(loaded.backend, None);
+        assert_eq!(loaded.cascaded, PersistedCascadedConfig::default());
+        assert_eq!(loaded.cascaded.stt_provider, "local-moonshine");
+        assert_eq!(loaded.cascaded.llm_provider, "xai");
+        assert_eq!(loaded.cascaded.tts_provider, "local-kokoro");
+        assert!(loaded.cascaded.allow_thinking_barge_in);
+        validate_cascaded(&loaded.cascaded).expect("hybrid defaults valid");
+
+        // Save cascaded config and verify round-trip + zero secrets written.
+        let mut updated = loaded;
+        updated.backend = Some(VoiceBackend::Cascaded);
+        updated.cascaded = PersistedCascadedConfig::from_ipc(&CascadedSettings {
+            stt_provider: "DEEPGRAM".to_owned(),
+            stt_model: Some("nova-3".to_owned()),
+            stt_base_url: None,
+            stt_language: Some("en-US".to_owned()),
+            llm_provider: "Gemini".to_owned(),
+            llm_model: Some("gemini-4-neon".to_owned()),
+            llm_base_url: None,
+            tts_provider: "ElevenLabs".to_owned(),
+            tts_model: Some("eleven_flash_v2_5".to_owned()),
+            tts_voice: Some("JBFqnCBsd6RMkjVDRZzb".to_owned()),
+            tts_base_url: None,
+            allow_thinking_barge_in: false,
+        });
+        validate_cascaded(&updated.cascaded).expect("cloud fast valid");
+        save_to(&path, &updated).expect("save cascaded");
+
+        let raw = fs::read_to_string(&path).expect("read raw");
+        assert!(!raw.contains("api_key"));
+        assert!(!raw.contains("secret"));
+        let reloaded = load_from(&path).expect("reload");
+        assert_eq!(reloaded.backend, Some(VoiceBackend::Cascaded));
+        assert_eq!(reloaded.cascaded.stt_provider, "deepgram");
+        assert_eq!(reloaded.cascaded.llm_provider, "gemini");
+        assert_eq!(reloaded.cascaded.tts_provider, "elevenlabs");
+        assert!(!reloaded.cascaded.allow_thinking_barge_in);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn validate_cascaded_rejects_unknown_providers_bad_urls_traversal_and_ctrl_chars() {
+        let base = PersistedCascadedConfig::default();
+
+        // Valid custom-openai and local-llama URLs accepted.
+        validate_cascaded(&PersistedCascadedConfig {
+            stt_provider: "custom-openai".to_owned(),
+            stt_base_url: Some("http://127.0.0.1:8081/v1".to_owned()),
+            llm_provider: "local-llama".to_owned(),
+            llm_base_url: Some("http://127.0.0.1:8080".to_owned()),
+            tts_provider: "custom-openai".to_owned(),
+            tts_base_url: Some("https://tts.internal.example/v1".to_owned()),
+            ..base.clone()
+        })
+        .expect("valid custom-openai and local-llama");
+
+        let invalid_cases = [
+            // Unknown provider IDs
+            PersistedCascadedConfig {
+                stt_provider: "whisper-magic".to_owned(),
+                ..base.clone()
+            },
+            PersistedCascadedConfig {
+                llm_provider: "bedrock".to_owned(),
+                ..base.clone()
+            },
+            PersistedCascadedConfig {
+                tts_provider: "polly".to_owned(),
+                ..base.clone()
+            },
+            // Missing custom-openai base_url
+            PersistedCascadedConfig {
+                stt_provider: "custom-openai".to_owned(),
+                stt_base_url: None,
+                ..base.clone()
+            },
+            PersistedCascadedConfig {
+                llm_provider: "custom-openai".to_owned(),
+                llm_base_url: None,
+                ..base.clone()
+            },
+            PersistedCascadedConfig {
+                tts_provider: "custom-openai".to_owned(),
+                tts_base_url: None,
+                ..base.clone()
+            },
+            // Invalid URL schemes / empty host / embedded userinfo secrets
+            PersistedCascadedConfig {
+                llm_provider: "custom-openai".to_owned(),
+                llm_base_url: Some("ftp://evil.example".to_owned()),
+                ..base.clone()
+            },
+            PersistedCascadedConfig {
+                llm_provider: "custom-openai".to_owned(),
+                llm_base_url: Some("https://".to_owned()),
+                ..base.clone()
+            },
+            PersistedCascadedConfig {
+                llm_provider: "custom-openai".to_owned(),
+                llm_base_url: Some("https://user:secret@example.com/v1".to_owned()),
+                ..base.clone()
+            },
+            PersistedCascadedConfig {
+                stt_provider: "custom-openai".to_owned(),
+                stt_base_url: Some("http://token@127.0.0.1:8081/v1".to_owned()),
+                ..base.clone()
+            },
+            PersistedCascadedConfig {
+                tts_provider: "custom-openai".to_owned(),
+                tts_base_url: Some("https://user:pass@tts.example.com?foo=1".to_owned()),
+                ..base.clone()
+            },
+            // Gemini path traversal / query injection
+            PersistedCascadedConfig {
+                llm_provider: "gemini".to_owned(),
+                llm_model: Some("../other:generate".to_owned()),
+                ..base.clone()
+            },
+            PersistedCascadedConfig {
+                llm_provider: "gemini".to_owned(),
+                llm_model: Some("gemini-4-neon?key=leak".to_owned()),
+                ..base.clone()
+            },
+            // ElevenLabs bad voice ID (traversal / slash / control char)
+            PersistedCascadedConfig {
+                tts_provider: "elevenlabs".to_owned(),
+                tts_voice: Some("../evil".to_owned()),
+                ..base.clone()
+            },
+            PersistedCascadedConfig {
+                tts_provider: "elevenlabs".to_owned(),
+                tts_voice: Some("voice/inject".to_owned()),
+                ..base.clone()
+            },
+            // CR/LF injection in OpenAI STT model & language
+            PersistedCascadedConfig {
+                stt_provider: "openai".to_owned(),
+                stt_model: Some("whisper-1\r\nX-Injected: 1".to_owned()),
+                ..base.clone()
+            },
+            PersistedCascadedConfig {
+                stt_provider: "xai".to_owned(),
+                stt_language: Some("en\n--boundary".to_owned()),
+                ..base.clone()
+            },
+            // Deepgram query injection
+            PersistedCascadedConfig {
+                stt_provider: "deepgram".to_owned(),
+                stt_model: Some("nova-3&evil=1".to_owned()),
+                ..base.clone()
+            },
+            PersistedCascadedConfig {
+                stt_provider: "deepgram".to_owned(),
+                stt_language: Some("en/../../etc".to_owned()),
+                ..base.clone()
+            },
+            // CR/LF in generic LLM / TTS model
+            PersistedCascadedConfig {
+                llm_provider: "xai".to_owned(),
+                llm_model: Some("grok-3-mini\n".to_owned()),
+                ..base.clone()
+            },
+            PersistedCascadedConfig {
+                tts_provider: "openai".to_owned(),
+                tts_voice: Some("alloy\r".to_owned()),
+                ..base
+            },
+        ];
+
+        for bad in invalid_cases {
+            assert!(
+                validate_cascaded(&bad).is_err(),
+                "expected validate_cascaded to reject {bad:?}"
+            );
+        }
     }
 }

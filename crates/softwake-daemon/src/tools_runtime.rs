@@ -15,7 +15,7 @@
 //!   UI approval/denial, typed/spoken confirmation, timeout, barge-in, or `Sleep`.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
@@ -92,19 +92,29 @@ impl fmt::Debug for ToolsBackends {
 }
 
 /// [`ConfirmNotifier`] forwarding Tier 2 confirmation lifecycle events into the
-/// Supervisor actor channel.
+/// Supervisor actor channel while synchronously updating the shared atomic
+/// `awaiting_confirmation` flag before any channel hop so `audio_loop` never
+/// races Thinking-phase barge-in against a newly registered confirmation.
 struct SupervisorConfirmNotifier {
     supervisor_tx: SyncSender<SupervisorMsg>,
+    awaiting_confirmation: Arc<AtomicBool>,
+    active_confirmations: Arc<AtomicUsize>,
 }
 
 impl ConfirmNotifier for SupervisorConfirmNotifier {
     fn on_requested(&self, info: &PendingConfirmInfo) {
+        self.active_confirmations.fetch_add(1, Ordering::AcqRel);
+        self.awaiting_confirmation.store(true, Ordering::Release);
         let _ = self
             .supervisor_tx
             .send(SupervisorMsg::ToolConfirmRequested(info.clone()));
     }
 
     fn on_resolved(&self, call_id: &str, tool_name: &str, outcome: ConfirmOutcome) {
+        let prev = self.active_confirmations.fetch_sub(1, Ordering::AcqRel);
+        if prev <= 1 {
+            self.awaiting_confirmation.store(false, Ordering::Release);
+        }
         let _ = self.supervisor_tx.send(SupervisorMsg::ToolConfirmResolved {
             call_id: call_id.to_owned(),
             tool_name: tool_name.to_owned(),
@@ -144,6 +154,7 @@ struct RuntimeSnapshot {
 /// Thread-safe guarded tool runtime shared across Supervisor, Worker, and S2S threads.
 pub struct ToolsRuntime {
     is_awake: Arc<AtomicBool>,
+    awaiting_confirmation: Arc<AtomicBool>,
     confirm_hub: Arc<ConfirmationHub>,
     session_taint: Arc<TurnTaint>,
     supervisor_tx: SyncSender<SupervisorMsg>,
@@ -173,8 +184,12 @@ impl ToolsRuntime {
         supervisor_tx: SyncSender<SupervisorMsg>,
         backends: ToolsBackends,
     ) -> Self {
+        let awaiting_confirmation = Arc::new(AtomicBool::new(false));
+        let active_confirmations = Arc::new(AtomicUsize::new(0));
         let notifier = Arc::new(SupervisorConfirmNotifier {
             supervisor_tx: supervisor_tx.clone(),
+            awaiting_confirmation: Arc::clone(&awaiting_confirmation),
+            active_confirmations,
         });
         let confirm_hub = Arc::new(ConfirmationHub::with_notifier(notifier));
         let session_taint = Arc::new(TurnTaint::new());
@@ -183,6 +198,7 @@ impl ToolsRuntime {
 
         Self {
             is_awake,
+            awaiting_confirmation,
             confirm_hub,
             session_taint,
             supervisor_tx,
@@ -196,6 +212,13 @@ impl ToolsRuntime {
                 mcp_discovered: false,
             }),
         }
+    }
+
+    /// Return the shared atomic flag set synchronously whenever a Tier 2 tool
+    /// confirmation is pending (read lock-free by `audio_loop` on every 10 ms frame).
+    #[must_use]
+    pub fn awaiting_confirmation_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.awaiting_confirmation)
     }
 
     /// Return a handle to the sticky awake-session [`TurnTaint`] tracker.

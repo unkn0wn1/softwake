@@ -81,32 +81,36 @@ impl<'de> Deserialize<'de> for VoiceState {
 /// Swappable awake voice backend.
 ///
 /// The local Sleep Gate (`Silero VAD v5` + `sherpa-onnx` KWS) always remains
-/// 100% local in both modes; this selects only the awake conversation engine.
+/// 100% local in all modes; this selects only the awake conversation engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum VoiceBackend {
     /// 100% local STT -> LLM -> Kokoro TTS pipeline.
     #[default]
     Local,
+    /// Modular cascaded STT -> LLM -> TTS pipeline (mixing local and/or cloud stages).
+    Cascaded,
     /// xAI `grok-voice-latest` realtime Speech-to-Speech WebSocket backend.
     XaiS2s,
 }
 
 impl VoiceBackend {
-    /// Stable wire and CLI spelling (`"local"` or `"xai-s2s"`).
+    /// Stable wire and CLI spelling (`"local"`, `"cascaded"`, or `"xai-s2s"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Local => "local",
+            Self::Cascaded => "cascaded",
             Self::XaiS2s => "xai-s2s",
         }
     }
 
-    /// Parse `"local"` or `"xai-s2s"` (case-insensitive).
+    /// Parse `"local"`, `"cascaded"`, or `"xai-s2s"` (case-insensitive).
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "local" => Some(Self::Local),
+            "cascaded" => Some(Self::Cascaded),
             "xai-s2s" => Some(Self::XaiS2s),
             _ => None,
         }
@@ -629,6 +633,79 @@ impl Default for ToolsSettings {
     }
 }
 
+/// Wire DTO configuring the three modular stages (`Listen` / `Think` / `Speak`)
+/// of [`VoiceBackend::Cascaded`] (strictly zero secrets).
+///
+/// Default is the **Hybrid** preset: `local-moonshine` STT -> `xai` LLM -> `local-kokoro` TTS,
+/// with `allow_thinking_barge_in: true`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CascadedSettings {
+    /// Listen (STT) provider (`"local-moonshine"`, `"openai"`, `"xai"`, `"deepgram"`, `"custom-openai"`).
+    pub stt_provider: String,
+    /// Optional STT model identifier override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stt_model: Option<String>,
+    /// Optional STT base URL (required for `"custom-openai"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stt_base_url: Option<String>,
+    /// Optional BCP-47 / ISO-639-1 STT language hint (e.g. `"en"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stt_language: Option<String>,
+    /// Think (LLM) provider (`"xai"`, `"gemini"`, `"anthropic"`, `"openai"`, `"openrouter"`, `"custom-openai"`, `"local-llama"`).
+    pub llm_provider: String,
+    /// Optional LLM model identifier override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_model: Option<String>,
+    /// Optional LLM base URL (required for `"custom-openai"`; optional for `"local-llama"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_base_url: Option<String>,
+    /// Speak (TTS) provider (`"local-kokoro"`, `"openai"`, `"xai"`, `"elevenlabs"`, `"custom-openai"`).
+    pub tts_provider: String,
+    /// Optional TTS model identifier override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_model: Option<String>,
+    /// Optional TTS voice identifier override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_voice: Option<String>,
+    /// Optional TTS base URL (required for `"custom-openai"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_base_url: Option<String>,
+    /// Allow interrupting in-flight cloud STT/LLM thinking turns by speaking (default `true`).
+    pub allow_thinking_barge_in: bool,
+}
+
+impl Default for CascadedSettings {
+    fn default() -> Self {
+        Self {
+            stt_provider: "local-moonshine".to_owned(),
+            stt_model: None,
+            stt_base_url: None,
+            stt_language: None,
+            llm_provider: "xai".to_owned(),
+            llm_model: None,
+            llm_base_url: None,
+            tts_provider: "local-kokoro".to_owned(),
+            tts_model: None,
+            tts_voice: None,
+            tts_base_url: None,
+            allow_thinking_barge_in: true,
+        }
+    }
+}
+
+/// Read-only credential readiness status for one cloud provider (strictly zero secrets
+/// or masked prefixes ever cross the IPC wire).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderKeyStatusDto {
+    /// Canonical provider identifier (`"openai"`, `"anthropic"`, `"gemini"`, `"openrouter"`, `"xai"`, `"deepgram"`, `"elevenlabs"`).
+    pub provider: String,
+    /// Whether any credential source is currently configured for this provider.
+    pub configured: bool,
+    /// Winning credential source (`"oauth"`, `"file"`, `"env"`, or `"none"`).
+    pub source: String,
+}
+
 /// Daemon status snapshot returned by a successful command.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[allow(
@@ -663,7 +740,7 @@ pub struct Status {
     /// Daemon build stamp (`0.1.0 · abc1234 · built_at`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
-    /// Active awake voice backend (`local` or `xai-s2s`).
+    /// Active awake voice backend (`local`, `cascaded`, or `xai-s2s`).
     #[serde(default)]
     pub backend: VoiceBackend,
     /// Whether xAI OAuth credentials or `XAI_API_KEY` are currently configured.
@@ -687,6 +764,12 @@ pub struct Status {
     /// Currently pending Tier 2 tool confirmation request, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_confirm: Option<ToolConfirmRequest>,
+    /// Active cascaded voice pipeline settings (strictly zero secrets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cascaded_settings: Option<CascadedSettings>,
+    /// Read-only credential status list for all supported cloud providers (zero secrets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_keys: Option<Vec<ProviderKeyStatusDto>>,
 }
 
 fn default_xai_voice() -> String {
@@ -878,6 +961,16 @@ pub enum DaemonEvent {
         /// Updated active tools settings.
         tools: ToolsSettings,
     },
+    /// Persisted cascaded voice pipeline settings were updated live.
+    CascadedSettingsChanged {
+        /// Updated cascaded voice settings (strictly zero secrets).
+        settings: CascadedSettings,
+    },
+    /// Local cloud provider credential statuses changed (zero secrets).
+    ProviderKeysChanged {
+        /// Fresh read-only credential statuses for all supported providers.
+        statuses: Vec<ProviderKeyStatusDto>,
+    },
     /// Asynchronous daemon or pipeline error.
     Error {
         /// Operator-facing error description.
@@ -889,7 +982,10 @@ pub enum DaemonEvent {
 pub type Event = DaemonEvent;
 
 /// First and later messages from a client.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Implements manual [`std::fmt::Debug`] so [`ClientMessage::SetProviderKey`]
+/// NEVER exposes raw `api_key` bytes in logs or debug output.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
     /// Must be the first message on a connection.
@@ -918,7 +1014,7 @@ pub enum ClientMessage {
         /// User message text to process via LLM + TTS.
         text: String,
     },
-    /// Switch the active awake voice backend (`local` or `xai-s2s`) and optional xAI voice.
+    /// Switch the active awake voice backend (`local`, `cascaded`, or `xai-s2s`) and optional xAI voice.
     SetBackend {
         /// Client-chosen id. The daemon echoes it and does not interpret it.
         id: u64,
@@ -962,6 +1058,117 @@ pub enum ClientMessage {
         /// Requested tools settings.
         tools: ToolsSettings,
     },
+    /// Validate, persist, and (when Cascaded is active) hot-swap cascaded voice settings.
+    SetCascadedSettings {
+        /// Client-chosen id. The daemon echoes it and does not interpret it.
+        id: u64,
+        /// Requested cascaded pipeline settings.
+        settings: CascadedSettings,
+    },
+    /// Query read-only credential readiness statuses for all supported cloud providers.
+    GetProviderKeyStatuses {
+        /// Client-chosen id. The daemon echoes it and does not interpret it.
+        id: u64,
+    },
+    /// Save a cloud provider API key atomically to `0600` `provider-keys.json`.
+    SetProviderKey {
+        /// Client-chosen id. The daemon echoes it and does not interpret it.
+        id: u64,
+        /// Provider identifier (`openai`, `anthropic`, `gemini`, `openrouter`, `xai`, `deepgram`, `elevenlabs`).
+        provider: String,
+        /// Secret API key (redacted in [`std::fmt::Debug`]; never echoed in responses/events/logs).
+        api_key: String,
+    },
+    /// Remove a saved cloud provider API key from `provider-keys.json`.
+    RemoveProviderKey {
+        /// Client-chosen id. The daemon echoes it and does not interpret it.
+        id: u64,
+        /// Provider identifier to remove.
+        provider: String,
+    },
+}
+
+impl std::fmt::Debug for ClientMessage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hello { protocol_version } => formatter
+                .debug_struct("Hello")
+                .field("protocol_version", protocol_version)
+                .finish(),
+            Self::Request { id, command } => formatter
+                .debug_struct("Request")
+                .field("id", id)
+                .field("command", command)
+                .finish(),
+            Self::SetMicMute { id, muted } => formatter
+                .debug_struct("SetMicMute")
+                .field("id", id)
+                .field("muted", muted)
+                .finish(),
+            Self::SendTextTurn { id, text } => formatter
+                .debug_struct("SendTextTurn")
+                .field("id", id)
+                .field("text", text)
+                .finish(),
+            Self::SetBackend { id, backend, voice } => formatter
+                .debug_struct("SetBackend")
+                .field("id", id)
+                .field("backend", backend)
+                .field("voice", voice)
+                .finish(),
+            Self::SetBargeIn { id, barge_in } => formatter
+                .debug_struct("SetBargeIn")
+                .field("id", id)
+                .field("barge_in", barge_in)
+                .finish(),
+            Self::SetPhrases { id, phrases } => formatter
+                .debug_struct("SetPhrases")
+                .field("id", id)
+                .field("phrases", phrases)
+                .finish(),
+            Self::RespondToolConfirm {
+                id,
+                call_id,
+                approved,
+                always_allow,
+            } => formatter
+                .debug_struct("RespondToolConfirm")
+                .field("id", id)
+                .field("call_id", call_id)
+                .field("approved", approved)
+                .field("always_allow", always_allow)
+                .finish(),
+            Self::SetToolsSettings { id, tools } => formatter
+                .debug_struct("SetToolsSettings")
+                .field("id", id)
+                .field("tools", tools)
+                .finish(),
+            Self::SetCascadedSettings { id, settings } => formatter
+                .debug_struct("SetCascadedSettings")
+                .field("id", id)
+                .field("settings", settings)
+                .finish(),
+            Self::GetProviderKeyStatuses { id } => formatter
+                .debug_struct("GetProviderKeyStatuses")
+                .field("id", id)
+                .finish(),
+            Self::SetProviderKey {
+                id,
+                provider,
+                api_key: _,
+            } => formatter
+                .debug_struct("SetProviderKey")
+                .field("id", id)
+                .field("provider", provider)
+                .field("api_key", &"<redacted>")
+                .finish(),
+            Self::RemoveProviderKey { id, provider } => formatter
+                .debug_struct("RemoveProviderKey")
+                .field("id", id)
+                .field("provider", provider)
+                .finish(),
+        }
+    }
 }
 
 /// Daemon messages after a client connects.
@@ -1007,10 +1214,11 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{
-        BargeInSettings, ClientMessage, Command, DaemonEvent, IpcError, McpServerSummary,
-        ModelCheckStatus, PROTOCOL_VERSION, ResponseBody, ServerMessage, SetupStatus,
-        ShellModeWire, SoulReport, Status, ToolConfirmRequest, ToolPolicyOverrideWire,
-        ToolTierWire, ToolsSettings, TurnPhase, VoiceBackend, VoiceState, WakePhrasesSettings,
+        BargeInSettings, CascadedSettings, ClientMessage, Command, DaemonEvent, IpcError,
+        McpServerSummary, ModelCheckStatus, PROTOCOL_VERSION, ProviderKeyStatusDto, ResponseBody,
+        ServerMessage, SetupStatus, ShellModeWire, SoulReport, Status, ToolConfirmRequest,
+        ToolPolicyOverrideWire, ToolTierWire, ToolsSettings, TurnPhase, VoiceBackend, VoiceState,
+        WakePhrasesSettings,
     };
 
     fn assert_round_trip<T>(value: &T)
@@ -1049,6 +1257,8 @@ mod tests {
             phrases: Some(WakePhrasesSettings::default()),
             tools: Some(ToolsSettings::default()),
             pending_confirm: None,
+            cascaded_settings: None,
+            provider_keys: None,
         }
     }
 
@@ -1422,5 +1632,135 @@ mod tests {
         ] {
             assert_round_trip(&ov);
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cascaded_ipc_v1_round_trip_legacy_compat_and_secret_redaction() {
+        assert_eq!(PROTOCOL_VERSION, 1);
+
+        // VoiceBackend::Cascaded spelling and parsing.
+        assert_eq!(VoiceBackend::Cascaded.as_str(), "cascaded");
+        assert_eq!(
+            VoiceBackend::parse("cascaded"),
+            Some(VoiceBackend::Cascaded)
+        );
+        assert_eq!(
+            VoiceBackend::parse("CASCADED"),
+            Some(VoiceBackend::Cascaded)
+        );
+        assert_round_trip(&VoiceBackend::Cascaded);
+        assert_eq!(
+            serde_json::to_string(&VoiceBackend::Cascaded).expect("ser backend"),
+            "\"cascaded\""
+        );
+
+        // Default CascadedSettings is Hybrid preset.
+        let defaults = CascadedSettings::default();
+        assert_eq!(defaults.stt_provider, "local-moonshine");
+        assert_eq!(defaults.llm_provider, "xai");
+        assert_eq!(defaults.tts_provider, "local-kokoro");
+        assert!(defaults.allow_thinking_barge_in);
+        assert!(defaults.stt_model.is_none());
+        assert!(defaults.llm_model.is_none());
+        assert!(defaults.tts_voice.is_none());
+        assert_round_trip(&defaults);
+
+        // Partial CascadedSettings decodes missing fields to Hybrid defaults.
+        let partial: CascadedSettings =
+            serde_json::from_str(r#"{"llm_provider":"gemini","allow_thinking_barge_in":false}"#)
+                .expect("partial cascaded");
+        assert_eq!(partial.stt_provider, "local-moonshine");
+        assert_eq!(partial.llm_provider, "gemini");
+        assert_eq!(partial.tts_provider, "local-kokoro");
+        assert!(!partial.allow_thinking_barge_in);
+
+        // Legacy Status JSON without cascaded_settings or provider_keys still decodes cleanly.
+        let legacy: Status = serde_json::from_str(
+            r#"{"state":"sleep","capture_running":true,"soul_reload_pending":false}"#,
+        )
+        .expect("legacy status");
+        assert!(legacy.cascaded_settings.is_none());
+        assert!(legacy.provider_keys.is_none());
+
+        // New ClientMessage variants round-trip cleanly.
+        let set_cascaded = ClientMessage::SetCascadedSettings {
+            id: 21,
+            settings: CascadedSettings {
+                stt_provider: "deepgram".to_owned(),
+                stt_model: Some("nova-3".to_owned()),
+                stt_base_url: None,
+                stt_language: Some("en".to_owned()),
+                llm_provider: "anthropic".to_owned(),
+                llm_model: Some("claude-sonnet-4-5".to_owned()),
+                llm_base_url: None,
+                tts_provider: "elevenlabs".to_owned(),
+                tts_model: Some("eleven_flash_v2_5".to_owned()),
+                tts_voice: Some("JBFqnCBsd6RMkjVDRZzb".to_owned()),
+                tts_base_url: None,
+                allow_thinking_barge_in: true,
+            },
+        };
+        assert_round_trip(&set_cascaded);
+        assert_round_trip(&ClientMessage::GetProviderKeyStatuses { id: 22 });
+        assert_round_trip(&ClientMessage::RemoveProviderKey {
+            id: 24,
+            provider: "deepgram".to_owned(),
+        });
+
+        // CRITICAL: SetProviderKey Debug formatting MUST NEVER expose secret bytes.
+        let secret = "sk-live-super-secret-value-99887766";
+        let set_key = ClientMessage::SetProviderKey {
+            id: 23,
+            provider: "openai".to_owned(),
+            api_key: secret.to_owned(),
+        };
+        assert_round_trip(&set_key);
+        let debug_str = format!("{set_key:?}");
+        assert!(
+            !debug_str.contains(secret),
+            "SetProviderKey Debug leaked secret: {debug_str}"
+        );
+        assert!(
+            debug_str.contains("<redacted>"),
+            "SetProviderKey Debug should redact api_key: {debug_str}"
+        );
+
+        // New DaemonEvent variants round-trip and never carry secrets.
+        let statuses = vec![
+            ProviderKeyStatusDto {
+                provider: "openai".to_owned(),
+                configured: true,
+                source: "file".to_owned(),
+            },
+            ProviderKeyStatusDto {
+                provider: "xai".to_owned(),
+                configured: true,
+                source: "oauth".to_owned(),
+            },
+            ProviderKeyStatusDto {
+                provider: "deepgram".to_owned(),
+                configured: false,
+                source: "none".to_owned(),
+            },
+        ];
+        assert_round_trip(&ServerMessage::Event {
+            body: DaemonEvent::CascadedSettingsChanged {
+                settings: defaults.clone(),
+            },
+        });
+        assert_round_trip(&ServerMessage::Event {
+            body: DaemonEvent::ProviderKeysChanged {
+                statuses: statuses.clone(),
+            },
+        });
+
+        let mut st = status();
+        st.backend = VoiceBackend::Cascaded;
+        st.cascaded_settings = Some(defaults);
+        st.provider_keys = Some(statuses);
+        assert_round_trip(&st);
+        let encoded_st = serde_json::to_string(&st).expect("encode status");
+        assert!(!encoded_st.contains(secret));
     }
 }

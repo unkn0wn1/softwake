@@ -49,9 +49,10 @@ fn call(command: Command) -> Result<Status, String> {
 fn parse_backend_arg(raw: &str) -> Result<VoiceBackend, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "local" => Ok(VoiceBackend::Local),
+        "cascaded" => Ok(VoiceBackend::Cascaded),
         "xai-s2s" | "xai_s2s" => Ok(VoiceBackend::XaiS2s),
         other => Err(format!(
-            "unknown backend `{other}` (expected `local` or `xai-s2s`)"
+            "unknown backend `{other}` (expected `local`, `cascaded`, or `xai-s2s`)"
         )),
     }
 }
@@ -387,7 +388,7 @@ pub fn show_hud(app: tauri::AppHandle, mode: Option<String>) -> Result<(), Strin
     crate::show_hud_window(&app, parsed)
 }
 
-/// Switch the daemon's active awake voice backend (`"local"` or `"xai-s2s"`) and optional xAI voice.
+/// Switch the daemon's active awake voice backend (`"local"`, `"cascaded"`, or `"xai-s2s"`) and optional xAI voice.
 ///
 /// # Errors
 ///

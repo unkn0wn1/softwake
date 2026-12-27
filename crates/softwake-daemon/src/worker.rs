@@ -10,12 +10,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+use softwake_ipc::VoiceBackend;
 use softwake_voice::{
-    AudioSink, CancelToken, ConversationEngine, LlmBackend, LocalConversationEngine, SttEngine,
-    ToolTurnDispatcher, TtsEngine, TurnEvent, TurnOutcome, VoiceError,
+    AudioSink, CancelToken, ConversationEngine, ConversationEngineConfig, LlmBackend,
+    LocalConversationEngine, SttEngine, ToolTurnDispatcher, TtsEngine, TurnEvent, TurnOutcome,
+    VoiceError,
 };
 
 use crate::audio_sink::PlaybackAudioSink;
+use crate::config::PersistedCascadedConfig;
 use crate::s2s_bridge::{S2sBridgeHandle, S2sProvider, S2sSessionConfig};
 use crate::supervisor::SupervisorMsg;
 use crate::tools_runtime::{DaemonToolDispatcher, ToolsRuntime};
@@ -75,6 +78,16 @@ pub enum WorkerCmd {
     },
     /// Update `max_tool_steps` on the local conversation engine.
     UpdateMaxToolSteps(usize),
+    /// Hot-swap the active conversation backend (`Local`, `Cascaded`, or `XaiS2s`)
+    /// and cascaded stage configuration without restarting `softwaked`.
+    ReconfigureBackend {
+        /// Target awake voice backend.
+        backend: VoiceBackend,
+        /// Active cascaded pipeline settings.
+        cascaded: PersistedCascadedConfig,
+        /// Synchronous completion acknowledgement.
+        ack: SyncSender<Result<(), String>>,
+    },
     /// Synchronously clear history and tear down active stream / S2S thread / managed `llama-server`.
     Shutdown {
         /// Acknowledged only after [`DaemonConversationEngine::shutdown`] and any S2S thread join complete.
@@ -102,6 +115,19 @@ pub trait DaemonConversationEngine: Send + 'static {
 
     /// Update the local multi-step tool loop cap (default no-op).
     fn set_max_tool_steps(&mut self, _max_tool_steps: usize) {}
+
+    /// Hot-swap the active backend and cascaded stage configuration (default no-op).
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string if the requested backend cannot be built.
+    fn reconfigure_backend(
+        &mut self,
+        _backend: VoiceBackend,
+        _cascaded: &PersistedCascadedConfig,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Optional shared STT callback for transcribing spoken Tier 2 confirmation utterances
     /// off the blocked worker thread.
@@ -248,13 +274,19 @@ where
     L: LlmBackend + Send + 'static,
     T: TtsEngine + Send + 'static,
 {
-    /// Construct an adapter owning `stt`, `llm`, and `tts`.
+    /// Construct an adapter owning `stt`, `llm`, and `tts` with default configuration.
     #[must_use]
     pub fn new(stt: S, llm: L, tts: T) -> Self {
+        Self::with_config(stt, llm, tts, ConversationEngineConfig::default())
+    }
+
+    /// Construct an adapter owning `stt`, `llm`, and `tts` with explicit [`ConversationEngineConfig`].
+    #[must_use]
+    pub fn with_config(stt: S, llm: L, tts: T, config: ConversationEngineConfig) -> Self {
         let shared_stt = SharedStt::new(stt);
         let (wrapped_stt, override_text) = TextOverrideStt::new(shared_stt.clone());
         Self {
-            engine: LocalConversationEngine::new(wrapped_stt, llm, tts),
+            engine: LocalConversationEngine::with_config(wrapped_stt, llm, tts, config),
             shared_stt,
             override_text,
         }
@@ -535,6 +567,22 @@ pub fn spawn_worker<E: DaemonConversationEngine>(
                     }
                     WorkerCmd::UpdateMaxToolSteps(steps) => {
                         engine.set_max_tool_steps(steps);
+                    }
+                    WorkerCmd::ReconfigureBackend {
+                        backend,
+                        cascaded,
+                        ack,
+                    } => {
+                        let result = engine.reconfigure_backend(backend, &cascaded);
+                        if result.is_ok() {
+                            engine.set_tool_dispatcher(
+                                Some(Box::new(DaemonToolDispatcher::new(Arc::clone(
+                                    &tools_runtime,
+                                )))),
+                                tools_runtime.max_tool_steps(),
+                            );
+                        }
+                        let _ = ack.send(result);
                     }
                     WorkerCmd::Shutdown { ack } => {
                         let start = Instant::now();

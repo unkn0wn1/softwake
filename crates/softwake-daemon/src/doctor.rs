@@ -12,17 +12,21 @@ use std::time::Duration;
 use softwake_audio::{
     AudioDeviceDirection, AudioDeviceInfo, EchoCanceller, FRAME_SAMPLES, list_audio_devices,
 };
-use softwake_ipc::SetupStatus;
+use softwake_ipc::{SetupStatus, VoiceBackend};
 use softwake_soul::SoulDir;
 use softwake_tools::{ToolBackendsDiagnostic, probe_tool_backends};
 use softwake_voice::{
-    ORT_REQUIRED_VERSION, XaiAuthStatus, current_xai_auth_status, discover_ort_dylib,
-    has_gemini_credentials, is_gemini_model_id, is_xai_model_id, managed_ort_dylib_path,
-    xai_auth_path,
+    ORT_REQUIRED_VERSION, ProviderKeySource, XaiAuthStatus, current_xai_auth_status,
+    discover_ort_dylib, has_gemini_credentials, is_gemini_model_id, is_xai_model_id,
+    managed_ort_dylib_path, xai_auth_path,
 };
 
 use crate::build_stamp;
-use crate::config;
+use crate::cascaded::{
+    ProviderKeyStoreConfig, provider_key_source_str, required_llm_provider_key,
+    required_stt_provider_key, required_tts_provider_key,
+};
+use crate::config::{self, PersistedCascadedConfig};
 use crate::setup::{DEFAULT_LLM_URL, check_setup_status, detect_installed_gguf};
 
 /// Options controlling `softwaked doctor`.
@@ -73,6 +77,36 @@ pub struct VisionDoctorStatus {
     pub xai_auth_configured: bool,
 }
 
+/// Read-only readiness summary for one Cascaded Voice stage (zero secrets).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CascadedStageStatus {
+    /// Human-readable stage label (`"Listen"`, `"Think"`, or `"Speak"`).
+    pub stage: &'static str,
+    /// Configured provider ID (e.g. `"local-moonshine"`, `"xai"`, `"deepgram"`, `"elevenlabs"`).
+    pub provider: String,
+    /// Optional configured model or voice label.
+    pub detail: Option<String>,
+    /// Credential readiness source (`"local"`, `"custom"`, `"oauth"`, `"file"`, `"env"`, or `"missing"`).
+    pub auth_source: String,
+    /// Whether this stage has everything it needs to run.
+    pub ready: bool,
+}
+
+/// Concise Cascaded Voice readiness summary for `softwaked doctor` (strictly zero secrets).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CascadedDoctorStatus {
+    /// Configured default awake voice backend (`local`, `cascaded`, or `xai-s2s`).
+    pub active_backend: VoiceBackend,
+    /// Listen (STT) stage status.
+    pub listen: CascadedStageStatus,
+    /// Think (LLM) stage status.
+    pub think: CascadedStageStatus,
+    /// Speak (TTS) stage status.
+    pub speak: CascadedStageStatus,
+    /// Whether Thinking-phase barge-in is enabled.
+    pub allow_thinking_barge_in: bool,
+}
+
 /// Summary of `softwaked doctor` checks.
 #[derive(Debug, Clone)]
 pub struct DoctorReport {
@@ -110,8 +144,72 @@ pub struct DoctorReport {
     pub xai_auth_path: PathBuf,
     /// Concise Screen Vision configuration and auth readiness (never contains secrets).
     pub vision: VisionDoctorStatus,
+    /// Concise Cascaded Voice stage and credential readiness (never contains secrets).
+    pub cascaded: CascadedDoctorStatus,
     /// Resolved tool backends for `media_control` and `capture_screen`.
     pub tool_backends: ToolBackendsDiagnostic,
+}
+
+/// Build a read-only [`CascadedDoctorStatus`] from `backend`, `cfg`, and `key_store`
+/// with zero network calls and zero secrets.
+#[must_use]
+pub fn build_cascaded_doctor_status(
+    active_backend: VoiceBackend,
+    cfg: &PersistedCascadedConfig,
+    key_store: &ProviderKeyStoreConfig,
+) -> CascadedDoctorStatus {
+    let stage_auth = |provider: &str, required_key: Option<softwake_voice::ProviderKeyId>| {
+        if let Some(key_id) = required_key {
+            let status = key_store.status(key_id);
+            match status.source {
+                ProviderKeySource::None => ("missing".to_owned(), false),
+                src => (provider_key_source_str(src).to_owned(), true),
+            }
+        } else if provider.eq_ignore_ascii_case("custom-openai") {
+            ("custom".to_owned(), true)
+        } else {
+            ("local".to_owned(), true)
+        }
+    };
+
+    let (listen_auth, listen_ready) = stage_auth(
+        &cfg.stt_provider,
+        required_stt_provider_key(&cfg.stt_provider),
+    );
+    let (think_auth, think_ready) = stage_auth(
+        &cfg.llm_provider,
+        required_llm_provider_key(&cfg.llm_provider),
+    );
+    let (speak_auth, speak_ready) = stage_auth(
+        &cfg.tts_provider,
+        required_tts_provider_key(&cfg.tts_provider),
+    );
+
+    CascadedDoctorStatus {
+        active_backend,
+        listen: CascadedStageStatus {
+            stage: "Listen",
+            provider: cfg.stt_provider.clone(),
+            detail: cfg.stt_model.clone(),
+            auth_source: listen_auth,
+            ready: listen_ready,
+        },
+        think: CascadedStageStatus {
+            stage: "Think",
+            provider: cfg.llm_provider.clone(),
+            detail: cfg.llm_model.clone(),
+            auth_source: think_auth,
+            ready: think_ready,
+        },
+        speak: CascadedStageStatus {
+            stage: "Speak",
+            provider: cfg.tts_provider.clone(),
+            detail: cfg.tts_voice.clone().or_else(|| cfg.tts_model.clone()),
+            auth_source: speak_auth,
+            ready: speak_ready,
+        },
+        allow_thinking_barge_in: cfg.allow_thinking_barge_in,
+    }
 }
 
 /// Execute all `softwaked doctor` diagnostics.
@@ -154,6 +252,12 @@ pub fn run_doctor(options: &DoctorOptions) -> DoctorReport {
 
     let xai_auth = current_xai_auth_status();
     let user_cfg = config::load().unwrap_or_default();
+    let key_store = ProviderKeyStoreConfig::default();
+    let cascaded = build_cascaded_doctor_status(
+        user_cfg.backend.unwrap_or(VoiceBackend::Local),
+        &user_cfg.cascaded,
+        &key_store,
+    );
     let vision = VisionDoctorStatus {
         screen_capture_enabled: user_cfg.tools.screen_capture_enabled,
         provider: user_cfg.tools.vision.provider.clone(),
@@ -188,6 +292,7 @@ pub fn run_doctor(options: &DoctorOptions) -> DoctorReport {
         xai_auth,
         xai_auth_path: xai_auth_path(),
         vision,
+        cascaded,
         tool_backends: probe_tool_backends(),
     }
 }
@@ -365,6 +470,37 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
                 "  INFO  Not signed in (run `softwaked login xai` or set XAI_API_KEY)"
             );
         }
+    }
+
+    let _ = writeln!(out, "\n[Cascaded Voice]");
+    let c = &report.cascaded;
+    let _ = writeln!(
+        out,
+        "  INFO  Default backend: {} | Thinking barge-in: {}",
+        c.active_backend,
+        if c.allow_thinking_barge_in {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
+    for stage in [&c.listen, &c.think, &c.speak] {
+        let mark = if stage.ready { "OK  " } else { "MISS" };
+        let detail = stage
+            .detail
+            .as_deref()
+            .map_or_else(String::new, |d| format!(" ({d})"));
+        let _ = writeln!(
+            out,
+            "  {mark}  {:<6}: {}{detail} -> {}",
+            stage.stage, stage.provider, stage.auth_source
+        );
+    }
+    if !c.listen.ready || !c.think.ready || !c.speak.ready {
+        let _ = writeln!(
+            out,
+            "  INFO  Run `softwaked keys set <provider> --stdin` (or `softwaked login xai`) to configure missing cloud stages."
+        );
     }
 
     let _ = writeln!(out, "\n[Screen Vision]");
@@ -598,11 +734,18 @@ pub fn path_is_file(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
+    use softwake_ipc::VoiceBackend;
     use softwake_soul::SoulDir;
+    use softwake_voice::{ProviderKeyId, set_key};
 
-    use super::{DoctorOptions, format_doctor_report, run_doctor};
+    use super::{DoctorOptions, build_cascaded_doctor_status, format_doctor_report, run_doctor};
+    use crate::cascaded::ProviderKeyStoreConfig;
+    use crate::config::PersistedCascadedConfig;
 
     #[test]
     fn doctor_runs_aec3_self_check_and_formats_intel_arc_guidance() {
@@ -618,6 +761,10 @@ mod tests {
         assert!(text.contains("WebRTC AEC3"));
         assert!(text.contains("[ONNX Runtime (Smart Turn)]"));
         assert!(text.contains("[xAI OAuth / S2S]"));
+        assert!(text.contains("[Cascaded Voice]"));
+        assert!(text.contains("Listen"));
+        assert!(text.contains("Think"));
+        assert!(text.contains("Speak"));
         assert!(text.contains("[Screen Vision]"));
         assert!(text.contains("GEMINI_API_KEY:"));
         assert!(text.contains("[Tool Backends (media_control & capture_screen)]"));
@@ -625,5 +772,59 @@ mod tests {
         assert!(text.contains("llama-server --list-devices"));
         assert!(text.contains("--device Vulkan0"));
         assert!(text.contains("silero-vad") || text.contains("Silero VAD v5"));
+    }
+
+    #[test]
+    fn doctor_cascaded_section_reports_stage_sources_and_never_prints_secrets() {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "softwake-doctor-cascaded-{}-{id}",
+            std::process::id()
+        ));
+        let dg_secret = "dg-doctor-secret-9988";
+        let gem_secret = "gem-doctor-secret-7766";
+        let store = ProviderKeyStoreConfig::isolated(
+            root.join("provider-keys.json"),
+            root.join("xai-auth.json"),
+        )
+        .with_env_lookup(Arc::new(move |var| {
+            (var == "GEMINI_API_KEY").then(|| gem_secret.to_owned())
+        }));
+        set_key(&store.keys_path, ProviderKeyId::Deepgram, dg_secret).expect("set dg");
+
+        let cfg = PersistedCascadedConfig {
+            stt_provider: "deepgram".to_owned(),
+            stt_model: Some("nova-3".to_owned()),
+            llm_provider: "gemini".to_owned(),
+            llm_model: Some("gemini-4-neon".to_owned()),
+            tts_provider: "elevenlabs".to_owned(),
+            tts_voice: Some("JBFqnCBsd6RMkjVDRZzb".to_owned()),
+            ..PersistedCascadedConfig::default()
+        };
+
+        let status = build_cascaded_doctor_status(VoiceBackend::Cascaded, &cfg, &store);
+        assert_eq!(status.listen.auth_source, "file");
+        assert!(status.listen.ready);
+        assert_eq!(status.think.auth_source, "env");
+        assert!(status.think.ready);
+        assert_eq!(status.speak.auth_source, "missing");
+        assert!(!status.speak.ready);
+
+        let opts = DoctorOptions {
+            data_dir: PathBuf::from("/nonexistent/softwake-doctor-test"),
+            soul_dir: SoulDir::new(PathBuf::from("/nonexistent/softwake-doctor-soul")),
+            llm_url: "http://127.0.0.1:1".to_owned(),
+        };
+        let mut report = run_doctor(&opts);
+        report.cascaded = status;
+        let rendered = format_doctor_report(&report);
+        assert!(rendered.contains("Listen: deepgram (nova-3) -> file"));
+        assert!(rendered.contains("Think : gemini (gemini-4-neon) -> env"));
+        assert!(rendered.contains("Speak : elevenlabs (JBFqnCBsd6RMkjVDRZzb) -> missing"));
+        assert!(!rendered.contains(dg_secret));
+        assert!(!rendered.contains(gem_secret));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use softwake_audio::{AudioDuplex, Earcon, PlaybackControl};
 use softwake_ipc::{
-    BargeInSettings, Command, DaemonEvent, IpcError, ServerMessage, SetupStatus, SoulReport,
-    Status, ToolConfirmRequest, ToolTierWire, ToolsSettings, TurnPhase, VoiceBackend,
+    BargeInSettings, CascadedSettings, Command, DaemonEvent, IpcError, ServerMessage, SetupStatus,
+    SoulReport, Status, ToolConfirmRequest, ToolTierWire, ToolsSettings, TurnPhase, VoiceBackend,
     VoiceState as IpcVoiceState, WakePhrasesSettings,
 };
 use softwake_soul::{SoulDir, SoulPack, SoulStatus};
@@ -32,17 +32,20 @@ use softwake_tools::{
     parse_confirmation_utterance,
 };
 use softwake_voice::{
-    TurnDetector, TurnEvent, XAI_S2S_DEFAULT_SPEED, XAI_S2S_DEFAULT_VOICE,
-    XAI_S2S_INSTRUCTIONS_MAX_CHARS, XAI_S2S_MODEL_DEFAULT, clamp_s2s_speed, validate_xai_voice,
+    ProviderKeyId, TurnDetector, TurnEvent, VoiceError, XAI_S2S_DEFAULT_SPEED,
+    XAI_S2S_DEFAULT_VOICE, XAI_S2S_INSTRUCTIONS_MAX_CHARS, XAI_S2S_MODEL_DEFAULT, clamp_s2s_speed,
+    remove_key, set_key, validate_xai_voice,
 };
 use softwake_wake::{DefaultPhrases, SleepGate, VadEngine, WakeDetector};
 
 use crate::audio_loop::{BargeInConfig, spawn_audio_loop};
 use crate::audio_sink::{ActiveCancel, AudioControl, AwakeAudioMode, PlaybackAudioSink};
 use crate::build_stamp;
+use crate::cascaded::{ProviderKeyStoreConfig, validate_cascaded_credentials};
 use crate::config::{
-    PersistedBargeInConfig, PersistedPhrasesConfig, PersistedToolsConfig, USER_CONFIG_VERSION,
-    UserConfig, save_to, validate_barge_in, validate_phrases, validate_tools,
+    PersistedBargeInConfig, PersistedCascadedConfig, PersistedPhrasesConfig, PersistedToolsConfig,
+    USER_CONFIG_VERSION, UserConfig, save_to, validate_barge_in, validate_cascaded,
+    validate_phrases, validate_tools,
 };
 use crate::s2s_bridge::{LiveS2sProvider, S2sBridgeEvent, S2sProvider, S2sSessionConfig};
 use crate::serve::{build_barge_in_vad, build_wake_detector_strict};
@@ -77,7 +80,7 @@ pub struct SupervisorConfig {
     pub llm_endpoint: String,
     /// Phrase cooldown durations (default 800 ms post-wake / post-sleep).
     pub cooldowns: CooldownConfig,
-    /// Initial awake voice backend (`local` or `xai-s2s`).
+    /// Initial awake voice backend (`local`, `cascaded`, or `xai-s2s`).
     pub backend: VoiceBackend,
     /// Configured xAI S2S voice name (`eve`, `ara`, `leo`, `rex`, `sal`).
     pub xai_voice: String,
@@ -91,6 +94,10 @@ pub struct SupervisorConfig {
     pub phrases: DefaultPhrases,
     /// Guarded Phase 2 tools, Orca bridge, allowlisted apps, MCP, and vision config.
     pub tools: PersistedToolsConfig,
+    /// Modular cascaded voice pipeline configuration (`Listen` / `Think` / `Speak`).
+    pub cascaded: PersistedCascadedConfig,
+    /// Provider API key store paths and env lookup hook (zero secrets).
+    pub key_store: ProviderKeyStoreConfig,
     /// Optional path to `config.json` for persisting live IPC setting updates.
     pub config_path: Option<PathBuf>,
 }
@@ -111,6 +118,8 @@ impl SupervisorConfig {
             barge_in: BargeInConfig::default(),
             phrases: DefaultPhrases::default(),
             tools: PersistedToolsConfig::default(),
+            cascaded: PersistedCascadedConfig::default(),
+            key_store: ProviderKeyStoreConfig::default(),
             config_path: None,
         }
     }
@@ -178,6 +187,34 @@ pub enum SupervisorMsg {
     SetToolsSettings {
         /// Requested editable tools settings.
         tools: ToolsSettings,
+        /// One-shot reply channel.
+        reply: SyncSender<Result<Status, IpcError>>,
+    },
+    /// IPC client live cascaded voice settings update (`SetCascadedSettings`).
+    SetCascadedSettings {
+        /// Requested cascaded pipeline settings.
+        settings: CascadedSettings,
+        /// One-shot reply channel.
+        reply: SyncSender<Result<Status, IpcError>>,
+    },
+    /// IPC client read-only provider credential status query (`GetProviderKeyStatuses`).
+    GetProviderKeyStatuses {
+        /// One-shot reply channel.
+        reply: SyncSender<Result<Status, IpcError>>,
+    },
+    /// IPC client save cloud provider API key (`SetProviderKey`).
+    SetProviderKey {
+        /// Provider identifier.
+        provider: String,
+        /// Secret API key (never logged or echoed).
+        api_key: String,
+        /// One-shot reply channel.
+        reply: SyncSender<Result<Status, IpcError>>,
+    },
+    /// IPC client remove saved cloud provider API key (`RemoveProviderKey`).
+    RemoveProviderKey {
+        /// Provider identifier.
+        provider: String,
         /// One-shot reply channel.
         reply: SyncSender<Result<Status, IpcError>>,
     },
@@ -488,6 +525,76 @@ impl DaemonHandle {
             .map_err(|_| IpcError::io("daemon supervisor closed reply channel"))?
     }
 
+    /// Validate, persist, and (when Cascaded is active) hot-swap cascaded voice settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] if validation, credential check, persistence, or worker reconfigure fails.
+    pub fn set_cascaded_settings(&self, settings: CascadedSettings) -> Result<Status, IpcError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(SupervisorMsg::SetCascadedSettings {
+                settings,
+                reply: reply_tx,
+            })
+            .map_err(|_| IpcError::io("daemon supervisor stopped"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| IpcError::io("daemon supervisor closed reply channel"))?
+    }
+
+    /// Query read-only credential readiness statuses for all supported cloud providers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] if the supervisor is stopped.
+    pub fn get_provider_key_statuses(&self) -> Result<Status, IpcError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(SupervisorMsg::GetProviderKeyStatuses { reply: reply_tx })
+            .map_err(|_| IpcError::io("daemon supervisor stopped"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| IpcError::io("daemon supervisor closed reply channel"))?
+    }
+
+    /// Validate and atomically save a cloud provider API key to `0600` `provider-keys.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] if provider ID or key is invalid, persistence fails, or daemon stopped.
+    pub fn set_provider_key(&self, provider: String, api_key: String) -> Result<Status, IpcError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(SupervisorMsg::SetProviderKey {
+                provider,
+                api_key,
+                reply: reply_tx,
+            })
+            .map_err(|_| IpcError::io("daemon supervisor stopped"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| IpcError::io("daemon supervisor closed reply channel"))?
+    }
+
+    /// Remove a saved cloud provider API key from `provider-keys.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] if provider ID is invalid, persistence fails, or daemon stopped.
+    pub fn remove_provider_key(&self, provider: String) -> Result<Status, IpcError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(SupervisorMsg::RemoveProviderKey {
+                provider,
+                reply: reply_tx,
+            })
+            .map_err(|_| IpcError::io("daemon supervisor stopped"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| IpcError::io("daemon supervisor closed reply channel"))?
+    }
+
     /// Register a push-event subscriber channel for `client_id`.
     ///
     /// # Errors
@@ -736,6 +843,7 @@ impl ActorDaemon {
             )
         });
 
+        let awaiting_confirmation_flag = tools_runtime.awaiting_confirmation_flag();
         let audio_thread = spawn_audio_loop(
             duplex,
             sleep_gate,
@@ -745,6 +853,7 @@ impl ActorDaemon {
             audio_rx,
             supervisor_tx.clone(),
             active_cancel.clone(),
+            Arc::clone(&awaiting_confirmation_flag),
         );
 
         let audio_sink = PlaybackAudioSink::new(playback_ctrl.clone(), audio_tx.clone());
@@ -914,6 +1023,8 @@ struct SupervisorActor {
     barge_in: BargeInConfig,
     phrases: DefaultPhrases,
     tools_config: PersistedToolsConfig,
+    cascaded_config: PersistedCascadedConfig,
+    key_store: ProviderKeyStoreConfig,
     tools_awake: Arc<AtomicBool>,
     tools_runtime: Arc<ToolsRuntime>,
     pending_confirm: Option<ToolConfirmRequest>,
@@ -983,6 +1094,8 @@ impl SupervisorActor {
             barge_in: config.barge_in,
             phrases: config.phrases,
             tools_config: config.tools,
+            cascaded_config: config.cascaded,
+            key_store: config.key_store,
             tools_awake,
             tools_runtime,
             pending_confirm: None,
@@ -1018,6 +1131,9 @@ impl SupervisorActor {
         }
         self.tools_awake.store(false, Ordering::Release);
         self.tools_runtime.confirmation_hub().cancel_all();
+        self.tools_runtime
+            .awaiting_confirmation_flag()
+            .store(false, Ordering::Release);
         self.pending_confirm = None;
         self.active_cancel.cancel_current();
         let _ = self.playback_ctrl.flush();
@@ -1085,6 +1201,29 @@ impl SupervisorActor {
                 let result = self.handle_set_tools_settings(&tools);
                 let _ = reply.send(result);
             }
+            SupervisorMsg::SetCascadedSettings { settings, reply } => {
+                self.advance_wall_clock();
+                let result = self.handle_set_cascaded_settings(&settings);
+                let _ = reply.send(result);
+            }
+            SupervisorMsg::GetProviderKeyStatuses { reply } => {
+                self.advance_wall_clock();
+                let _ = reply.send(Ok(self.status(None)));
+            }
+            SupervisorMsg::SetProviderKey {
+                provider,
+                api_key,
+                reply,
+            } => {
+                self.advance_wall_clock();
+                let result = self.handle_set_provider_key(&provider, &api_key);
+                let _ = reply.send(result);
+            }
+            SupervisorMsg::RemoveProviderKey { provider, reply } => {
+                self.advance_wall_clock();
+                let result = self.handle_remove_provider_key(&provider);
+                let _ = reply.send(result);
+            }
             SupervisorMsg::ToolConfirmRequested(info) => {
                 if self.machine.state() != VoiceState::Awake
                     || !self.tools_awake.load(Ordering::Acquire)
@@ -1100,6 +1239,9 @@ impl SupervisorActor {
                     taint_reason: info.taint_reason.clone(),
                 };
                 self.pending_confirm = Some(req);
+                self.tools_runtime
+                    .awaiting_confirmation_flag()
+                    .store(true, Ordering::Release);
                 self.last_detail = Some(format!("awaiting confirmation: {}", info.tool_name));
                 let _ = self
                     .audio_tx
@@ -1125,9 +1267,16 @@ impl SupervisorActor {
                 {
                     self.pending_confirm = None;
                 }
-                let _ = self
-                    .audio_tx
-                    .send(AudioControl::SetAwaitingConfirmation(false));
+                if self.pending_confirm.is_none()
+                    && !self.tools_runtime.confirmation_hub().has_pending()
+                {
+                    self.tools_runtime
+                        .awaiting_confirmation_flag()
+                        .store(false, Ordering::Release);
+                    let _ = self
+                        .audio_tx
+                        .send(AudioControl::SetAwaitingConfirmation(false));
+                }
                 let (approved, reason) = match outcome {
                     ConfirmOutcome::Approved => (true, "approved".to_owned()),
                     ConfirmOutcome::Denied => (false, "denied".to_owned()),
@@ -1253,6 +1402,20 @@ impl SupervisorActor {
             }
             SupervisorMsg::BargeIn { generation } => {
                 if self.machine.state() == VoiceState::Awake {
+                    if self.pending_confirm.is_some()
+                        || self.tools_runtime.confirmation_hub().has_pending()
+                        || self
+                            .tools_runtime
+                            .awaiting_confirmation_flag()
+                            .load(Ordering::Acquire)
+                    {
+                        tracing::debug!(
+                            generation,
+                            backend = %self.backend,
+                            "ignoring BargeIn while Tier 2 tool confirmation is pending"
+                        );
+                        return true;
+                    }
                     tracing::info!(generation, backend = %self.backend, "AEC-clean barge-in triggered");
                     self.tools_runtime.confirmation_hub().cancel_all();
                     self.active_cancel.cancel_current();
@@ -1434,22 +1597,50 @@ impl SupervisorActor {
             None => None,
         };
 
+        if backend == VoiceBackend::Cascaded {
+            validate_cascaded(&self.cascaded_config).map_err(IpcError::protocol)?;
+            validate_cascaded_credentials(&self.cascaded_config, &self.key_store)
+                .map_err(IpcError::protocol)?;
+        }
+
         let backend_changed = self.backend != backend;
         let voice_changed = next_voice
             .as_deref()
             .is_some_and(|v| v != self.xai_voice.as_str());
+
+        self.persist_user_config(
+            backend,
+            &self.barge_in,
+            &self.phrases,
+            &self.tools_config,
+            &self.cascaded_config,
+        )?;
+
+        let was_awake = self.machine.state() == VoiceState::Awake;
+        if was_awake && (backend_changed || (backend == VoiceBackend::XaiS2s && voice_changed)) {
+            self.teardown_awake_backend_sync();
+        }
+
+        if backend_changed {
+            if let Err(err) = self.reconfigure_worker_backend(backend, &self.cascaded_config) {
+                if was_awake {
+                    let instructions = self.effective_instructions();
+                    self.start_awake_backend(&instructions);
+                    self.set_turn_phase(TurnPhase::Listening);
+                }
+                return Err(err);
+            }
+        }
 
         self.backend = backend;
         if let Some(v) = next_voice {
             self.xai_voice = v;
         }
 
-        // If already Awake and backend (or S2S voice) changed, tear down the old
-        // session synchronously, reset sticky session taint, and spin up the newly selected backend cleanly.
-        if self.machine.state() == VoiceState::Awake
-            && (backend_changed || (self.backend == VoiceBackend::XaiS2s && voice_changed))
+        // If already Awake and backend (or S2S voice) changed, reset sticky session
+        // taint and spin up the newly selected backend cleanly.
+        if was_awake && (backend_changed || (self.backend == VoiceBackend::XaiS2s && voice_changed))
         {
-            self.teardown_awake_backend_sync();
             self.tools_runtime.reset_session_taint();
             self.last_prompt_taint_sources.clear();
             let instructions = self.effective_instructions();
@@ -1468,6 +1659,148 @@ impl SupervisorActor {
         Ok(self.status(None))
     }
 
+    fn handle_set_cascaded_settings(
+        &mut self,
+        incoming: &CascadedSettings,
+    ) -> Result<Status, IpcError> {
+        let next = PersistedCascadedConfig::from_ipc(incoming);
+        validate_cascaded(&next).map_err(IpcError::protocol)?;
+
+        if self.backend == VoiceBackend::Cascaded {
+            validate_cascaded_credentials(&next, &self.key_store).map_err(IpcError::protocol)?;
+        }
+
+        self.persist_user_config(
+            self.backend,
+            &self.barge_in,
+            &self.phrases,
+            &self.tools_config,
+            &next,
+        )?;
+
+        if self.backend == VoiceBackend::Cascaded {
+            let was_awake = self.machine.state() == VoiceState::Awake;
+            if was_awake {
+                self.teardown_awake_backend_sync();
+            }
+            if let Err(err) = self.reconfigure_worker_backend(VoiceBackend::Cascaded, &next) {
+                if was_awake {
+                    let instructions = self.effective_instructions();
+                    self.start_awake_backend(&instructions);
+                    self.set_turn_phase(TurnPhase::Listening);
+                }
+                return Err(err);
+            }
+            self.cascaded_config = next;
+            if was_awake {
+                let instructions = self.effective_instructions();
+                self.start_awake_backend(&instructions);
+                self.set_turn_phase(TurnPhase::Listening);
+            }
+        } else {
+            self.cascaded_config = next;
+        }
+
+        self.last_detail = Some(format!(
+            "cascaded settings updated (stt={} llm={} tts={} thinking_barge_in={})",
+            self.cascaded_config.stt_provider,
+            self.cascaded_config.llm_provider,
+            self.cascaded_config.tts_provider,
+            self.cascaded_config.allow_thinking_barge_in
+        ));
+        tracing::info!(
+            stt_provider = %self.cascaded_config.stt_provider,
+            llm_provider = %self.cascaded_config.llm_provider,
+            tts_provider = %self.cascaded_config.tts_provider,
+            allow_thinking_barge_in = self.cascaded_config.allow_thinking_barge_in,
+            active_backend = %self.backend,
+            "cascaded voice settings updated"
+        );
+        self.broadcast(&DaemonEvent::CascadedSettingsChanged {
+            settings: self.cascaded_config.to_ipc(),
+        });
+        Ok(self.status(None))
+    }
+
+    fn handle_set_provider_key(
+        &mut self,
+        provider: &str,
+        api_key: &str,
+    ) -> Result<Status, IpcError> {
+        let provider_id: ProviderKeyId = provider
+            .parse()
+            .map_err(|err: VoiceError| IpcError::protocol(err.to_string()))?;
+
+        set_key(&self.key_store.keys_path, provider_id, api_key).map_err(|err| match err {
+            VoiceError::InvalidInput(msg) => IpcError::protocol(msg),
+            other => IpcError::io(other.to_string()),
+        })?;
+
+        let statuses = self.key_store.all_status_dtos();
+        self.last_detail = Some(format!("saved API key for {}", provider_id.as_str()));
+        tracing::info!(
+            provider = provider_id.as_str(),
+            "saved cloud provider API key"
+        );
+        self.broadcast(&DaemonEvent::ProviderKeysChanged { statuses });
+        if provider_id == ProviderKeyId::Gemini {
+            self.broadcast(&DaemonEvent::ToolsSettingsChanged {
+                tools: self.current_tools_settings(),
+            });
+        }
+        Ok(self.status(None))
+    }
+
+    fn handle_remove_provider_key(&mut self, provider: &str) -> Result<Status, IpcError> {
+        let provider_id: ProviderKeyId = provider
+            .parse()
+            .map_err(|err: VoiceError| IpcError::protocol(err.to_string()))?;
+
+        remove_key(&self.key_store.keys_path, provider_id).map_err(|err| match err {
+            VoiceError::InvalidInput(msg) => IpcError::protocol(msg),
+            other => IpcError::io(other.to_string()),
+        })?;
+
+        let statuses = self.key_store.all_status_dtos();
+        self.last_detail = Some(format!(
+            "removed saved API key for {}",
+            provider_id.as_str()
+        ));
+        tracing::info!(
+            provider = provider_id.as_str(),
+            "removed saved cloud provider API key"
+        );
+        self.broadcast(&DaemonEvent::ProviderKeysChanged { statuses });
+        if provider_id == ProviderKeyId::Gemini {
+            self.broadcast(&DaemonEvent::ToolsSettingsChanged {
+                tools: self.current_tools_settings(),
+            });
+        }
+        Ok(self.status(None))
+    }
+
+    fn reconfigure_worker_backend(
+        &self,
+        backend: VoiceBackend,
+        cascaded: &PersistedCascadedConfig,
+    ) -> Result<(), IpcError> {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        self.worker_tx
+            .send(WorkerCmd::ReconfigureBackend {
+                backend,
+                cascaded: cascaded.clone(),
+                ack: ack_tx,
+            })
+            .map_err(|_| IpcError::io("conversation worker stopped"))?;
+        match ack_rx.recv_timeout(SHUTDOWN_ACK_TIMEOUT) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(msg)) => Err(IpcError::protocol(msg)),
+            Err(_) => Err(IpcError::io(
+                "timed out waiting for conversation worker backend reconfigure",
+            )),
+        }
+    }
+
     fn handle_set_barge_in(&mut self, incoming: &BargeInSettings) -> Result<Status, IpcError> {
         let persisted = PersistedBargeInConfig::from_ipc(incoming);
         validate_barge_in(&persisted).map_err(IpcError::protocol)?;
@@ -1484,7 +1817,13 @@ impl SupervisorActor {
             None
         };
 
-        self.persist_user_config(&next_runtime, &self.phrases, &self.tools_config)?;
+        self.persist_user_config(
+            self.backend,
+            &next_runtime,
+            &self.phrases,
+            &self.tools_config,
+            &self.cascaded_config,
+        )?;
 
         self.barge_in = next_runtime.clone();
         self.allow_server_barge_in
@@ -1522,7 +1861,13 @@ impl SupervisorActor {
             (self.wake_detector_factory)(&self.data_dir, &validated).map_err(IpcError::protocol)?;
 
         // Persist ONLY AFTER validation and detector build succeed.
-        self.persist_user_config(&self.barge_in, &validated, &self.tools_config)?;
+        self.persist_user_config(
+            self.backend,
+            &self.barge_in,
+            &validated,
+            &self.tools_config,
+            &self.cascaded_config,
+        )?;
 
         if let Some(detector) = maybe_detector {
             let _ = self
@@ -1596,12 +1941,16 @@ impl SupervisorActor {
                 self.tools_runtime.update_policy(next_tools);
                 self.sync_s2s_session_if_awake();
                 self.broadcast(&DaemonEvent::ToolsSettingsChanged {
-                    tools: self.tools_config.to_ipc(),
+                    tools: self.current_tools_settings(),
                 });
 
-                if let Err(err) =
-                    self.persist_user_config(&self.barge_in, &self.phrases, &self.tools_config)
-                {
+                if let Err(err) = self.persist_user_config(
+                    self.backend,
+                    &self.barge_in,
+                    &self.phrases,
+                    &self.tools_config,
+                    &self.cascaded_config,
+                ) {
                     tracing::warn!(
                         tool = %info.tool_name,
                         error = %err,
@@ -1631,7 +1980,13 @@ impl SupervisorActor {
         let merged = self.tools_config.merge_ipc(incoming);
         validate_tools(&merged).map_err(IpcError::protocol)?;
 
-        self.persist_user_config(&self.barge_in, &self.phrases, &merged)?;
+        self.persist_user_config(
+            self.backend,
+            &self.barge_in,
+            &self.phrases,
+            &merged,
+            &self.cascaded_config,
+        )?;
 
         self.tools_config = merged.clone();
         self.tools_runtime.reconfigure(merged.clone());
@@ -1663,27 +2018,36 @@ impl SupervisorActor {
             "tools settings updated live"
         );
         self.broadcast(&DaemonEvent::ToolsSettingsChanged {
-            tools: self.tools_config.to_ipc(),
+            tools: self.current_tools_settings(),
         });
         Ok(self.status(None))
     }
 
     fn persist_user_config(
         &self,
+        backend: VoiceBackend,
         barge_in: &BargeInConfig,
         phrases: &DefaultPhrases,
         tools: &PersistedToolsConfig,
+        cascaded: &PersistedCascadedConfig,
     ) -> Result<(), IpcError> {
         let Some(path) = &self.config_path else {
             return Ok(());
         };
         let cfg = UserConfig {
             version: USER_CONFIG_VERSION,
+            backend: Some(backend),
             barge_in: PersistedBargeInConfig::from_runtime(barge_in),
             phrases: PersistedPhrasesConfig::from_validated(phrases),
             tools: tools.clone(),
+            cascaded: cascaded.clone(),
         };
         save_to(path, &cfg).map_err(IpcError::io)
+    }
+
+    fn current_tools_settings(&self) -> ToolsSettings {
+        self.tools_config
+            .to_ipc_with_gemini_configured(self.key_store.is_configured(ProviderKeyId::Gemini))
     }
 
     fn current_barge_in_settings(&self) -> BargeInSettings {
@@ -1717,7 +2081,7 @@ impl SupervisorActor {
         let live_policy = policy.render_runtime_prompt(&taint_sources, &enabled_tools);
         let max_chars = match self.backend {
             VoiceBackend::XaiS2s => XAI_S2S_INSTRUCTIONS_MAX_CHARS,
-            VoiceBackend::Local => usize::MAX,
+            VoiceBackend::Local | VoiceBackend::Cascaded => usize::MAX,
         };
         compose_instructions(base, &live_policy, max_chars)
     }
@@ -1865,6 +2229,9 @@ impl SupervisorActor {
                     let teardown_start = Instant::now();
                     self.tools_awake.store(false, Ordering::Release);
                     self.tools_runtime.confirmation_hub().cancel_all();
+                    self.tools_runtime
+                        .awaiting_confirmation_flag()
+                        .store(false, Ordering::Release);
                     self.pending_confirm = None;
                     let _ = self
                         .audio_tx
@@ -1936,9 +2303,13 @@ impl SupervisorActor {
             return;
         }
         self.tools_config.shell_mode = policy.shell_mode;
-        if let Err(err) =
-            self.persist_user_config(&self.barge_in, &self.phrases, &self.tools_config)
-        {
+        if let Err(err) = self.persist_user_config(
+            self.backend,
+            &self.barge_in,
+            &self.phrases,
+            &self.tools_config,
+            &self.cascaded_config,
+        ) {
             tracing::warn!(
                 error = %err,
                 "failed to persist reset_yolo_on_sleep update to config.json"
@@ -1946,7 +2317,7 @@ impl SupervisorActor {
         }
         self.tools_runtime.update_policy(self.tools_config.clone());
         self.broadcast(&DaemonEvent::ToolsSettingsChanged {
-            tools: self.tools_config.to_ipc(),
+            tools: self.current_tools_settings(),
         });
     }
 
@@ -1957,12 +2328,24 @@ impl SupervisorActor {
                 let _ = self
                     .audio_tx
                     .send(AudioControl::SetAwakeAudioMode(AwakeAudioMode::Utterance));
+                let _ = self.audio_tx.send(AudioControl::SetThinkingBargeIn(false));
+                let _ = self.worker_tx.send(WorkerCmd::PrepareSession);
+            }
+            VoiceBackend::Cascaded => {
+                let _ = self.audio_tx.send(AudioControl::SetStreamSender(None));
+                let _ = self
+                    .audio_tx
+                    .send(AudioControl::SetAwakeAudioMode(AwakeAudioMode::Utterance));
+                let _ = self.audio_tx.send(AudioControl::SetThinkingBargeIn(
+                    self.cascaded_config.allow_thinking_barge_in,
+                ));
                 let _ = self.worker_tx.send(WorkerCmd::PrepareSession);
             }
             VoiceBackend::XaiS2s => {
                 self.s2s_session_seq = self.s2s_session_seq.wrapping_add(1);
                 let session_id = self.s2s_session_seq;
                 let (stream_tx, stream_rx) = mpsc::sync_channel(S2S_MIC_STREAM_CAP);
+                let _ = self.audio_tx.send(AudioControl::SetThinkingBargeIn(false));
                 let _ = self.audio_tx.send(AudioControl::SetAwakeAudioMode(
                     AwakeAudioMode::ContinuousStream,
                 ));
@@ -1992,10 +2375,14 @@ impl SupervisorActor {
 
     fn teardown_awake_backend_with_chime(&mut self, chime: Option<Earcon>) {
         self.tools_runtime.confirmation_hub().cancel_all();
+        self.tools_runtime
+            .awaiting_confirmation_flag()
+            .store(false, Ordering::Release);
         self.pending_confirm = None;
         let _ = self
             .audio_tx
             .send(AudioControl::SetAwaitingConfirmation(false));
+        let _ = self.audio_tx.send(AudioControl::SetThinkingBargeIn(false));
 
         self.active_cancel.cancel_current();
         self.turn_seq = self.turn_seq.wrapping_add(1);
@@ -2210,8 +2597,10 @@ impl SupervisorActor {
             soul_dir: Some(self.soul_dir.path().display().to_string()),
             barge_in: Some(self.current_barge_in_settings()),
             phrases: Some(self.current_phrases_settings()),
-            tools: Some(self.tools_config.to_ipc()),
+            tools: Some(self.current_tools_settings()),
             pending_confirm: self.pending_confirm.clone(),
+            cascaded_settings: Some(self.cascaded_config.to_ipc()),
+            provider_keys: Some(self.key_store.all_status_dtos()),
         }
     }
 }
