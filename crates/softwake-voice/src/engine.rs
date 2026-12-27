@@ -7,8 +7,10 @@
 //! cleanly without stalling, while preserving instant cancellation, bounded
 //! backpressure, and strictly balanced tool-call history invariants.
 
+use std::any::Any;
 use std::collections::VecDeque;
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -366,6 +368,59 @@ impl SentencePipeline {
     }
 }
 
+/// RAII unwind guard ensuring any panic on either producer or consumer side
+/// immediately aborts the pipeline and unblocks the opposite side instead of
+/// deadlocking in `push_sentence`, `pop_work`, or `thread::scope` join.
+struct PipelineAbortGuard<'a> {
+    pipeline: &'a SentencePipeline,
+    cancel: &'a CancelToken,
+    armed: bool,
+}
+
+impl<'a> PipelineAbortGuard<'a> {
+    const fn new(pipeline: &'a SentencePipeline, cancel: &'a CancelToken) -> Self {
+        Self {
+            pipeline,
+            cancel,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PipelineAbortGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.pipeline.abort(self.cancel);
+        }
+    }
+}
+
+fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_owned()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+fn interrupted_spoken_prefix(
+    step_spoken_sentences: &[String],
+    turn_spoken_sentences: &[String],
+) -> String {
+    let step_prefix = step_spoken_sentences.join(" ");
+    if step_prefix.trim().is_empty() {
+        turn_spoken_sentences.join(" ")
+    } else {
+        step_prefix
+    }
+}
+
 enum StepRunOutcome {
     Completed { output: LlmStepOutput },
     Cancelled,
@@ -397,36 +452,51 @@ fn run_streaming_step<L: LlmBackend + Send, T: TtsEngine>(
 
     let llm_result = thread::scope(|scope| {
         let llm_handle = scope.spawn(|| -> Result<LlmStepOutput, VoiceError> {
+            let mut producer_guard = PipelineAbortGuard::new(&pipeline, cancel);
             let mut chunker = SentenceChunker::new(chunker_cfg);
             let mut producer_aborted = false;
 
-            let mut handle_delta = |delta: &str| {
-                if producer_aborted || cancel.is_cancelled() {
-                    producer_aborted = true;
-                    return;
-                }
-                if !pipeline.push_delta(delta.to_owned()) {
-                    producer_aborted = true;
-                    cancel.cancel();
-                    return;
-                }
-                for sentence in chunker.push_delta(delta) {
-                    if !pipeline.push_sentence(sentence, cancel) {
+            let step_outcome = catch_unwind(AssertUnwindSafe(|| {
+                let mut handle_delta = |delta: &str| {
+                    if producer_aborted || cancel.is_cancelled() {
+                        producer_aborted = true;
+                        return;
+                    }
+                    if !pipeline.push_delta(delta.to_owned()) {
                         producer_aborted = true;
                         cancel.cancel();
                         return;
                     }
-                }
-            };
+                    for sentence in chunker.push_delta(delta) {
+                        if !pipeline.push_sentence(sentence, cancel) {
+                            producer_aborted = true;
+                            cancel.cancel();
+                            return;
+                        }
+                    }
+                };
 
-            let step_res = if use_tools_api {
-                llm.stream_chat_with_tools(messages, tools, cancel, &mut handle_delta)
-            } else {
-                llm.stream_chat(messages, cancel, &mut handle_delta)
-                    .map(|content| LlmStepOutput {
-                        content,
-                        tool_calls: Vec::new(),
-                    })
+                if use_tools_api {
+                    llm.stream_chat_with_tools(messages, tools, cancel, &mut handle_delta)
+                } else {
+                    llm.stream_chat(messages, cancel, &mut handle_delta)
+                        .map(|content| LlmStepOutput {
+                            content,
+                            tool_calls: Vec::new(),
+                        })
+                }
+            }));
+
+            let step_res = match step_outcome {
+                Ok(res) => res,
+                Err(payload) => {
+                    let msg = panic_payload_message(payload.as_ref());
+                    pipeline.abort(cancel);
+                    producer_guard.disarm();
+                    return Err(VoiceError::Llm(format!(
+                        "pipelined LLM streaming worker panicked: {msg}"
+                    )));
+                }
             };
 
             match step_res {
@@ -437,6 +507,7 @@ fn run_streaming_step<L: LlmBackend + Send, T: TtsEngine>(
                         }
                     }
                     pipeline.close_producer();
+                    producer_guard.disarm();
                     Ok(output)
                 }
                 Err(err) => {
@@ -445,11 +516,13 @@ fn run_streaming_step<L: LlmBackend + Send, T: TtsEngine>(
                     } else {
                         pipeline.abort(cancel);
                     }
+                    producer_guard.disarm();
                     Err(err)
                 }
             }
         });
 
+        let mut consumer_guard = PipelineAbortGuard::new(&pipeline, cancel);
         loop {
             match pipeline.pop_work(cancel, || audio_out.current_generation() == generation) {
                 PopOutcome::Cancelled => {
@@ -478,42 +551,51 @@ fn run_streaming_step<L: LlmBackend + Send, T: TtsEngine>(
 
                     if let Some(sentence) = sentence {
                         let mut sentence_started_audio = false;
-                        let synth = tts.synthesize_16khz(&sentence, cancel, &mut |pcm_chunk| {
-                            // Surface any freshly streamed LLM deltas promptly between TTS chunks.
-                            for live_delta in pipeline.drain_deltas() {
+                        let synth_outcome = catch_unwind(AssertUnwindSafe(|| {
+                            tts.synthesize_16khz(&sentence, cancel, &mut |pcm_chunk| {
+                                // Surface any freshly streamed LLM deltas promptly between TTS chunks.
+                                for live_delta in pipeline.drain_deltas() {
+                                    cancel.check()?;
+                                    if audio_out.current_generation() != generation {
+                                        return Err(VoiceError::Cancelled);
+                                    }
+                                    on_event(TurnEvent::AssistantDelta(live_delta));
+                                }
                                 cancel.check()?;
                                 if audio_out.current_generation() != generation {
                                     return Err(VoiceError::Cancelled);
                                 }
-                                on_event(TurnEvent::AssistantDelta(live_delta));
-                            }
-                            cancel.check()?;
-                            if audio_out.current_generation() != generation {
-                                return Err(VoiceError::Cancelled);
-                            }
-                            if !pcm_chunk.is_empty() {
-                                if !*speaking_started {
-                                    *speaking_started = true;
-                                    on_event(TurnEvent::SpeakingStarted);
+                                if !pcm_chunk.is_empty() {
+                                    if !*speaking_started {
+                                        *speaking_started = true;
+                                        on_event(TurnEvent::SpeakingStarted);
+                                    }
+                                    audio_out.push_pcm_16khz(pcm_chunk, generation)?;
+                                    if !sentence_started_audio {
+                                        sentence_started_audio = true;
+                                        step_spoken_sentences.push(sentence.clone());
+                                    }
                                 }
-                                audio_out.push_pcm_16khz(pcm_chunk, generation)?;
-                                if !sentence_started_audio {
-                                    sentence_started_audio = true;
-                                    step_spoken_sentences.push(sentence.clone());
-                                }
-                            }
-                            Ok(())
-                        });
+                                Ok(())
+                            })
+                        }));
 
-                        match synth {
-                            Ok(()) => {}
-                            Err(VoiceError::Cancelled) => {
+                        match synth_outcome {
+                            Ok(Ok(())) => {}
+                            Ok(Err(VoiceError::Cancelled)) => {
                                 consumer_cancelled = true;
                                 pipeline.abort(cancel);
                                 break;
                             }
-                            Err(err) => {
+                            Ok(Err(err)) => {
                                 tts_error = Some(err);
+                                pipeline.abort(cancel);
+                                break;
+                            }
+                            Err(payload) => {
+                                let msg = panic_payload_message(payload.as_ref());
+                                tts_error =
+                                    Some(VoiceError::Tts(format!("TTS synthesis panicked: {msg}")));
                                 pipeline.abort(cancel);
                                 break;
                             }
@@ -522,6 +604,7 @@ fn run_streaming_step<L: LlmBackend + Send, T: TtsEngine>(
                 }
             }
         }
+        consumer_guard.disarm();
 
         llm_handle.join().map_err(|_| {
             VoiceError::Llm("pipelined LLM streaming worker thread panicked".to_owned())
@@ -592,6 +675,7 @@ where
         let generation = audio_out.current_generation();
         let mut speaking_started = false;
         let mut step_spoken_sentences: Vec<String> = Vec::new();
+        let mut turn_spoken_sentences: Vec<String> = Vec::new();
         let mut completed_tool_steps: Vec<ChatMessage> = Vec::new();
         let tool_defs: Vec<ToolDefinition> = self
             .tool_dispatcher
@@ -618,7 +702,8 @@ where
             )?
             else {
                 if speaking_started {
-                    let prefix = step_spoken_sentences.join(" ");
+                    let prefix =
+                        interrupted_spoken_prefix(&step_spoken_sentences, &turn_spoken_sentences);
                     self.record_interrupted_turn(transcript, completed_tool_steps, &prefix);
                 }
                 on_event(TurnEvent::TurnCancelled);
@@ -656,7 +741,8 @@ where
             )?
             else {
                 if speaking_started {
-                    let prefix = step_spoken_sentences.join(" ");
+                    let prefix =
+                        interrupted_spoken_prefix(&step_spoken_sentences, &turn_spoken_sentences);
                     self.record_interrupted_turn(transcript, completed_tool_steps, &prefix);
                 }
                 on_event(TurnEvent::TurnCancelled);
@@ -686,7 +772,10 @@ where
             for call in output.tool_calls {
                 if cancel.is_cancelled() || audio_out.current_generation() != generation {
                     if speaking_started {
-                        let prefix = step_spoken_sentences.join(" ");
+                        let prefix = interrupted_spoken_prefix(
+                            &step_spoken_sentences,
+                            &turn_spoken_sentences,
+                        );
                         self.record_interrupted_turn(transcript, completed_tool_steps, &prefix);
                     }
                     on_event(TurnEvent::TurnCancelled);
@@ -710,7 +799,10 @@ where
 
                 if cancel.is_cancelled() || audio_out.current_generation() != generation {
                     if speaking_started {
-                        let prefix = step_spoken_sentences.join(" ");
+                        let prefix = interrupted_spoken_prefix(
+                            &step_spoken_sentences,
+                            &turn_spoken_sentences,
+                        );
                         self.record_interrupted_turn(transcript, completed_tool_steps, &prefix);
                     }
                     on_event(TurnEvent::TurnCancelled);
@@ -731,7 +823,7 @@ where
 
             // Every tool call in this step received a matching tool_result -> strictly balanced!
             completed_tool_steps.extend(pending_step_messages);
-            step_spoken_sentences.clear();
+            turn_spoken_sentences.append(&mut step_spoken_sentences);
 
             if step + 1 == max_steps {
                 let StepRunOutcome::Completed {
@@ -753,7 +845,10 @@ where
                 )?
                 else {
                     if speaking_started {
-                        let prefix = step_spoken_sentences.join(" ");
+                        let prefix = interrupted_spoken_prefix(
+                            &step_spoken_sentences,
+                            &turn_spoken_sentences,
+                        );
                         self.record_interrupted_turn(transcript, completed_tool_steps, &prefix);
                     }
                     on_event(TurnEvent::TurnCancelled);
@@ -773,7 +868,7 @@ where
         }
 
         if speaking_started {
-            let prefix = step_spoken_sentences.join(" ");
+            let prefix = interrupted_spoken_prefix(&step_spoken_sentences, &turn_spoken_sentences);
             self.record_interrupted_turn(transcript, completed_tool_steps, &prefix);
         }
         on_event(TurnEvent::TurnCancelled);
@@ -1687,5 +1782,233 @@ mod tests {
         assert_eq!(hist[1].content, "Let me check both for you. [interrupted]");
         assert!(hist[1].tool_calls.is_none());
         assert!(!hist.iter().any(|m| m.role == ChatRole::Tool));
+    }
+
+    #[test]
+    fn llm_panic_inside_stream_chat_aborts_pipeline_without_deadlock() {
+        use std::time::{Duration, Instant};
+
+        use crate::llm::{ChatMessage, LlmBackend};
+        use crate::traits::VoiceError;
+
+        struct PanickingLlm;
+
+        impl LlmBackend for PanickingLlm {
+            fn stream_chat(
+                &mut self,
+                _messages: &[ChatMessage],
+                _cancel: &CancelToken,
+                _on_delta: &mut dyn FnMut(&str),
+            ) -> Result<String, VoiceError> {
+                panic!("simulated LLM panic mid-turn");
+            }
+        }
+
+        let mut engine = LocalConversationEngine::new(
+            MockStt::with_fixed("Trigger LLM panic"),
+            PanickingLlm,
+            MockTts::new(1, 160),
+        );
+        let cancel = CancelToken::new();
+        let mut sink = MockAudioSink::new();
+
+        let started = Instant::now();
+        let err = engine
+            .run_turn(&[0.1; 800], "sys", &cancel, &mut sink, &mut |_| {})
+            .expect_err("LLM panic must surface as Err without deadlocking");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "LLM panic recovery took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(err, VoiceError::Llm(ref msg) if msg.contains("simulated LLM panic mid-turn")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(engine.history(), []);
+    }
+
+    #[test]
+    fn tts_panic_while_bounded_queue_is_full_aborts_pipeline_without_deadlock() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        use crate::llm::{ChatMessage, LlmBackend};
+        use crate::traits::VoiceError;
+        use crate::tts::TtsEngine;
+
+        struct FloodingLlm {
+            emitted: Arc<AtomicUsize>,
+        }
+
+        impl LlmBackend for FloodingLlm {
+            fn stream_chat(
+                &mut self,
+                _messages: &[ChatMessage],
+                cancel: &CancelToken,
+                on_delta: &mut dyn FnMut(&str),
+            ) -> Result<String, VoiceError> {
+                let mut full = String::new();
+                for i in 0..12 {
+                    cancel.check()?;
+                    let sentence = format!("Queued sentence number {i}. ");
+                    full.push_str(&sentence);
+                    on_delta(&sentence);
+                    self.emitted.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(full)
+            }
+        }
+
+        struct PanickingTts {
+            emitted: Arc<AtomicUsize>,
+        }
+
+        impl TtsEngine for PanickingTts {
+            fn synthesize_16khz(
+                &mut self,
+                _text: &str,
+                _cancel: &CancelToken,
+                _on_chunk: &mut dyn FnMut(&[f32]) -> Result<(), VoiceError>,
+            ) -> Result<(), VoiceError> {
+                // Wait until the producer has filled the bounded queue (capacity = 2)
+                // and is blocked in `push_sentence`.
+                let deadline = Instant::now() + Duration::from_secs(1);
+                while self.emitted.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                panic!("simulated TTS panic on full queue");
+            }
+        }
+
+        let emitted = Arc::new(AtomicUsize::new(0));
+        let cfg = ConversationEngineConfig {
+            tts_queue_capacity: 2,
+            ..ConversationEngineConfig::default()
+        };
+        let mut engine = LocalConversationEngine::with_config(
+            MockStt::with_fixed("Trigger TTS panic"),
+            FloodingLlm {
+                emitted: Arc::clone(&emitted),
+            },
+            PanickingTts {
+                emitted: Arc::clone(&emitted),
+            },
+            cfg,
+        );
+        let cancel = CancelToken::new();
+        let mut sink = MockAudioSink::new();
+
+        let started = Instant::now();
+        let err = engine
+            .run_turn(&[0.1; 800], "sys", &cancel, &mut sink, &mut |_| {})
+            .expect_err("TTS panic must surface as Err without deadlocking");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "TTS panic recovery took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(err, VoiceError::Tts(ref msg) if msg.contains("simulated TTS panic on full queue")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(engine.history(), []);
+    }
+
+    #[test]
+    fn interrupted_history_preserves_step0_spoken_preamble_when_step1_cancels_before_speech() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use crate::llm::{ChatMessage, LlmBackend, LlmStepOutput};
+        use crate::traits::VoiceError;
+
+        struct TwoStepCancelLlm {
+            step: AtomicUsize,
+            cancel_to_trigger: CancelToken,
+        }
+
+        impl LlmBackend for TwoStepCancelLlm {
+            fn stream_chat(
+                &mut self,
+                _messages: &[ChatMessage],
+                _cancel: &CancelToken,
+                _on_delta: &mut dyn FnMut(&str),
+            ) -> Result<String, VoiceError> {
+                unreachable!("tool-enabled turn uses stream_chat_with_tools");
+            }
+
+            fn stream_chat_with_tools(
+                &mut self,
+                _messages: &[ChatMessage],
+                _tools: &[ToolDefinition],
+                cancel: &CancelToken,
+                on_delta: &mut dyn FnMut(&str),
+            ) -> Result<LlmStepOutput, VoiceError> {
+                let idx = self.step.fetch_add(1, Ordering::SeqCst);
+                if idx == 0 {
+                    on_delta("Preamble spoken aloud. ");
+                    Ok(LlmStepOutput {
+                        content: "Preamble spoken aloud. ".to_owned(),
+                        tool_calls: vec![ToolCall {
+                            id: "call_step0".to_owned(),
+                            name: "orca_status".to_owned(),
+                            arguments: "{}".to_owned(),
+                        }],
+                    })
+                } else {
+                    // Step 1 blocks without speaking any new text until cancel fires.
+                    let trigger = self.cancel_to_trigger.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(25));
+                        trigger.cancel();
+                    });
+                    while !cancel.is_cancelled() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(VoiceError::Cancelled)
+                }
+            }
+        }
+
+        let cancel = CancelToken::new();
+        let stt = MockStt::with_fixed("Check status with preamble");
+        let llm = TwoStepCancelLlm {
+            step: AtomicUsize::new(0),
+            cancel_to_trigger: cancel.clone(),
+        };
+        let tts = MockTts::new(2, 160);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let dispatcher = MockToolDispatcher {
+            defs: sample_tool_defs(),
+            calls: Arc::clone(&calls),
+            cancel_after_first: false,
+        };
+        let cfg = ConversationEngineConfig {
+            record_interrupted_turns: true,
+            ..ConversationEngineConfig::default()
+        };
+        let mut engine = LocalConversationEngine::with_config(stt, llm, tts, cfg)
+            .with_tool_dispatcher(Box::new(dispatcher));
+
+        let mut sink = MockAudioSink::new();
+        let outcome = engine
+            .run_turn(&[0.1; 800], "sys", &cancel, &mut sink, &mut |_| {})
+            .expect("step 1 cancel returns Ok(Cancelled)");
+        assert_eq!(outcome, TurnOutcome::Cancelled);
+
+        // History must preserve balanced Step 0 tool call/result AND end with
+        // Assistant("Preamble spoken aloud. [interrupted]"), NEVER bare "[interrupted]".
+        let hist = engine.history();
+        assert_eq!(hist.len(), 4, "{hist:?}");
+        assert_eq!(hist[0].role, ChatRole::User);
+        assert_eq!(hist[0].content, "Check status with preamble");
+        assert_eq!(hist[1].role, ChatRole::Assistant);
+        assert_eq!(hist[1].tool_calls.as_ref().map(Vec::len), Some(1));
+        assert_eq!(hist[2].role, ChatRole::Tool);
+        assert_eq!(hist[2].tool_call_id.as_deref(), Some("call_step0"));
+        assert_eq!(hist[3].role, ChatRole::Assistant);
+        assert_eq!(hist[3].content, "Preamble spoken aloud. [interrupted]");
+        assert!(hist[3].tool_calls.is_none());
     }
 }

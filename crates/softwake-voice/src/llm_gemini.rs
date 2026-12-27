@@ -343,6 +343,8 @@ fn parse_gemini_sse_stream_with_timeout<R: BufRead>(
     let mut tool_calls = Vec::new();
     let mut call_idx = 0usize;
     let mut last_activity = Instant::now();
+    let mut turn_thought_signature: Option<String> = None;
+    let mut any_call_has_direct_signature = false;
 
     loop {
         cancel.check()?;
@@ -397,6 +399,17 @@ fn parse_gemini_sse_stream_with_timeout<R: BufRead>(
 
         if let Some(parts) = parts {
             for part in parts {
+                // Capture `thoughtSignature` regardless of whether Gemini attaches it to a
+                // `thought` part, a `functionCall` part, or a trailing empty `text` part.
+                let part_thought_signature = part
+                    .get("thoughtSignature")
+                    .and_then(Value::as_str)
+                    .filter(|sig| !sig.is_empty())
+                    .map(str::to_owned);
+                if let Some(sig) = &part_thought_signature {
+                    turn_thought_signature = Some(sig.clone());
+                }
+
                 // CRITICAL: Never emit Gemini thinking/reasoning text to speech!
                 if part.get("thought").and_then(Value::as_bool) == Some(true) {
                     continue;
@@ -435,16 +448,15 @@ fn parse_gemini_sse_stream_with_timeout<R: BufRead>(
                         .unwrap_or_else(|| format!("gemini_call_{turn_num}_{call_idx}"));
                     call_idx += 1;
 
-                    let thought_signature = part
-                        .get("thoughtSignature")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    if provider_id.is_some() || thought_signature.is_some() {
+                    if part_thought_signature.is_some() {
+                        any_call_has_direct_signature = true;
+                    }
+                    if provider_id.is_some() || part_thought_signature.is_some() {
                         call_meta.insert(
                             call_id.clone(),
                             GeminiCallMeta {
                                 provider_id,
-                                thought_signature,
+                                thought_signature: part_thought_signature,
                             },
                         );
                     }
@@ -456,6 +468,16 @@ fn parse_gemini_sse_stream_with_timeout<R: BufRead>(
                     });
                 }
             }
+        }
+    }
+
+    // If Gemini emitted `thoughtSignature` on a `thought` part or trailing empty `text`
+    // part rather than directly on a `functionCall` part, preserve it on the first tool
+    // call of the turn for follow-up tool replay.
+    if !any_call_has_direct_signature {
+        if let (Some(sig), Some(first_call)) = (turn_thought_signature, tool_calls.first()) {
+            let entry = call_meta.entry(first_call.id.clone()).or_default();
+            entry.thought_signature = Some(sig);
         }
     }
 
@@ -549,8 +571,8 @@ impl LlmBackend for GeminiLlmClient {
 
         let stream = post_sse_cancellable(
             &url,
-            headers,
-            body,
+            &headers,
+            &body,
             &secrets,
             self.config.connect_timeout,
             self.config.read_timeout,
@@ -970,6 +992,100 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(500),
             "cancel took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn gemini_preserves_thought_signature_from_thought_part_and_trailing_empty_text_part() {
+        // Case 1: thoughtSignature emitted on a `thought: true` part before `functionCall`
+        let sse_on_thought = concat!(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"Secret plan\",\"thoughtSignature\":\"sig_from_thought\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"orca_status\",\"args\":{}}}]}}]}\n\n"
+        );
+        let cancel = CancelToken::new();
+        let mut meta1 = HashMap::new();
+        let mut deltas1 = Vec::new();
+        let out1 = parse_gemini_sse_stream_with_timeout(
+            sse_on_thought.as_bytes(),
+            1,
+            &mut meta1,
+            &cancel,
+            Duration::from_secs(5),
+            &[],
+            &mut |d| deltas1.push(d.to_owned()),
+        )
+        .expect("parse thought-part signature");
+
+        assert!(deltas1.is_empty(), "thought text must never be emitted");
+        assert!(out1.content.is_empty());
+        assert_eq!(out1.tool_calls.len(), 1);
+        assert_eq!(
+            meta1
+                .get(&out1.tool_calls[0].id)
+                .and_then(|m| m.thought_signature.as_deref()),
+            Some("sig_from_thought")
+        );
+
+        // Case 2: thoughtSignature emitted on a trailing empty `text` part after `functionCall`
+        // (full roundtrip verifying follow-up tool request replays `thoughtSignature`).
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = thread::spawn(move || {
+            for turn in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let req = read_http_request(&mut stream);
+                captured_srv.lock().expect("lock").push(req);
+
+                let body = if turn == 0 {
+                    concat!(
+                        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"Let me check.\"}]}}]}\n\n",
+                        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"orca_status\",\"args\":{}}}]}}]}\n\n",
+                        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"sig_trailing_empty_text\"}]}}]}\n\n"
+                    )
+                } else {
+                    "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Done.\"}]}}]}\n\n"
+                };
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(http.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let cfg = GeminiLlmConfig::for_base(format!("http://{addr}"), "gemini-4-neon")
+            .with_api_key("AIza-test-sig");
+        let mut client = GeminiLlmClient::new(cfg);
+
+        let step1 = client
+            .stream_chat_with_tools(&[ChatMessage::user("status")], &[], &cancel, &mut |_| {})
+            .expect("step 1");
+        assert_eq!(step1.tool_calls.len(), 1);
+        assert!(step1.content.is_empty());
+
+        let call = &step1.tool_calls[0];
+        let history = vec![
+            ChatMessage::user("status"),
+            ChatMessage::assistant_tool_calls("", &step1.tool_calls),
+            ChatMessage::tool_result(&call.id, &call.name, "healthy"),
+        ];
+        let step2 = client
+            .stream_chat_with_tools(&history, &[], &cancel, &mut |_| {})
+            .expect("step 2");
+        server.join().expect("server");
+        assert_eq!(step2.content, "Done.");
+
+        let reqs = captured.lock().expect("lock");
+        let (_, body1) = reqs[1].split_once("\r\n\r\n").unwrap_or(("", ""));
+        let parsed1: Value = serde_json::from_str(body1).expect("step 2 json");
+        assert_eq!(
+            parsed1["contents"][1]["parts"][0]["thoughtSignature"],
+            "sig_trailing_empty_text"
         );
     }
 }

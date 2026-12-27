@@ -1,19 +1,28 @@
-//! Shared HTTP/SSE transport hardening and cancel-polling helpers for LLM clients.
+//! Shared HTTP/1.1 + SSE transport hardening and cancel-polling helpers for LLM clients.
 //!
 //! Provides:
-//! - `.redirects(0)` plus defensive `3xx` status rejection so API keys and Bearer
-//!   tokens are never leaked to redirect targets.
-//! - Sub-second cancellation responsiveness (`<= 250 ms`) without `tokio`, using
-//!   short poll intervals while tracking an overall idle/response deadline so
-//!   slow-but-alive streams do not time out prematurely.
+//! - Safe `std::net::TcpStream` + optional `rustls`/`webpki-roots` HTTP/1.1 streaming
+//!   transport with zero `tokio` and zero `unsafe`.
+//! - Defensive `3xx` status rejection without ever following redirects so API keys and
+//!   Bearer tokens are never leaked to redirect targets.
+//! - Sub-second cancellation responsiveness (`< 500 ms`) during BOTH slow response-header
+//!   wait AND SSE body streaming: the worker holds a shared `TcpStream` handle for immediate
+//!   `shutdown(Shutdown::Both)` on cancel plus `50 ms` socket read-timeout polling bounded by
+//!   the full `read_timeout` deadline so slow cloud LLM TTFT (`> 200 ms`, up to `read_timeout`)
+//!   succeeds cleanly while cancelled workers terminate immediately instead of leaking threads.
 //! - Explicit `#[cfg(not(feature = "https"))]` guard with an actionable error.
 //! - Secret redaction helpers for `Debug` formatting and HTTP/transport errors.
 
-use std::io::{self, BufRead, ErrorKind, Read};
-use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::thread;
+use std::fmt::Write as _;
+use std::io::{self, BufRead, ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use url::Url;
 
 use crate::traits::{CancelToken, VoiceError};
 
@@ -24,11 +33,53 @@ pub type BearerResolver = Arc<dyn Fn() -> Result<Option<String>, VoiceError> + S
 /// [`CancelToken`] cancellation aborts in well under `250 ms`.
 pub(crate) const SSE_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Socket `SO_RCVTIMEO` poll slice so blocked socket reads re-check cancellation
+/// promptly even before/without `shutdown(Shutdown::Both)`, while preserving full
+/// multi-second cloud TTFT up to `read_timeout`.
+const SOCKET_READ_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 /// Default socket write timeout for outbound LLM HTTP requests.
 pub(crate) const DEFAULT_LLM_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Maximum error response snippet length included in [`VoiceError::Llm`].
 const MAX_ERROR_SNIPPET_CHARS: usize = 256;
+
+/// Maximum raw HTTP response header block size (`64 KiB`).
+const MAX_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
+
+/// Maximum error response body bytes read for diagnostics (`4 KiB`).
+const MAX_ERROR_BODY_BYTES: usize = 4096;
+
+/// Maximum time spent reading an error response body snippet.
+const MAX_ERROR_BODY_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum single chunk-size header line length in chunked transfer encoding.
+const MAX_CHUNK_LINE_BYTES: usize = 4096;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WORKER_EXIT_HOOK: std::cell::RefCell<Option<mpsc::Sender<()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn take_test_worker_exit_hook() -> Option<mpsc::Sender<()>> {
+    TEST_WORKER_EXIT_HOOK.with(|cell| cell.borrow_mut().take())
+}
+
+struct WorkerExitGuard {
+    #[cfg(test)]
+    exit_tx: Option<mpsc::Sender<()>>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        if let Some(tx) = self.exit_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
 
 /// Guard `https://` requests when compiled without the `https` crate feature.
 #[allow(clippy::unnecessary_wraps)]
@@ -161,14 +212,789 @@ fn sanitize_http_error(url: &str, status: u16, body_snippet: &str, secrets: &[&s
     ))
 }
 
-/// Streaming [`Read`] adapter backed by a background `ureq` reader thread that
-/// yields `ErrorKind::TimedOut` every [`SSE_CANCEL_POLL_INTERVAL`] when idle so
-/// callers can poll [`CancelToken`] and enforce an overall idle deadline without `tokio`.
+#[derive(Default)]
+struct SharedSocket {
+    stream: Option<TcpStream>,
+    closed: bool,
+}
+
+fn register_socket(slot: &Arc<Mutex<SharedSocket>>, stream: TcpStream) -> bool {
+    let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.closed {
+        return false;
+    }
+    guard.stream = Some(stream);
+    true
+}
+
+fn shutdown_socket(slot: &Arc<Mutex<SharedSocket>>) -> bool {
+    let stream = {
+        let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.closed = true;
+        guard.stream.take()
+    };
+    if let Some(sock) = stream {
+        let _ = sock.shutdown(Shutdown::Both);
+        true
+    } else {
+        false
+    }
+}
+
+fn is_retryable_io(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
+    )
+}
+
+fn is_aborted(cancel: &CancelToken, aborted: &AtomicBool) -> bool {
+    cancel.is_cancelled() || aborted.load(Ordering::Acquire)
+}
+
+#[cfg(feature = "https")]
+fn tls_client_config() -> &'static Arc<rustls::ClientConfig> {
+    static TLS_CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    TLS_CONFIG.get_or_init(|| {
+        let root_store =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("rustls ring crypto provider supports safe TLS versions")
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+        // Force HTTP/1.1 negotiation since this transport speaks HTTP/1.1 framing.
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Arc::new(cfg)
+    })
+}
+
+enum HttpTransport {
+    Plain(TcpStream),
+    #[cfg(feature = "https")]
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl Read for HttpTransport {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.read(buf),
+            #[cfg(feature = "https")]
+            Self::Tls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for HttpTransport {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.write(buf),
+            #[cfg(feature = "https")]
+            Self::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.flush(),
+            #[cfg(feature = "https")]
+            Self::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyFraming {
+    Chunked,
+    ContentLength(u64),
+    Eof,
+}
+
+struct ParsedHeaders {
+    status: u16,
+    framing: BodyFraming,
+}
+
+struct PrefixedTransport<'a> {
+    prefix: Vec<u8>,
+    offset: usize,
+    inner: &'a mut HttpTransport,
+}
+
+impl<'a> PrefixedTransport<'a> {
+    fn new(prefix: Vec<u8>, inner: &'a mut HttpTransport) -> Self {
+        Self {
+            prefix,
+            offset: 0,
+            inner,
+        }
+    }
+
+    fn read_cancellable(
+        &mut self,
+        out: &mut [u8],
+        cancel: &CancelToken,
+        aborted: &AtomicBool,
+        idle_timeout: Duration,
+    ) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.offset < self.prefix.len() {
+            let available = &self.prefix[self.offset..];
+            let count = available.len().min(out.len());
+            out[..count].copy_from_slice(&available[..count]);
+            self.offset += count;
+            if self.offset >= self.prefix.len() {
+                self.prefix.clear();
+                self.offset = 0;
+            }
+            return Ok(count);
+        }
+
+        let mut last_activity = Instant::now();
+        loop {
+            if is_aborted(cancel, aborted) {
+                return Err(io::Error::new(ErrorKind::Interrupted, "request cancelled"));
+            }
+            match self.inner.read(out) {
+                Ok(n) => return Ok(n),
+                Err(err) if is_retryable_io(&err) => {
+                    if is_aborted(cancel, aborted) {
+                        return Err(io::Error::new(ErrorKind::Interrupted, "request cancelled"));
+                    }
+                    if last_activity.elapsed() >= idle_timeout {
+                        return Err(io::Error::new(
+                            ErrorKind::TimedOut,
+                            "HTTP body read idle timeout",
+                        ));
+                    }
+                }
+                Err(err) => {
+                    if is_aborted(cancel, aborted) {
+                        return Err(io::Error::new(ErrorKind::Interrupted, "request cancelled"));
+                    }
+                    let _ = &mut last_activity;
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    fn read_line_crlf(
+        &mut self,
+        cancel: &CancelToken,
+        aborted: &AtomicBool,
+        idle_timeout: Duration,
+    ) -> io::Result<Option<String>> {
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            let n = self.read_cancellable(&mut byte, cancel, aborted, idle_timeout)?;
+            if n == 0 {
+                if line.is_empty() {
+                    return Ok(None);
+                }
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "unexpected EOF while reading chunked HTTP header line",
+                ));
+            }
+            line.push(byte[0]);
+            if line.len() > MAX_CHUNK_LINE_BYTES {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "HTTP chunked header line exceeded size limit",
+                ));
+            }
+            if byte[0] == b'\n' {
+                if line.ends_with(b"\r\n") {
+                    line.truncate(line.len() - 2);
+                } else {
+                    line.pop();
+                }
+                return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+            }
+        }
+    }
+}
+
+fn write_all_cancellable<W: Write>(
+    writer: &mut W,
+    mut data: &[u8],
+    cancel: &CancelToken,
+    aborted: &AtomicBool,
+    deadline: Instant,
+) -> io::Result<()> {
+    while !data.is_empty() {
+        if is_aborted(cancel, aborted) {
+            return Err(io::Error::new(ErrorKind::Interrupted, "request cancelled"));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "timed out writing HTTP request",
+            ));
+        }
+        match writer.write(data) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::WriteZero,
+                    "failed to write HTTP request bytes",
+                ));
+            }
+            Ok(n) => data = &data[n..],
+            Err(err) if is_retryable_io(&err) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    loop {
+        if is_aborted(cancel, aborted) {
+            return Err(io::Error::new(ErrorKind::Interrupted, "request cancelled"));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "timed out flushing HTTP request",
+            ));
+        }
+        match writer.flush() {
+            Ok(()) => return Ok(()),
+            Err(err) if is_retryable_io(&err) => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn parse_response_headers(raw: &[u8]) -> Result<ParsedHeaders, String> {
+    let text = std::str::from_utf8(raw).map_err(|_| "invalid UTF-8 in HTTP response headers")?;
+    let mut lines = text.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "empty HTTP response status line".to_owned())?;
+
+    let mut parts = status_line.split_whitespace();
+    let version = parts
+        .next()
+        .ok_or_else(|| format!("malformed HTTP status line: {status_line}"))?;
+    if !version.starts_with("HTTP/1.") {
+        return Err(format!("unsupported HTTP response version: {version}"));
+    }
+    let status_str = parts
+        .next()
+        .ok_or_else(|| format!("missing HTTP status code in: {status_line}"))?;
+    let status: u16 = status_str
+        .parse()
+        .map_err(|_| format!("invalid HTTP status code: {status_str}"))?;
+
+    let mut is_chunked = false;
+    let mut content_length: Option<u64> = None;
+
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            let trimmed_name = name.trim();
+            let trimmed_val = value.trim();
+            if trimmed_name.eq_ignore_ascii_case("transfer-encoding") {
+                if trimmed_val
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+                {
+                    is_chunked = true;
+                }
+            } else if trimmed_name.eq_ignore_ascii_case("content-length")
+                && content_length.is_none()
+            {
+                if let Ok(len) = trimmed_val.parse::<u64>() {
+                    content_length = Some(len);
+                }
+            }
+        }
+    }
+
+    let framing = if is_chunked {
+        BodyFraming::Chunked
+    } else if let Some(len) = content_length {
+        BodyFraming::ContentLength(len)
+    } else {
+        BodyFraming::Eof
+    };
+
+    Ok(ParsedHeaders { status, framing })
+}
+
+fn read_response_headers_cancellable(
+    transport: &mut HttpTransport,
+    cancel: &CancelToken,
+    aborted: &AtomicBool,
+    deadline: Instant,
+) -> Result<(ParsedHeaders, Vec<u8>), io::Error> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut scratch = [0u8; 2048];
+
+    loop {
+        if let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let parsed = parse_response_headers(&buf[..header_end])
+                .map_err(|msg| io::Error::new(ErrorKind::InvalidData, msg))?;
+            let leftover = buf[header_end + 4..].to_vec();
+            // Skip interim 1xx informational responses (e.g. `100 Continue`).
+            if (100..200).contains(&parsed.status) {
+                buf = leftover;
+                continue;
+            }
+            return Ok((parsed, leftover));
+        }
+
+        if is_aborted(cancel, aborted) {
+            return Err(io::Error::new(ErrorKind::Interrupted, "request cancelled"));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "timed out waiting for HTTP response headers",
+            ));
+        }
+
+        match transport.read(&mut scratch) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "connection closed before HTTP response headers completed",
+                ));
+            }
+            Ok(n) => {
+                if buf.len().saturating_add(n) > MAX_RESPONSE_HEADER_BYTES {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "HTTP response headers exceeded 64 KiB limit",
+                    ));
+                }
+                buf.extend_from_slice(&scratch[..n]);
+            }
+            Err(err) if is_retryable_io(&err) => {
+                if is_aborted(cancel, aborted) {
+                    return Err(io::Error::new(ErrorKind::Interrupted, "request cancelled"));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn read_error_body_snippet(
+    reader: &mut PrefixedTransport<'_>,
+    framing: BodyFraming,
+    cancel: &CancelToken,
+    aborted: &AtomicBool,
+    read_timeout: Duration,
+) -> String {
+    let snippet_timeout = read_timeout.min(MAX_ERROR_BODY_READ_TIMEOUT);
+    let mut collected = Vec::new();
+    let mut scratch = [0u8; 1024];
+
+    match framing {
+        BodyFraming::Eof => {
+            while collected.len() < MAX_ERROR_BODY_BYTES {
+                let to_read = (MAX_ERROR_BODY_BYTES - collected.len()).min(scratch.len());
+                match reader.read_cancellable(
+                    &mut scratch[..to_read],
+                    cancel,
+                    aborted,
+                    snippet_timeout,
+                ) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => collected.extend_from_slice(&scratch[..n]),
+                }
+            }
+        }
+        BodyFraming::ContentLength(mut remaining) => {
+            while remaining > 0 && collected.len() < MAX_ERROR_BODY_BYTES {
+                let max_bytes = usize::try_from(remaining).unwrap_or(usize::MAX);
+                let to_read = (MAX_ERROR_BODY_BYTES - collected.len())
+                    .min(scratch.len())
+                    .min(max_bytes);
+                match reader.read_cancellable(
+                    &mut scratch[..to_read],
+                    cancel,
+                    aborted,
+                    snippet_timeout,
+                ) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        collected.extend_from_slice(&scratch[..n]);
+                        remaining = remaining.saturating_sub(n as u64);
+                    }
+                }
+            }
+        }
+        BodyFraming::Chunked => {
+            while collected.len() < MAX_ERROR_BODY_BYTES {
+                let Ok(Some(size_line)) = reader.read_line_crlf(cancel, aborted, snippet_timeout)
+                else {
+                    break;
+                };
+                let size_hex = size_line.split(';').next().unwrap_or("").trim();
+                let Ok(mut chunk_rem) = usize::from_str_radix(size_hex, 16) else {
+                    break;
+                };
+                if chunk_rem == 0 {
+                    break;
+                }
+                while chunk_rem > 0 && collected.len() < MAX_ERROR_BODY_BYTES {
+                    let to_read = (MAX_ERROR_BODY_BYTES - collected.len())
+                        .min(scratch.len())
+                        .min(chunk_rem);
+                    match reader.read_cancellable(
+                        &mut scratch[..to_read],
+                        cancel,
+                        aborted,
+                        snippet_timeout,
+                    ) {
+                        Ok(0) | Err(_) => {
+                            return String::from_utf8_lossy(&collected)
+                                .chars()
+                                .take(MAX_ERROR_SNIPPET_CHARS)
+                                .collect();
+                        }
+                        Ok(n) => {
+                            collected.extend_from_slice(&scratch[..n]);
+                            chunk_rem -= n;
+                        }
+                    }
+                }
+                if chunk_rem == 0 {
+                    let _ = reader.read_line_crlf(cancel, aborted, snippet_timeout);
+                }
+            }
+        }
+    }
+
+    String::from_utf8_lossy(&collected)
+        .chars()
+        .take(MAX_ERROR_SNIPPET_CHARS)
+        .collect()
+}
+
+fn send_body_item(
+    tx: &SyncSender<io::Result<Vec<u8>>>,
+    mut item: io::Result<Vec<u8>>,
+    cancel: &CancelToken,
+    aborted: &AtomicBool,
+) -> bool {
+    loop {
+        if is_aborted(cancel, aborted) {
+            return false;
+        }
+        match tx.try_send(item) {
+            Ok(()) => return true,
+            Err(TrySendError::Disconnected(_)) => return false,
+            Err(TrySendError::Full(returned)) => {
+                item = returned;
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn stream_http_body(
+    reader: &mut PrefixedTransport<'_>,
+    framing: BodyFraming,
+    body_tx: &SyncSender<io::Result<Vec<u8>>>,
+    cancel: &CancelToken,
+    aborted: &AtomicBool,
+    read_timeout: Duration,
+) {
+    let mut scratch = [0u8; 4096];
+
+    match framing {
+        BodyFraming::Eof => loop {
+            if is_aborted(cancel, aborted) {
+                return;
+            }
+            match reader.read_cancellable(&mut scratch, cancel, aborted, read_timeout) {
+                Ok(0) => return,
+                Ok(n) => {
+                    if !send_body_item(body_tx, Ok(scratch[..n].to_vec()), cancel, aborted) {
+                        return;
+                    }
+                }
+                Err(err) => {
+                    if !is_aborted(cancel, aborted) {
+                        let _ = send_body_item(body_tx, Err(err), cancel, aborted);
+                    }
+                    return;
+                }
+            }
+        },
+        BodyFraming::ContentLength(mut remaining) => {
+            while remaining > 0 {
+                if is_aborted(cancel, aborted) {
+                    return;
+                }
+                let max_bytes = usize::try_from(remaining).unwrap_or(usize::MAX);
+                let to_read = scratch.len().min(max_bytes);
+                match reader.read_cancellable(
+                    &mut scratch[..to_read],
+                    cancel,
+                    aborted,
+                    read_timeout,
+                ) {
+                    Ok(0) => {
+                        if !is_aborted(cancel, aborted) {
+                            let _ = send_body_item(
+                                body_tx,
+                                Err(io::Error::new(
+                                    ErrorKind::UnexpectedEof,
+                                    "HTTP response ended before Content-Length bytes arrived",
+                                )),
+                                cancel,
+                                aborted,
+                            );
+                        }
+                        return;
+                    }
+                    Ok(n) => {
+                        remaining = remaining.saturating_sub(n as u64);
+                        if !send_body_item(body_tx, Ok(scratch[..n].to_vec()), cancel, aborted) {
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        if !is_aborted(cancel, aborted) {
+                            let _ = send_body_item(body_tx, Err(err), cancel, aborted);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        BodyFraming::Chunked => loop {
+            if is_aborted(cancel, aborted) {
+                return;
+            }
+            let size_line = match reader.read_line_crlf(cancel, aborted, read_timeout) {
+                Ok(Some(line)) => line,
+                Ok(None) => return,
+                Err(err) => {
+                    if !is_aborted(cancel, aborted) {
+                        let _ = send_body_item(body_tx, Err(err), cancel, aborted);
+                    }
+                    return;
+                }
+            };
+            let size_hex = size_line.split(';').next().unwrap_or("").trim();
+            let Ok(mut chunk_rem) = usize::from_str_radix(size_hex, 16) else {
+                if !is_aborted(cancel, aborted) {
+                    let _ = send_body_item(
+                        body_tx,
+                        Err(io::Error::new(
+                            ErrorKind::InvalidData,
+                            format!("invalid HTTP chunk size: {size_hex}"),
+                        )),
+                        cancel,
+                        aborted,
+                    );
+                }
+                return;
+            };
+            if chunk_rem == 0 {
+                // Consume optional trailers until empty line, then finish cleanly.
+                while let Ok(Some(trailer)) = reader.read_line_crlf(cancel, aborted, read_timeout) {
+                    if trailer.is_empty() {
+                        break;
+                    }
+                }
+                return;
+            }
+
+            while chunk_rem > 0 {
+                if is_aborted(cancel, aborted) {
+                    return;
+                }
+                let to_read = scratch.len().min(chunk_rem);
+                match reader.read_cancellable(
+                    &mut scratch[..to_read],
+                    cancel,
+                    aborted,
+                    read_timeout,
+                ) {
+                    Ok(0) => {
+                        if !is_aborted(cancel, aborted) {
+                            let _ = send_body_item(
+                                body_tx,
+                                Err(io::Error::new(
+                                    ErrorKind::UnexpectedEof,
+                                    "unexpected EOF inside HTTP chunk body",
+                                )),
+                                cancel,
+                                aborted,
+                            );
+                        }
+                        return;
+                    }
+                    Ok(n) => {
+                        chunk_rem -= n;
+                        if !send_body_item(body_tx, Ok(scratch[..n].to_vec()), cancel, aborted) {
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        if !is_aborted(cancel, aborted) {
+                            let _ = send_body_item(body_tx, Err(err), cancel, aborted);
+                        }
+                        return;
+                    }
+                }
+            }
+
+            // Consume trailing `\r\n` after chunk payload.
+            if let Err(err) = reader.read_line_crlf(cancel, aborted, read_timeout) {
+                if !is_aborted(cancel, aborted) {
+                    let _ = send_body_item(body_tx, Err(err), cancel, aborted);
+                }
+                return;
+            }
+        },
+    }
+}
+
+fn build_http_request_bytes(
+    parsed: &Url,
+    headers: &[(String, String)],
+    body: &str,
+) -> Result<Vec<u8>, VoiceError> {
+    let host_str = parsed
+        .host_str()
+        .ok_or_else(|| VoiceError::Llm("LLM endpoint URL is missing a host".to_owned()))?;
+    let default_port = if parsed.scheme().eq_ignore_ascii_case("https") {
+        443
+    } else {
+        80
+    };
+    let host_header = match parsed.port() {
+        Some(port) if port != default_port => format!("{host_str}:{port}"),
+        _ => host_str.to_owned(),
+    };
+
+    let path = if parsed.path().is_empty() {
+        "/"
+    } else {
+        parsed.path()
+    };
+    let target = match parsed.query() {
+        Some(query) => format!("{path}?{query}"),
+        None => path.to_owned(),
+    };
+
+    if target.contains(['\r', '\n']) || host_header.contains(['\r', '\n']) {
+        return Err(VoiceError::Llm(
+            "LLM endpoint URL contains illegal CR/LF characters".to_owned(),
+        ));
+    }
+
+    let has_user_agent = headers
+        .iter()
+        .any(|(name, _)| name.trim().eq_ignore_ascii_case("user-agent"));
+
+    let mut req = String::with_capacity(256 + body.len());
+    let _ = write!(
+        req,
+        "POST {target} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nAccept-Encoding: identity\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if !has_user_agent {
+        req.push_str("User-Agent: softwake/0.1\r\n");
+    }
+
+    for (name, value) in headers {
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+            continue;
+        }
+        if trimmed_name.contains(['\r', '\n', ':']) || value.contains(['\r', '\n']) {
+            return Err(VoiceError::Llm(
+                "LLM request header contains illegal characters".to_owned(),
+            ));
+        }
+        if trimmed_name.eq_ignore_ascii_case("host")
+            || trimmed_name.eq_ignore_ascii_case("connection")
+            || trimmed_name.eq_ignore_ascii_case("content-length")
+            || trimmed_name.eq_ignore_ascii_case("transfer-encoding")
+            || trimmed_name.eq_ignore_ascii_case("accept-encoding")
+        {
+            continue;
+        }
+        let _ = write!(req, "{trimmed_name}: {value}\r\n");
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    Ok(req.into_bytes())
+}
+
+fn connect_tcp_cancellable(
+    parsed: &Url,
+    connect_timeout: Duration,
+    cancel: &CancelToken,
+    aborted: &AtomicBool,
+) -> io::Result<TcpStream> {
+    let addrs = parsed.socket_addrs(|| None)?;
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            ErrorKind::AddrNotAvailable,
+            "endpoint resolved to zero socket addresses",
+        ));
+    }
+
+    let deadline = Instant::now() + connect_timeout;
+    let mut last_err = None;
+    for addr in addrs {
+        if is_aborted(cancel, aborted) {
+            return Err(io::Error::new(ErrorKind::Interrupted, "request cancelled"));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(ErrorKind::TimedOut, "TCP connect timed out"));
+        }
+        match TcpStream::connect_timeout(&addr, remaining) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| io::Error::new(ErrorKind::NotConnected, "TCP connect failed")))
+}
+
+/// Streaming [`Read`] adapter backed by a cancellable `softwake-llm-sse` HTTP/1.1
+/// reader thread. Yields `ErrorKind::TimedOut` every [`SSE_CANCEL_POLL_INTERVAL`]
+/// when idle so callers can poll [`CancelToken`] and enforce an overall idle deadline
+/// without `tokio`. Dropping the reader shuts down the underlying TCP socket and joins
+/// the worker thread cleanly so cancelled turns never leak threads.
 pub(crate) struct CancellableSseReader {
-    rx: Receiver<io::Result<Vec<u8>>>,
+    rx: Option<Receiver<io::Result<Vec<u8>>>>,
+    socket: Arc<Mutex<SharedSocket>>,
+    aborted: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
     buf: Vec<u8>,
     offset: usize,
     poll_interval: Duration,
+}
+
+impl Drop for CancellableSseReader {
+    fn drop(&mut self) {
+        self.aborted.store(true, Ordering::Release);
+        let _ = shutdown_socket(&self.socket);
+        // Drop the body receiver BEFORE joining so any worker blocked in `body_tx`
+        // wakes immediately on disconnect.
+        let _ = self.rx.take();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl Read for CancellableSseReader {
@@ -188,7 +1014,11 @@ impl Read for CancellableSseReader {
             return Ok(count);
         }
 
-        match self.rx.recv_timeout(self.poll_interval) {
+        let Some(rx) = &self.rx else {
+            return Ok(0);
+        };
+
+        match rx.recv_timeout(self.poll_interval) {
             Ok(Ok(chunk)) => {
                 if chunk.is_empty() {
                     return Ok(0);
@@ -210,14 +1040,16 @@ impl Read for CancellableSseReader {
     }
 }
 
-/// POST a JSON request to an SSE endpoint with `.redirects(0)`, defensive `3xx`
-/// rejection, bounded connect/write/read timeouts, secret redaction, and
-/// sub-second cancel polling during both header wait and body streaming.
+/// POST a JSON request to an SSE endpoint with defensive `3xx` rejection (never
+/// following redirects), bounded connect/write/read timeouts, secret redaction,
+/// full slow-TTFT support up to `read_timeout`, and prompt worker termination
+/// (`< 500 ms`) upon [`CancelToken`] cancellation during both header wait and
+/// SSE body streaming.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn post_sse_cancellable(
     url: &str,
-    headers: Vec<(String, String)>,
-    body: String,
+    headers: &[(String, String)],
+    body: &str,
     secrets: &[&str],
     connect_timeout: Duration,
     read_timeout: Duration,
@@ -226,123 +1058,286 @@ pub(crate) fn post_sse_cancellable(
     cancel.check()?;
     check_https_feature(url)?;
 
+    let parsed = Url::parse(url).map_err(|err| {
+        let safe_url = redact_secrets(url, secrets);
+        let safe_err = redact_secrets(&err.to_string(), secrets);
+        VoiceError::Llm(format!("invalid LLM endpoint URL {safe_url}: {safe_err}"))
+    })?;
+
+    let is_https = match parsed.scheme() {
+        "http" => false,
+        "https" => true,
+        other => {
+            return Err(VoiceError::Llm(format!(
+                "unsupported LLM endpoint URL scheme `{other}` (expected http or https)"
+            )));
+        }
+    };
+
+    let request_bytes = build_http_request_bytes(&parsed, headers, body)?;
     let owned_url = url.to_owned();
     let owned_secrets: Vec<String> = secrets.iter().map(|s| (*s).to_owned()).collect();
     let cancel_worker = cancel.clone();
+    let aborted = Arc::new(AtomicBool::new(false));
+    let aborted_worker = Arc::clone(&aborted);
+    let socket_slot = Arc::new(Mutex::new(SharedSocket::default()));
+    let socket_worker = Arc::clone(&socket_slot);
+
     let (header_tx, header_rx) = mpsc::sync_channel::<Result<(), VoiceError>>(1);
     let (body_tx, body_rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(16);
 
-    let spawn_result = thread::Builder::new()
+    #[cfg(test)]
+    let test_exit_tx = take_test_worker_exit_hook();
+
+    let worker_handle = thread::Builder::new()
         .name("softwake-llm-sse".to_owned())
         .spawn(move || {
+            let _exit_guard = WorkerExitGuard {
+                #[cfg(test)]
+                exit_tx: test_exit_tx,
+            };
+
             let secret_refs: Vec<&str> = owned_secrets.iter().map(String::as_str).collect();
-            let agent = ureq::AgentBuilder::new()
-                .timeout_connect(connect_timeout)
-                .timeout_write(DEFAULT_LLM_WRITE_TIMEOUT)
-                .timeout_read(read_timeout)
-                .redirects(0)
-                .build();
+            let map_transport_err = |err: &io::Error| -> VoiceError {
+                let safe_url = redact_secrets(&owned_url, &secret_refs);
+                let safe_err = redact_secrets(&err.to_string(), &secret_refs);
+                VoiceError::Llm(format!("failed to reach LLM endpoint {safe_url}: {safe_err}"))
+            };
 
-            let mut request = agent.post(&owned_url);
-            for (name, value) in &headers {
-                request = request.set(name, value);
-            }
-
-            let response = match request.send_string(&body) {
-                Ok(resp) => {
-                    let status = resp.status();
-                    if (300..400).contains(&status) {
-                        let _ = header_tx.send(Err(redirect_rejected_error(status)));
-                        return;
+            let tcp = match connect_tcp_cancellable(
+                &parsed,
+                connect_timeout,
+                &cancel_worker,
+                &aborted_worker,
+            ) {
+                Ok(stream) => stream,
+                Err(err) => {
+                    if !is_aborted(&cancel_worker, &aborted_worker) {
+                        let _ = header_tx.send(Err(map_transport_err(&err)));
                     }
-                    resp
-                }
-                Err(ureq::Error::Status(status, resp)) => {
-                    if (300..400).contains(&status) {
-                        let _ = header_tx.send(Err(redirect_rejected_error(status)));
-                        return;
-                    }
-                    let snippet: String = resp
-                        .into_string()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(MAX_ERROR_SNIPPET_CHARS)
-                        .collect();
-                    let _ = header_tx.send(Err(sanitize_http_error(
-                        &owned_url,
-                        status,
-                        &snippet,
-                        &secret_refs,
-                    )));
-                    return;
-                }
-                Err(ureq::Error::Transport(err)) => {
-                    let mapped = if err.kind() == ureq::ErrorKind::TooManyRedirects {
-                        redirect_rejected_error(302)
-                    } else {
-                        let safe_url = redact_secrets(&owned_url, &secret_refs);
-                        let safe_err = redact_secrets(&err.to_string(), &secret_refs);
-                        VoiceError::Llm(format!(
-                            "failed to reach LLM endpoint {safe_url}: {safe_err}"
-                        ))
-                    };
-                    let _ = header_tx.send(Err(mapped));
                     return;
                 }
             };
 
-            if cancel_worker.is_cancelled() || header_tx.send(Ok(())).is_err() {
+            let _ = tcp.set_nodelay(true);
+            let _ = tcp.set_read_timeout(Some(SOCKET_READ_POLL_INTERVAL));
+            let _ = tcp.set_write_timeout(Some(DEFAULT_LLM_WRITE_TIMEOUT));
+
+            let Ok(cloned_tcp) = tcp.try_clone() else {
+                if !is_aborted(&cancel_worker, &aborted_worker) {
+                    let safe_url = redact_secrets(&owned_url, &secret_refs);
+                    let _ = header_tx.send(Err(VoiceError::Llm(format!(
+                        "failed to clone socket handle for LLM endpoint {safe_url}"
+                    ))));
+                }
+                return;
+            };
+            if !register_socket(&socket_worker, cloned_tcp)
+                || is_aborted(&cancel_worker, &aborted_worker)
+            {
                 return;
             }
 
-            let mut reader = response.into_reader();
-            let mut scratch = [0u8; 4096];
-            loop {
-                if cancel_worker.is_cancelled() {
-                    break;
-                }
-                match reader.read(&mut scratch) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if cancel_worker.is_cancelled()
-                            || body_tx.send(Ok(scratch[..n].to_vec())).is_err()
-                        {
-                            break;
+            let mut transport = if is_https {
+                #[cfg(feature = "https")]
+                {
+                    let host_str = parsed.host_str().unwrap_or_default();
+                    let sni_host = host_str
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(host_str);
+                    let server_name = match rustls_pki_types::ServerName::try_from(
+                        sni_host.to_owned(),
+                    ) {
+                        Ok(name) => name,
+                        Err(err) => {
+                            if !is_aborted(&cancel_worker, &aborted_worker) {
+                                let safe_url = redact_secrets(&owned_url, &secret_refs);
+                                let _ = header_tx.send(Err(VoiceError::Llm(format!(
+                                    "invalid TLS server name for {safe_url}: {err}"
+                                ))));
+                            }
+                            return;
+                        }
+                    };
+                    let conn = match rustls::ClientConnection::new(
+                        Arc::clone(tls_client_config()),
+                        server_name,
+                    ) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            if !is_aborted(&cancel_worker, &aborted_worker) {
+                                let safe_url = redact_secrets(&owned_url, &secret_refs);
+                                let _ = header_tx.send(Err(VoiceError::Llm(format!(
+                                    "failed to initialize TLS for {safe_url}: {err}"
+                                ))));
+                            }
+                            return;
+                        }
+                    };
+                    let mut tls_stream = rustls::StreamOwned::new(conn, tcp);
+                    let handshake_deadline = Instant::now() + connect_timeout;
+                    while tls_stream.conn.is_handshaking() {
+                        if is_aborted(&cancel_worker, &aborted_worker) {
+                            return;
+                        }
+                        if Instant::now() >= handshake_deadline {
+                            let safe_url = redact_secrets(&owned_url, &secret_refs);
+                            let _ = header_tx.send(Err(VoiceError::Llm(format!(
+                                "TLS handshake timed out for LLM endpoint {safe_url}"
+                            ))));
+                            return;
+                        }
+                        match tls_stream.conn.complete_io(&mut tls_stream.sock) {
+                            Ok(_) => {}
+                            Err(err) if is_retryable_io(&err) => {}
+                            Err(err) => {
+                                if !is_aborted(&cancel_worker, &aborted_worker) {
+                                    let _ = header_tx.send(Err(map_transport_err(&err)));
+                                }
+                                return;
+                            }
                         }
                     }
-                    Err(err) if err.kind() == ErrorKind::Interrupted => {}
-                    Err(err) => {
-                        if !cancel_worker.is_cancelled() {
-                            let _ = body_tx.send(Err(err));
-                        }
-                        break;
-                    }
+                    HttpTransport::Tls(Box::new(tls_stream))
                 }
-            }
-        });
+                #[cfg(not(feature = "https"))]
+                {
+                    let _ = tcp;
+                    let _ = header_tx.send(Err(VoiceError::Llm(
+                        "HTTPS LLM endpoints require TLS support; rebuild with `--features https` (or `xai-s2s`/`local-full`)"
+                            .to_owned(),
+                    )));
+                    return;
+                }
+            } else {
+                HttpTransport::Plain(tcp)
+            };
 
-    if let Err(err) = spawn_result {
-        return Err(VoiceError::Llm(format!(
-            "failed to spawn LLM SSE reader thread: {err}"
-        )));
-    }
+            let write_deadline = Instant::now() + DEFAULT_LLM_WRITE_TIMEOUT;
+            if let Err(err) = write_all_cancellable(
+                &mut transport,
+                &request_bytes,
+                &cancel_worker,
+                &aborted_worker,
+                write_deadline,
+            ) {
+                if !is_aborted(&cancel_worker, &aborted_worker) {
+                    let _ = header_tx.send(Err(map_transport_err(&err)));
+                }
+                return;
+            }
+
+            let header_deadline = Instant::now() + read_timeout;
+            let (parsed_headers, leftover) = match read_response_headers_cancellable(
+                &mut transport,
+                &cancel_worker,
+                &aborted_worker,
+                header_deadline,
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if !is_aborted(&cancel_worker, &aborted_worker) {
+                        let mapped = if err.kind() == ErrorKind::TimedOut {
+                            let safe_url = redact_secrets(&owned_url, &secret_refs);
+                            VoiceError::Llm(format!(
+                                "LLM endpoint {safe_url} timed out waiting for response headers"
+                            ))
+                        } else {
+                            map_transport_err(&err)
+                        };
+                        let _ = header_tx.send(Err(mapped));
+                    }
+                    return;
+                }
+            };
+
+            if (300..400).contains(&parsed_headers.status) {
+                let _ = header_tx.send(Err(redirect_rejected_error(parsed_headers.status)));
+                return;
+            }
+
+            let mut body_reader = PrefixedTransport::new(leftover, &mut transport);
+
+            if !(200..300).contains(&parsed_headers.status) {
+                let snippet = read_error_body_snippet(
+                    &mut body_reader,
+                    parsed_headers.framing,
+                    &cancel_worker,
+                    &aborted_worker,
+                    read_timeout,
+                );
+                if !is_aborted(&cancel_worker, &aborted_worker) {
+                    let _ = header_tx.send(Err(sanitize_http_error(
+                        &owned_url,
+                        parsed_headers.status,
+                        &snippet,
+                        &secret_refs,
+                    )));
+                }
+                return;
+            }
+
+            if is_aborted(&cancel_worker, &aborted_worker) || header_tx.send(Ok(())).is_err() {
+                return;
+            }
+
+            stream_http_body(
+                &mut body_reader,
+                parsed_headers.framing,
+                &body_tx,
+                &cancel_worker,
+                &aborted_worker,
+                read_timeout,
+            );
+        })
+        .map_err(|err| VoiceError::Llm(format!("failed to spawn LLM SSE reader thread: {err}")))?;
+
+    let cleanup_worker = |worker: JoinHandle<()>, force_join: bool| {
+        aborted.store(true, Ordering::Release);
+        let had_socket = shutdown_socket(&socket_slot);
+        if force_join || had_socket {
+            let _ = worker.join();
+        }
+    };
 
     let header_deadline = Instant::now() + connect_timeout.saturating_add(read_timeout);
     loop {
-        cancel.check()?;
+        if cancel.is_cancelled() {
+            drop(header_rx);
+            drop(body_rx);
+            cleanup_worker(worker_handle, false);
+            return Err(VoiceError::Cancelled);
+        }
         match header_rx.recv_timeout(SSE_CANCEL_POLL_INTERVAL) {
             Ok(Ok(())) => {
                 return Ok(CancellableSseReader {
-                    rx: body_rx,
+                    rx: Some(body_rx),
+                    socket: socket_slot,
+                    aborted,
+                    worker: Some(worker_handle),
                     buf: Vec::new(),
                     offset: 0,
                     poll_interval: SSE_CANCEL_POLL_INTERVAL,
                 });
             }
-            Ok(Err(err)) => return Err(err),
+            Ok(Err(err)) => {
+                drop(header_rx);
+                drop(body_rx);
+                cleanup_worker(worker_handle, true);
+                return Err(err);
+            }
             Err(RecvTimeoutError::Timeout) => {
-                cancel.check()?;
+                if cancel.is_cancelled() {
+                    drop(header_rx);
+                    drop(body_rx);
+                    cleanup_worker(worker_handle, false);
+                    return Err(VoiceError::Cancelled);
+                }
                 if Instant::now() >= header_deadline {
+                    drop(header_rx);
+                    drop(body_rx);
+                    cleanup_worker(worker_handle, false);
                     let safe_url = redact_secrets(url, secrets);
                     return Err(VoiceError::Llm(format!(
                         "LLM endpoint {safe_url} timed out waiting for response headers"
@@ -350,6 +1345,9 @@ pub(crate) fn post_sse_cancellable(
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
+                drop(header_rx);
+                drop(body_rx);
+                cleanup_worker(worker_handle, true);
                 cancel.check()?;
                 return Err(VoiceError::Llm(
                     "LLM SSE request worker exited before delivering headers".to_owned(),
@@ -406,14 +1404,59 @@ pub(crate) fn read_line_cancellable<R: BufRead>(
 
 #[cfg(test)]
 mod tests {
-    use std::io::{self, BufReader, ErrorKind, Read};
+    use std::io::{self, BufReader, ErrorKind, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::thread;
     use std::time::{Duration, Instant};
 
     use super::{
-        collect_secrets, debug_redacted_headers, is_sensitive_header_name, read_line_cancellable,
-        redact_secrets,
+        TEST_WORKER_EXIT_HOOK, collect_secrets, debug_redacted_headers, is_sensitive_header_name,
+        read_line_cancellable, redact_secrets,
     };
+    use crate::llm::{ChatMessage, LlmBackend, OpenAiCompatLlmClient, OpenAiCompatLlmConfig};
     use crate::traits::{CancelToken, VoiceError};
+
+    fn install_worker_exit_hook() -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::channel();
+        TEST_WORKER_EXIT_HOOK.with(|cell| {
+            *cell.borrow_mut() = Some(tx);
+        });
+        rx
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) {
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 2048];
+        let mut expected_total: Option<usize> = None;
+        loop {
+            let n = stream.read(&mut chunk).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+            if expected_total.is_none() {
+                if let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&raw[..header_end]);
+                    let content_len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(header_end + 4 + content_len);
+                }
+            }
+            if expected_total.is_some_and(|total| raw.len() >= total) {
+                break;
+            }
+        }
+    }
 
     struct TimeoutThenDataReader {
         chunks: Vec<Result<&'static [u8], ErrorKind>>,
@@ -530,5 +1573,191 @@ mod tests {
         assert!(!redacted.contains("tok-live-123"));
         assert!(!redacted.contains("sk-static-456"));
         assert!(!redacted.contains("sk-extra-secret"));
+    }
+
+    #[test]
+    fn slow_ttft_headers_succeed_above_poll_interval() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            read_http_request(&mut stream);
+            // Simulate realistic cloud LLM TTFT (> 200 ms poll window).
+            thread::sleep(Duration::from_millis(500));
+
+            let chunk1 = "data: {\"choices\":[{\"delta\":{\"content\":\"Slow \"}}]}\n\n";
+            let chunk2 =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"TTFT ok!\"}}]}\n\ndata: [DONE]\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{chunk1}\r\n{:x}\r\n{chunk2}\r\n0\r\n\r\n",
+                chunk1.len(),
+                chunk2.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        });
+
+        let mut cfg = OpenAiCompatLlmConfig::for_endpoint(format!("http://{addr}"));
+        cfg.read_timeout = Duration::from_secs(5);
+        let mut client = OpenAiCompatLlmClient::new(cfg);
+        let cancel = CancelToken::new();
+        let exit_rx = install_worker_exit_hook();
+        let mut deltas = Vec::new();
+
+        let reply = client
+            .stream_chat(&[ChatMessage::user("hi")], &cancel, &mut |d| {
+                deltas.push(d.to_owned());
+            })
+            .expect("slow 500ms TTFT headers must succeed");
+        server.join().expect("server");
+
+        assert_eq!(reply, "Slow TTFT ok!");
+        assert_eq!(deltas, vec!["Slow ", "TTFT ok!"]);
+        assert!(
+            exit_rx.recv_timeout(Duration::from_millis(500)).is_ok(),
+            "worker thread should exit cleanly"
+        );
+    }
+
+    #[test]
+    fn stalled_headers_cancel_exits_worker_promptly_while_server_holds_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let release_server = Arc::new(AtomicBool::new(false));
+        let release_srv = Arc::clone(&release_server);
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            read_http_request(&mut stream);
+            // Never write response headers; keep TCP socket open until test releases us.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !release_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            drop(stream);
+        });
+
+        let mut cfg = OpenAiCompatLlmConfig::for_endpoint(format!("http://{addr}"));
+        cfg.read_timeout = Duration::from_secs(10);
+        let mut client = OpenAiCompatLlmClient::new(cfg);
+        let cancel = CancelToken::new();
+        let exit_rx = install_worker_exit_hook();
+
+        let cancel_trigger = cancel.clone();
+        let cancel_at = Arc::new(std::sync::Mutex::new(None::<Instant>));
+        let cancel_at_bg = Arc::clone(&cancel_at);
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            *cancel_at_bg.lock().expect("lock") = Some(Instant::now());
+            cancel_trigger.cancel();
+        });
+
+        let err = client
+            .stream_chat(&[ChatMessage::user("stall headers")], &cancel, &mut |_| {})
+            .expect_err("stalled headers must cancel");
+        canceller.join().expect("canceller");
+
+        let cancelled_at = cancel_at
+            .lock()
+            .expect("lock")
+            .expect("cancel timestamp recorded");
+        assert!(matches!(err, VoiceError::Cancelled), "got {err:?}");
+        assert!(
+            cancelled_at.elapsed() < Duration::from_millis(500),
+            "stream_chat cancel took {:?}",
+            cancelled_at.elapsed()
+        );
+
+        // Server socket is STILL open right now — verify worker exited cleanly < 500ms!
+        assert!(
+            exit_rx.recv_timeout(Duration::from_millis(500)).is_ok(),
+            "softwake-llm-sse worker remained stuck after stalled-headers cancel!"
+        );
+        assert!(
+            cancelled_at.elapsed() < Duration::from_millis(500),
+            "worker exit exceeded 500ms budget: {:?}",
+            cancelled_at.elapsed()
+        );
+
+        release_server.store(true, Ordering::Release);
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn stalled_sse_body_cancel_exits_worker_promptly_while_server_holds_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let release_server = Arc::new(AtomicBool::new(false));
+        let release_srv = Arc::clone(&release_server);
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            read_http_request(&mut stream);
+            let resp = concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"First frame\"}}]}\n\n"
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            // Hold TCP socket open after first SSE frame until test releases us.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !release_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            drop(stream);
+        });
+
+        let mut cfg = OpenAiCompatLlmConfig::for_endpoint(format!("http://{addr}"));
+        cfg.read_timeout = Duration::from_secs(10);
+        let mut client = OpenAiCompatLlmClient::new(cfg);
+        let cancel = CancelToken::new();
+        let exit_rx = install_worker_exit_hook();
+
+        let cancel_trigger = cancel.clone();
+        let cancel_at = Arc::new(std::sync::Mutex::new(None::<Instant>));
+        let cancel_at_cb = Arc::clone(&cancel_at);
+        let mut deltas = Vec::new();
+
+        let err = client
+            .stream_chat(&[ChatMessage::user("stall body")], &cancel, &mut |d| {
+                deltas.push(d.to_owned());
+                let trigger = cancel_trigger.clone();
+                let ts = Arc::clone(&cancel_at_cb);
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(80));
+                    *ts.lock().expect("lock") = Some(Instant::now());
+                    trigger.cancel();
+                });
+            })
+            .expect_err("stalled SSE body must cancel");
+
+        let cancelled_at = cancel_at
+            .lock()
+            .expect("lock")
+            .expect("cancel timestamp recorded");
+        assert_eq!(deltas, vec!["First frame"]);
+        assert!(matches!(err, VoiceError::Cancelled), "got {err:?}");
+        assert!(
+            cancelled_at.elapsed() < Duration::from_millis(500),
+            "stream_chat cancel took {:?}",
+            cancelled_at.elapsed()
+        );
+
+        // Server socket is STILL open right now — verify worker exited cleanly < 500ms!
+        assert!(
+            exit_rx.recv_timeout(Duration::from_millis(500)).is_ok(),
+            "softwake-llm-sse worker remained stuck after stalled-SSE-body cancel!"
+        );
+        assert!(
+            cancelled_at.elapsed() < Duration::from_millis(500),
+            "worker exit exceeded 500ms budget: {:?}",
+            cancelled_at.elapsed()
+        );
+
+        release_server.store(true, Ordering::Release);
+        server.join().expect("server");
     }
 }

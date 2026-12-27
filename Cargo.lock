@@ -3878,6 +3878,8 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "ort",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sherpa-onnx",
@@ -3886,6 +3888,8 @@ dependencies = [
  "tracing",
  "tungstenite",
  "ureq",
+ "url",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

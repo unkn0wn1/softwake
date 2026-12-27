@@ -591,8 +591,8 @@ impl LlmBackend for AnthropicLlmClient {
 
         let stream = post_sse_cancellable(
             &self.config.endpoint,
-            headers,
-            body,
+            &headers,
+            &body,
             &secrets,
             self.config.connect_timeout,
             self.config.read_timeout,
