@@ -23,6 +23,9 @@
 pub mod engine;
 pub mod llama_server;
 pub mod llm;
+pub mod llm_anthropic;
+pub mod llm_gemini;
+mod llm_http;
 pub mod models;
 mod pcm_wav;
 pub mod sentence;
@@ -38,16 +41,26 @@ pub mod xai_secrets;
 mod xdg;
 
 pub use engine::{
-    ConversationEngineConfig, DEFAULT_MAX_TOOL_STEPS, LocalConversationEngine, MAX_TOOL_STEPS,
-    MIN_TOOL_STEPS, MockConversationEngine,
+    ConversationEngineConfig, DEFAULT_MAX_TOOL_STEPS, DEFAULT_TTS_QUEUE_CAPACITY,
+    LocalConversationEngine, MAX_TOOL_STEPS, MIN_TOOL_STEPS, MockConversationEngine,
 };
 pub use llama_server::{
     GpuBackend, LlamaServerConfig, LlamaServerManager, LlamaServerMode, ManagedLlmBackend,
 };
 pub use llm::{
-    ChatMessage, ChatRole, LlmBackend, LlmStepOutput, LocalLlmClient, LocalLlmConfig, MockLlm,
-    MockLlmStep, OpenAiToolCall, OpenAiToolCallFunction, ToolCall, ToolDefinition,
+    BearerResolver, ChatMessage, ChatRole, LlmBackend, LlmStepOutput, LocalLlmClient,
+    LocalLlmConfig, MockLlm, MockLlmStep, OpenAiCompatLlmClient, OpenAiCompatLlmConfig,
+    OpenAiToolCall, OpenAiToolCallFunction, ToolCall, ToolDefinition,
     normalize_chat_completions_url,
+};
+pub use llm_anthropic::{
+    ANTHROPIC_API_BASE, ANTHROPIC_API_VERSION, AnthropicLlmClient, AnthropicLlmConfig,
+    DEFAULT_ANTHROPIC_MAX_TOKENS, DEFAULT_ANTHROPIC_MODEL, build_anthropic_request_json,
+    normalize_anthropic_messages_url,
+};
+pub use llm_gemini::{
+    DEFAULT_GEMINI_LLM_MODEL, DEFAULT_GEMINI_MAX_OUTPUT_TOKENS, GeminiLlmClient, GeminiLlmConfig,
+    build_gemini_request_json, build_gemini_stream_url,
 };
 pub use models::{
     KOKORO_EN_V0_19, KOKORO_MULTI_LANG_V1_0, MOONSHINE_BASE_EN, MOONSHINE_TINY_EN, ModelFile,
