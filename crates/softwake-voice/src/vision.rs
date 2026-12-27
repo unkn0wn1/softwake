@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use softwake_tools::{ToolError, VisionAnalyzer, sanitize_preview};
 
 use crate::llm::normalize_chat_completions_url;
+use crate::provider_keys::{ProviderKeyId, load_saved_key, provider_keys_path};
 use crate::xai_oauth::{
     UreqXaiTransport, XAI_API_BASE, XaiTransport, now_unix_ms, resolve_valid_bearer,
 };
@@ -296,9 +297,13 @@ pub struct GeminiVisionConfig {
     pub api_base: String,
     /// Vision model identifier (default: `"gemini-4-neon"`).
     pub model: String,
+    /// Optional explicit path to `provider-keys.json` checked before `GEMINI_API_KEY`
+    /// (defaults to [`crate::provider_keys::provider_keys_path`] when `read_env_api_key` is `true`).
+    pub provider_keys_path: Option<PathBuf>,
     /// Optional explicit API key overriding `GEMINI_API_KEY`.
     pub env_api_key: Option<String>,
-    /// Whether to inspect `GEMINI_API_KEY` from process environment when `env_api_key` is `None`.
+    /// Whether to inspect `provider-keys.json` and `GEMINI_API_KEY` from the host environment
+    /// when `provider_keys_path` / `env_api_key` are `None`.
     pub read_env_api_key: bool,
 }
 
@@ -307,6 +312,7 @@ impl Default for GeminiVisionConfig {
         Self {
             api_base: GEMINI_API_BASE.to_owned(),
             model: DEFAULT_GEMINI_VISION_MODEL.to_owned(),
+            provider_keys_path: None,
             env_api_key: None,
             read_env_api_key: true,
         }
@@ -319,6 +325,7 @@ impl fmt::Debug for GeminiVisionConfig {
             .debug_struct("GeminiVisionConfig")
             .field("api_base", &self.api_base)
             .field("model", &self.model)
+            .field("provider_keys_path", &self.provider_keys_path)
             .field(
                 "env_api_key",
                 &self.env_api_key.as_ref().map(|_| "<redacted>"),
@@ -330,6 +337,15 @@ impl fmt::Debug for GeminiVisionConfig {
 
 impl GeminiVisionConfig {
     fn resolved_api_key(&self) -> Option<String> {
+        let keys_file = self
+            .provider_keys_path
+            .clone()
+            .or_else(|| self.read_env_api_key.then(provider_keys_path));
+        if let Some(path) = keys_file {
+            if let Ok(Some(saved)) = load_saved_key(&path, ProviderKeyId::Gemini) {
+                return Some(saved);
+            }
+        }
         if let Some(key) = self
             .env_api_key
             .as_deref()
@@ -458,11 +474,15 @@ pub fn env_gemini_api_key() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-/// Check whether `GEMINI_API_KEY` is configured in the process environment
-/// without making any network calls.
+/// Check whether Gemini credentials are configured in `provider-keys.json` or
+/// `GEMINI_API_KEY` in the process environment without making any network calls.
 #[must_use]
 pub fn has_gemini_credentials() -> bool {
-    env_gemini_api_key().is_some()
+    load_saved_key(&provider_keys_path(), ProviderKeyId::Gemini)
+        .ok()
+        .flatten()
+        .is_some()
+        || env_gemini_api_key().is_some()
 }
 
 /// Check whether xAI credentials (saved OAuth token file or `env_api_key`) are present
@@ -1709,6 +1729,77 @@ mod tests {
             !raw_request.contains("?key="),
             "must never pass key in query string: {raw_request}"
         );
+    }
+
+    #[test]
+    fn gemini_vision_resolves_provider_keys_json_before_env_fallback() {
+        let (dir, _) = temp_auth_path("gemini-provider-keys");
+        let keys_path = dir.join("provider-keys.json");
+
+        // 1. No provider-keys.json yet -> falls back to env_api_key.
+        let transport_env = Arc::new(MockVisionTransport::with_responses([VisionHttpResponse {
+            status: 200,
+            body: json!({
+                "candidates": [{
+                    "content": { "parts": [{ "text": "From env fallback" }] }
+                }]
+            })
+            .to_string(),
+        }]));
+        let cfg = GeminiVisionConfig {
+            provider_keys_path: Some(keys_path.clone()),
+            env_api_key: Some("AIzaSy-env-fallback-key".to_owned()),
+            read_env_api_key: false,
+            ..GeminiVisionConfig::default()
+        };
+        assert!(cfg.has_credentials());
+        let client_env = OpenAiVisionClient::with_http_transport(
+            VisionBackendConfig::Gemini(cfg.clone()),
+            Arc::clone(&transport_env) as Arc<dyn VisionHttpTransport>,
+        );
+        assert_eq!(
+            client_env
+                .analyze("Check screen", "AQID", "image/jpeg")
+                .expect("env fallback succeeds"),
+            "From env fallback"
+        );
+        assert_eq!(
+            transport_env.requests.lock().expect("lock")[0].auth,
+            RecordedAuth::GoogApiKey("AIzaSy-env-fallback-key".to_owned())
+        );
+
+        // 2. Save Gemini key in provider-keys.json -> overrides env fallback.
+        crate::provider_keys::set_key(
+            &keys_path,
+            crate::provider_keys::ProviderKeyId::Gemini,
+            "AIzaSy-saved-store-key",
+        )
+        .expect("save gemini key");
+        let transport_file = Arc::new(MockVisionTransport::with_responses([VisionHttpResponse {
+            status: 200,
+            body: json!({
+                "candidates": [{
+                    "content": { "parts": [{ "text": "From provider-keys.json" }] }
+                }]
+            })
+            .to_string(),
+        }]));
+        let client_file = OpenAiVisionClient::with_http_transport(
+            VisionBackendConfig::Gemini(cfg),
+            Arc::clone(&transport_file) as Arc<dyn VisionHttpTransport>,
+        );
+        assert_eq!(
+            client_file
+                .analyze("Check screen", "AQID", "image/jpeg")
+                .expect("provider-keys.json key succeeds"),
+            "From provider-keys.json"
+        );
+        assert_eq!(
+            transport_file.requests.lock().expect("lock")[0].auth,
+            RecordedAuth::GoogApiKey("AIzaSy-saved-store-key".to_owned())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

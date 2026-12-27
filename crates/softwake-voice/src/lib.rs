@@ -28,11 +28,14 @@ pub mod llm_gemini;
 mod llm_http;
 pub mod models;
 mod pcm_wav;
+pub mod provider_keys;
 pub mod sentence;
 pub mod smart_turn;
 pub mod stt;
+pub mod stt_cloud;
 pub mod traits;
 pub mod tts;
+pub mod tts_cloud;
 pub mod turn;
 pub mod vision;
 pub mod xai_oauth;
@@ -69,6 +72,14 @@ pub use models::{
     recommended_models,
 };
 pub use pcm_wav::{TALK_MAX_SAMPLES, TALK_MIN_SAMPLES, TalkBuffer, wav_from_pcm16};
+pub use provider_keys::{
+    ANTHROPIC_API_KEY_ENV, DEEPGRAM_API_KEY_ENV, ELEVENLABS_API_KEY_ENV, EnvLookup,
+    OPENAI_API_KEY_ENV, OPENROUTER_API_KEY_ENV, PROVIDER_KEYS_FILENAME, ProviderKeyId,
+    ProviderKeySource, ProviderKeyStatus, all_provider_key_statuses, bearer_resolver_for_provider,
+    bearer_resolver_with_hooks, current_provider_key_statuses, default_bearer_resolver,
+    load_saved_key, provider_key_status, provider_keys_path, remove_key, resolve_key,
+    resolve_xai_key, set_key, system_env_lookup, validate_api_key,
+};
 pub use sentence::{SentenceChunker, SentenceChunkerConfig, sanitize_for_speech};
 #[cfg(feature = "smart-turn")]
 pub use smart_turn::SmartTurnOnnx;
@@ -82,6 +93,13 @@ pub use smart_turn::{
 #[cfg(feature = "sherpa-local")]
 pub use stt::SherpaStt;
 pub use stt::{MockStt, SherpaSttConfig, SttEngine, SttModelKind};
+pub use stt_cloud::{
+    DEEPGRAM_API_BASE, DEFAULT_DEEPGRAM_STT_MODEL, DEFAULT_OPENAI_STT_MODEL, DeepgramStt,
+    DeepgramSttConfig, MAX_STT_RESPONSE_BYTES, OPENAI_STT_API_BASE, OpenAiCompatStt,
+    OpenAiCompatSttConfig, build_deepgram_listen_url, build_multipart_transcription_body,
+    normalize_audio_transcriptions_url, parse_deepgram_stt_response, parse_openai_stt_response,
+    percent_encode_query_value, validate_deepgram_param, validate_openai_stt_field,
+};
 pub use traits::{
     AudioSink, CancelToken, ConversationEngine, MockAudioSink, ToolTurnDispatcher, TurnEvent,
     TurnOutcome, VOICE_SAMPLE_RATE_HZ, VoiceError,
@@ -89,6 +107,13 @@ pub use traits::{
 #[cfg(feature = "sherpa-local")]
 pub use tts::SherpaKokoroTts;
 pub use tts::{KokoroTtsConfig, MockTts, TTS_OUTPUT_SAMPLE_RATE_HZ, TtsEngine, resample_to_16khz};
+pub use tts_cloud::{
+    DEFAULT_CLOUD_TTS_CHUNK_SAMPLES_16KHZ, DEFAULT_ELEVENLABS_MODEL, DEFAULT_ELEVENLABS_VOICE_ID,
+    DEFAULT_OPENAI_TTS_MODEL, DEFAULT_OPENAI_TTS_VOICE, ELEVENLABS_API_BASE,
+    ElevenLabsOutputFormat, ElevenLabsTts, ElevenLabsTtsConfig, OPENAI_TTS_API_BASE,
+    OPENAI_TTS_PCM_RATE_HZ, OpenAiCompatTts, OpenAiCompatTtsConfig, build_elevenlabs_stream_url,
+    build_openai_tts_request_json, normalize_audio_speech_url, validate_elevenlabs_voice_id,
+};
 pub use turn::{TurnDecision, TurnDetector, VadSilenceConfig, VadSilenceTurnDetector};
 pub use vision::{
     DEFAULT_GEMINI_VISION_MODEL, DEFAULT_VISION_MAX_TOKENS, DEFAULT_XAI_VISION_MODEL,
