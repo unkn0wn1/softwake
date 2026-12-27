@@ -963,11 +963,13 @@ fn validate_http_base_url(label: &str, raw: &str) -> Result<(), String> {
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
         .ok_or_else(|| format!("cascaded `{label}` must start with `http://` or `https://`"))?;
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, tail)| tail);
-    if host.is_empty() || host.starts_with(':') {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return Err(format!(
+            "cascaded `{label}` cannot contain URL userinfo (`@`); store credentials in `provider-keys.json` instead"
+        ));
+    }
+    if authority.is_empty() || authority.starts_with(':') {
         return Err(format!("cascaded `{label}` must include a valid host"));
     }
     Ok(())
@@ -1980,7 +1982,7 @@ mod tests {
                 tts_base_url: None,
                 ..base.clone()
             },
-            // Invalid URL schemes / empty host
+            // Invalid URL schemes / empty host / embedded userinfo secrets
             PersistedCascadedConfig {
                 llm_provider: "custom-openai".to_owned(),
                 llm_base_url: Some("ftp://evil.example".to_owned()),
@@ -1989,6 +1991,21 @@ mod tests {
             PersistedCascadedConfig {
                 llm_provider: "custom-openai".to_owned(),
                 llm_base_url: Some("https://".to_owned()),
+                ..base.clone()
+            },
+            PersistedCascadedConfig {
+                llm_provider: "custom-openai".to_owned(),
+                llm_base_url: Some("https://user:secret@example.com/v1".to_owned()),
+                ..base.clone()
+            },
+            PersistedCascadedConfig {
+                stt_provider: "custom-openai".to_owned(),
+                stt_base_url: Some("http://token@127.0.0.1:8081/v1".to_owned()),
+                ..base.clone()
+            },
+            PersistedCascadedConfig {
+                tts_provider: "custom-openai".to_owned(),
+                tts_base_url: Some("https://user:pass@tts.example.com?foo=1".to_owned()),
                 ..base.clone()
             },
             // Gemini path traversal / query injection

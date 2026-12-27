@@ -843,6 +843,7 @@ impl ActorDaemon {
             )
         });
 
+        let awaiting_confirmation_flag = tools_runtime.awaiting_confirmation_flag();
         let audio_thread = spawn_audio_loop(
             duplex,
             sleep_gate,
@@ -852,6 +853,7 @@ impl ActorDaemon {
             audio_rx,
             supervisor_tx.clone(),
             active_cancel.clone(),
+            Arc::clone(&awaiting_confirmation_flag),
         );
 
         let audio_sink = PlaybackAudioSink::new(playback_ctrl.clone(), audio_tx.clone());
@@ -1129,6 +1131,9 @@ impl SupervisorActor {
         }
         self.tools_awake.store(false, Ordering::Release);
         self.tools_runtime.confirmation_hub().cancel_all();
+        self.tools_runtime
+            .awaiting_confirmation_flag()
+            .store(false, Ordering::Release);
         self.pending_confirm = None;
         self.active_cancel.cancel_current();
         let _ = self.playback_ctrl.flush();
@@ -1234,6 +1239,9 @@ impl SupervisorActor {
                     taint_reason: info.taint_reason.clone(),
                 };
                 self.pending_confirm = Some(req);
+                self.tools_runtime
+                    .awaiting_confirmation_flag()
+                    .store(true, Ordering::Release);
                 self.last_detail = Some(format!("awaiting confirmation: {}", info.tool_name));
                 let _ = self
                     .audio_tx
@@ -1259,9 +1267,16 @@ impl SupervisorActor {
                 {
                     self.pending_confirm = None;
                 }
-                let _ = self
-                    .audio_tx
-                    .send(AudioControl::SetAwaitingConfirmation(false));
+                if self.pending_confirm.is_none()
+                    && !self.tools_runtime.confirmation_hub().has_pending()
+                {
+                    self.tools_runtime
+                        .awaiting_confirmation_flag()
+                        .store(false, Ordering::Release);
+                    let _ = self
+                        .audio_tx
+                        .send(AudioControl::SetAwaitingConfirmation(false));
+                }
                 let (approved, reason) = match outcome {
                     ConfirmOutcome::Approved => (true, "approved".to_owned()),
                     ConfirmOutcome::Denied => (false, "denied".to_owned()),
@@ -1387,6 +1402,20 @@ impl SupervisorActor {
             }
             SupervisorMsg::BargeIn { generation } => {
                 if self.machine.state() == VoiceState::Awake {
+                    if self.pending_confirm.is_some()
+                        || self.tools_runtime.confirmation_hub().has_pending()
+                        || self
+                            .tools_runtime
+                            .awaiting_confirmation_flag()
+                            .load(Ordering::Acquire)
+                    {
+                        tracing::debug!(
+                            generation,
+                            backend = %self.backend,
+                            "ignoring BargeIn while Tier 2 tool confirmation is pending"
+                        );
+                        return true;
+                    }
                     tracing::info!(generation, backend = %self.backend, "AEC-clean barge-in triggered");
                     self.tools_runtime.confirmation_hub().cancel_all();
                     self.active_cancel.cancel_current();
@@ -2200,6 +2229,9 @@ impl SupervisorActor {
                     let teardown_start = Instant::now();
                     self.tools_awake.store(false, Ordering::Release);
                     self.tools_runtime.confirmation_hub().cancel_all();
+                    self.tools_runtime
+                        .awaiting_confirmation_flag()
+                        .store(false, Ordering::Release);
                     self.pending_confirm = None;
                     let _ = self
                         .audio_tx
@@ -2343,6 +2375,9 @@ impl SupervisorActor {
 
     fn teardown_awake_backend_with_chime(&mut self, chime: Option<Earcon>) {
         self.tools_runtime.confirmation_hub().cancel_all();
+        self.tools_runtime
+            .awaiting_confirmation_flag()
+            .store(false, Ordering::Release);
         self.pending_confirm = None;
         let _ = self
             .audio_tx

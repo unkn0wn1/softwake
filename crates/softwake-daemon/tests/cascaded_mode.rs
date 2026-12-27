@@ -19,9 +19,10 @@ use softwake_audio::{
     PlaybackControl,
 };
 use softwake_daemon::{
-    ActorDaemon, BargeInConfig, BoxLlm, BoxStt, BoxTts, LazySharedStt, LazySharedTts,
-    LocalEngineAdapter, PersistedCascadedConfig, PersistedToolsConfig, ProviderKeyStoreConfig,
-    S2sProvider, SupervisorConfig, SwappableConversationEngine, ToolsBackends, load_config_from,
+    ActiveCancel, ActorDaemon, AudioControl, AwakeAudioMode, BargeInConfig, BoxLlm, BoxStt, BoxTts,
+    LazySharedStt, LazySharedTts, LocalEngineAdapter, PersistedCascadedConfig,
+    PersistedToolsConfig, ProviderKeyStoreConfig, S2sProvider, SupervisorConfig, SupervisorMsg,
+    SwappableConversationEngine, ToolsBackends, audio_loop::spawn_audio_loop, load_config_from,
     serve_with_handle,
 };
 use softwake_ipc::{
@@ -1280,18 +1281,17 @@ fn thinking_barge_in_does_not_fire_while_awaiting_tier2_confirmation() {
     ctl.call(Command::WakeFromUi).expect("wake");
     ctl.send_text_turn("run confirm action").expect("turn");
 
-    // Wait for ToolConfirmRequested so awaiting_confirmation == true in audio_loop!
+    // Wait for ToolConfirmRequested — ZERO sleep before injecting spoken confirmation!
     wait_for_event(&mut sub, Duration::from_secs(3), |e| {
         matches!(
             e,
             DaemonEvent::ToolConfirmRequested { tool_name, .. } if tool_name == "confirm_action"
         )
     });
-    thread::sleep(Duration::from_millis(30));
 
     // Speak >= 12 frames (normally enough to trigger Thinking barge-in!) then silence.
-    // Because awaiting_confirmation == true, this MUST route to confirm-stt ("confirm")
-    // and MUST NOT trigger BargeIn!
+    // Because awaiting_confirmation_flag is set synchronously before ToolConfirmRequested,
+    // this MUST route to confirm-stt ("confirm") and MUST NOT trigger BargeIn!
     feeder.push_frames(20, 0.3);
     feeder.push_frames(15, 0.0);
 
@@ -1314,6 +1314,213 @@ fn thinking_barge_in_does_not_fire_while_awaiting_tier2_confirmation() {
     assert!(
         saw_approved,
         "spoken 'confirm' must approve pending Tier 2 tool"
+    );
+    assert_eq!(executions.load(Ordering::Acquire), 1);
+    assert!(matches!(
+        completed,
+        DaemonEvent::TurnCompleted { reply } if reply.contains("Confirmed and done.")
+    ));
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = connect_stream(&ws.socket);
+    let _ = server.join();
+    daemon.shutdown();
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn atomic_confirm_flag_prevents_thinking_barge_in_before_audio_control_drains() {
+    // 1. Direct audio_loop test: NEVER send AudioControl::SetAwaitingConfirmation(true).
+    //    Accumulate 8 speech frames of Thinking barge-in streak, flip the shared atomic flag,
+    //    then immediately push 20 more speech frames + 15 silence frames with ZERO sleep.
+    let (duplex, _playback_ctrl, feeder) = BridgedMockDuplex::new();
+    let sleep_gate = SleepGate::new(ThresholdVad, NullDetector);
+    let turn_detector = VadSilenceTurnDetector::new(VadSilenceConfig {
+        silence_threshold_ms: 80,
+        min_utterance_ms: 40,
+        ..VadSilenceConfig::default()
+    });
+    let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel(64);
+    let (sup_tx, sup_rx) = std::sync::mpsc::sync_channel(256);
+    let active_cancel = ActiveCancel::new();
+    let confirm_flag = Arc::new(AtomicBool::new(false));
+
+    let audio_thread = spawn_audio_loop(
+        duplex,
+        sleep_gate,
+        turn_detector,
+        BargeInConfig::for_unit_tests(),
+        None,
+        audio_rx,
+        sup_tx,
+        active_cancel.clone(),
+        Arc::clone(&confirm_flag),
+    );
+
+    let (start_tx, start_rx) = std::sync::mpsc::sync_channel(1);
+    audio_tx
+        .send(AudioControl::StartCapture {
+            ack: Some(start_tx),
+        })
+        .expect("start capture");
+    start_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("start ack")
+        .expect("duplex start");
+    audio_tx
+        .send(AudioControl::SetVoiceState(
+            softwake_state::VoiceState::Awake,
+        ))
+        .expect("set awake");
+    audio_tx
+        .send(AudioControl::SetAwakeAudioMode(AwakeAudioMode::Utterance))
+        .expect("set utterance mode");
+    audio_tx
+        .send(AudioControl::SetThinkingBargeIn(true))
+        .expect("enable thinking barge-in");
+    audio_tx
+        .send(AudioControl::SetTurnPhase(TurnPhase::Thinking))
+        .expect("set thinking");
+
+    // Pre-warm Thinking barge-in streak below hold_frames (8 < 12).
+    feeder.push_frames(8, 0.3);
+    // Flip atomic flag synchronously WITHOUT sending AudioControl::SetAwaitingConfirmation(true).
+    confirm_flag.store(true, Ordering::Release);
+    // Immediately inject >= hold_frames (20 frames) of speech + silence with ZERO sleep.
+    feeder.push_frames(20, 0.3);
+    feeder.push_frames(15, 0.0);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_utterance = false;
+    let mut saw_barge_in = false;
+    while Instant::now() < deadline && !saw_utterance {
+        match sup_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(SupervisorMsg::BargeIn { .. }) => saw_barge_in = true,
+            Ok(SupervisorMsg::UtteranceFinalized { pcm }) if !pcm.is_empty() => {
+                saw_utterance = true;
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
+
+    assert!(
+        !saw_barge_in,
+        "atomic awaiting_confirmation_flag must suppress Thinking barge-in before AudioControl drains"
+    );
+    assert!(
+        !active_cancel.is_cancelled(),
+        "active_cancel must NOT be cancelled when awaiting_confirmation_flag is true"
+    );
+    assert!(
+        saw_utterance,
+        "spoken confirmation audio must still finalize into UtteranceFinalized"
+    );
+
+    let _ = audio_tx.send(AudioControl::Shutdown);
+    audio_thread.join().expect("audio thread join");
+
+    // 2. End-to-end daemon test: inject >= hold_frames of speech the instant the atomic
+    //    confirmation flag flips true (before awaiting ToolConfirmRequested IPC delivery,
+    //    with ZERO sleep), verifying zero BargeIn and spoken confirmation approval.
+    let ws = TempWorkspace::new("confirm-race");
+    let executions = Arc::new(AtomicUsize::new(0));
+    let engine = LocalEngineAdapter::new(
+        MockStt::with_fixed("confirm"),
+        ToolCallingLlm { step: 0 },
+        MockTts::new(1, 160),
+    );
+    let (duplex, playback_ctrl, feeder) = BridgedMockDuplex::new();
+    let sleep_gate = SleepGate::new(ThresholdVad, NullDetector);
+    let turn_detector = VadSilenceTurnDetector::new(VadSilenceConfig {
+        silence_threshold_ms: 80,
+        min_utterance_ms: 40,
+        ..VadSilenceConfig::default()
+    });
+    let sup_cfg = SupervisorConfig {
+        soul_dir: SoulDir::new(ws.soul.clone()),
+        data_dir: ws.data.clone(),
+        llm_endpoint: "http://127.0.0.1:8080".to_owned(),
+        cooldowns: CooldownConfig {
+            post_wake: Duration::ZERO,
+            post_sleep: Duration::ZERO,
+        },
+        backend: VoiceBackend::Cascaded,
+        xai_voice: XAI_S2S_DEFAULT_VOICE.to_owned(),
+        xai_speed: XAI_S2S_DEFAULT_SPEED,
+        xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
+        barge_in: BargeInConfig::for_unit_tests(),
+        phrases: DefaultPhrases::default(),
+        tools: PersistedToolsConfig::default(),
+        cascaded: PersistedCascadedConfig {
+            allow_thinking_barge_in: true,
+            ..PersistedCascadedConfig::default()
+        },
+        key_store: ws.key_store(),
+        config_path: None,
+    };
+    let mut backends = ToolsBackends::default();
+    backends.extra_tools.push(Arc::new(ConfirmTestTool {
+        executions: Arc::clone(&executions),
+    }));
+    let daemon = ActorDaemon::spawn_with_tools(
+        sup_cfg,
+        duplex,
+        playback_ctrl,
+        sleep_gate,
+        turn_detector,
+        engine,
+        None,
+        Arc::new(DummyS2sProvider),
+        Arc::new(|_, _| Ok(None)),
+        backends,
+    );
+    let confirm_flag = daemon.tools_runtime().awaiting_confirmation_flag();
+
+    let listener = Listener::bind(&ws.socket).expect("bind");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let handle = daemon.handle();
+    let server = thread::spawn(move || serve_with_handle(&listener, &handle, &stop_bg));
+
+    let mut sub = Client::connect(&ws.socket).expect("sub");
+    sub.subscribe_events().expect("subscribe");
+    let mut ctl = Client::connect(&ws.socket).expect("ctl");
+
+    ctl.call(Command::WakeFromUi).expect("wake");
+    ctl.send_text_turn("run confirm action immediately")
+        .expect("turn");
+
+    // Spin until ConfirmationHub synchronously raises the atomic flag, then push speech
+    // IMMEDIATELY with zero sleep and without waiting for SetAwaitingConfirmation or IPC.
+    let wait_flag_deadline = Instant::now() + Duration::from_secs(3);
+    while !confirm_flag.load(Ordering::Acquire) && Instant::now() < wait_flag_deadline {
+        thread::yield_now();
+    }
+    assert!(
+        confirm_flag.load(Ordering::Acquire),
+        "awaiting_confirmation_flag must flip true synchronously on tool confirmation"
+    );
+    feeder.push_frames(20, 0.3);
+    feeder.push_frames(15, 0.0);
+
+    let mut saw_barge_in = false;
+    let mut saw_approved = false;
+    let completed = wait_for_event(&mut sub, Duration::from_secs(5), |e| {
+        match e {
+            DaemonEvent::BargeIn => saw_barge_in = true,
+            DaemonEvent::ToolConfirmResolved { approved: true, .. } => saw_approved = true,
+            DaemonEvent::TurnCompleted { .. } => return true,
+            _ => {}
+        }
+        false
+    });
+    assert!(
+        !saw_barge_in,
+        "zero-sleep speech during confirmation registration must NOT fire Thinking barge-in"
+    );
+    assert!(
+        saw_approved,
+        "spoken confirmation must resolve approved: true"
     );
     assert_eq!(executions.load(Ordering::Acquire), 1);
     assert!(matches!(
