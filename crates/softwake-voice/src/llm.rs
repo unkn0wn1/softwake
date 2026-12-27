@@ -1,16 +1,24 @@
-//! Local LLM streaming client (`LocalLlmClient`), chat message types,
-//! `LlmBackend` trait, and CI-safe [`MockLlm`].
+//! OpenAI-compatible HTTP SSE streaming LLM client (`OpenAiCompatLlmClient`,
+//! aliased as `LocalLlmClient`), chat message types, `LlmBackend` trait, and
+//! CI-safe [`MockLlm`].
 //!
-//! Uses `ureq` 2.x over plain localhost HTTP (`http://127.0.0.1:<port>/v1/chat/completions`)
-//! with zero TLS bloat by default. Enable the `https` crate feature when pointing
-//! at a custom HTTPS endpoint.
+//! Uses `ureq` 2.x with `.redirects(0)`, defensive `3xx` rejection, sub-second
+//! [`CancelToken`] polling without `tokio`, dynamic [`BearerResolver`] support,
+//! and strict secret redaction in `Debug` output and errors. Enable the `https`
+//! crate feature when targeting HTTPS endpoints.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 use std::io::{BufRead, BufReader};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::llm_http::BearerResolver;
+use crate::llm_http::{
+    collect_secrets, debug_redacted_headers, post_sse_cancellable, read_line_cancellable,
+    redact_secrets, resolve_credential,
+};
 use crate::traits::{CancelToken, VoiceError};
 
 /// Role of one message in an OpenAI-compatible chat request.
@@ -254,41 +262,84 @@ pub trait LlmBackend {
     fn shutdown(&mut self) {}
 }
 
-/// Configuration for [`LocalLlmClient`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct LocalLlmConfig {
+/// Configuration for [`OpenAiCompatLlmClient`] (also aliased as [`LocalLlmConfig`]).
+#[derive(Clone)]
+pub struct OpenAiCompatLlmConfig {
     /// Full OpenAI-compatible chat completions URL
     /// (default: `"http://127.0.0.1:8080/v1/chat/completions"`).
     pub endpoint: String,
     /// Model identifier sent in the JSON payload (default: `"local-model"`).
     pub model: String,
-    /// Sampling temperature (default: `0.7`).
-    pub temperature: f32,
+    /// Optional sampling temperature (default: `Some(0.7)`).
+    ///
+    /// Set to `None` to omit `"temperature"` from the request JSON (required by
+    /// reasoning models such as `OpenAI` `o1`/`o3`/`o4-mini`).
+    pub temperature: Option<f32>,
     /// Optional response token cap (default: `Some(512)`).
     pub max_tokens: Option<u32>,
-    /// Optional bearer token for custom endpoints.
+    /// Send `max_completion_tokens` instead of `max_tokens` (default: `false`).
+    ///
+    /// Enable for `OpenAI` reasoning models that reject `max_tokens`.
+    pub use_max_completion_tokens: bool,
+    /// Optional static bearer token for custom/cloud endpoints (redacted in `Debug`).
     pub api_key: Option<String>,
+    /// Optional dynamic per-request bearer token resolver (takes precedence over
+    /// `api_key` when it returns `Ok(Some(non_empty))`).
+    pub bearer_resolver: Option<BearerResolver>,
+    /// Extra HTTP headers attached to every request (e.g. `OpenRouter` `HTTP-Referer`,
+    /// `X-Title`). Sensitive headers are redacted in `Debug` output and errors.
+    pub extra_headers: Vec<(String, String)>,
     /// TCP connect timeout (default: `5 s`).
     pub connect_timeout: Duration,
-    /// Per-read socket timeout while streaming SSE (default: `60 s`).
+    /// Overall idle read timeout while streaming SSE (default: `60 s`).
     pub read_timeout: Duration,
 }
 
-impl Default for LocalLlmConfig {
+/// Backward-compatible alias for [`OpenAiCompatLlmConfig`].
+pub type LocalLlmConfig = OpenAiCompatLlmConfig;
+
+impl fmt::Debug for OpenAiCompatLlmConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpenAiCompatLlmConfig")
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("temperature", &self.temperature)
+            .field("max_tokens", &self.max_tokens)
+            .field("use_max_completion_tokens", &self.use_max_completion_tokens)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field(
+                "bearer_resolver",
+                &self.bearer_resolver.as_ref().map(|_| "<resolver>"),
+            )
+            .field(
+                "extra_headers",
+                &debug_redacted_headers(&self.extra_headers),
+            )
+            .field("connect_timeout", &self.connect_timeout)
+            .field("read_timeout", &self.read_timeout)
+            .finish()
+    }
+}
+
+impl Default for OpenAiCompatLlmConfig {
     fn default() -> Self {
         Self {
             endpoint: "http://127.0.0.1:8080/v1/chat/completions".to_owned(),
             model: "local-model".to_owned(),
-            temperature: 0.7,
+            temperature: Some(0.7),
             max_tokens: Some(512),
+            use_max_completion_tokens: false,
             api_key: None,
+            bearer_resolver: None,
+            extra_headers: Vec::new(),
             connect_timeout: Duration::from_secs(5),
             read_timeout: Duration::from_secs(60),
         }
     }
 }
 
-impl LocalLlmConfig {
+impl OpenAiCompatLlmConfig {
     /// Create a config pointing at `endpoint` (accepts either a base URL like
     /// `http://127.0.0.1:8080` or a full `/v1/chat/completions` URL).
     #[must_use]
@@ -297,6 +348,41 @@ impl LocalLlmConfig {
             endpoint: normalize_chat_completions_url(endpoint.as_ref()),
             ..Self::default()
         }
+    }
+
+    /// Attach a static bearer API key.
+    #[must_use]
+    pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
+        self.api_key = Some(api_key.into());
+        self
+    }
+
+    /// Attach a dynamic per-request [`BearerResolver`].
+    #[must_use]
+    pub fn with_bearer_resolver(mut self, resolver: BearerResolver) -> Self {
+        self.bearer_resolver = Some(resolver);
+        self
+    }
+
+    /// Append an extra HTTP header (e.g. `HTTP-Referer`, `X-Title`).
+    #[must_use]
+    pub fn with_extra_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Override optional sampling temperature (`None` omits `temperature` from JSON).
+    #[must_use]
+    pub const fn with_temperature(mut self, temperature: Option<f32>) -> Self {
+        self.temperature = temperature;
+        self
+    }
+
+    /// Toggle whether `max_tokens` is serialized as `max_completion_tokens`.
+    #[must_use]
+    pub const fn with_max_completion_tokens(mut self, enabled: bool) -> Self {
+        self.use_max_completion_tokens = enabled;
+        self
     }
 }
 
@@ -332,9 +418,12 @@ struct ChatCompletionRequest<'a> {
     model: &'a str,
     messages: &'a [ChatMessage],
     stream: bool,
-    temperature: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<OpenAiToolSpec<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -402,13 +491,29 @@ fn accumulate_tool_call_deltas(
         });
         if let Some(id) = tc.id {
             if !id.is_empty() {
-                entry.id.push_str(&id);
+                if entry.id.is_empty() {
+                    entry.id = id;
+                } else if entry.id == id {
+                    // Ignore exact repeat of the full tool call ID emitted by cloud providers.
+                } else if id.starts_with(&entry.id) {
+                    entry.id = id;
+                } else {
+                    entry.id.push_str(&id);
+                }
             }
         }
         if let Some(func) = tc.function {
             if let Some(name) = func.name {
                 if !name.is_empty() {
-                    entry.name.push_str(&name);
+                    if entry.name.is_empty() {
+                        entry.name = name;
+                    } else if entry.name == name {
+                        // Ignore exact repeat of the full function name emitted by cloud providers.
+                    } else if name.starts_with(&entry.name) {
+                        entry.name = name;
+                    } else {
+                        entry.name.push_str(&name);
+                    }
                 }
             }
             if let Some(args) = func.arguments {
@@ -420,22 +525,29 @@ fn accumulate_tool_call_deltas(
     }
 }
 
-fn parse_sse_stream<R: BufRead>(
+fn parse_sse_stream_with_timeout<R: BufRead>(
     mut reader: R,
     cancel: &CancelToken,
+    idle_timeout: Duration,
+    secrets: &[&str],
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<LlmStepOutput, VoiceError> {
     let mut line = String::new();
     let mut full_reply = String::new();
     let mut tool_calls_by_index: BTreeMap<usize, ToolCall> = BTreeMap::new();
+    let mut last_activity = Instant::now();
 
     loop {
         cancel.check()?;
-        line.clear();
-        let bytes_read = reader
-            .read_line(&mut line)
-            .map_err(|err| VoiceError::Llm(format!("SSE read error: {err}")))?;
-        if bytes_read == 0 {
+        let got_line = read_line_cancellable(
+            &mut reader,
+            &mut line,
+            cancel,
+            &mut last_activity,
+            idle_timeout,
+            secrets,
+        )?;
+        if !got_line {
             break;
         }
         cancel.check()?;
@@ -453,13 +565,16 @@ fn parse_sse_stream<R: BufRead>(
             break;
         }
 
-        let chunk: SseChunk = serde_json::from_str(data)
-            .map_err(|err| VoiceError::Llm(format!("malformed SSE JSON chunk ({err}): {data}")))?;
+        let chunk: SseChunk = serde_json::from_str(data).map_err(|err| {
+            let safe_data = redact_secrets(data, secrets);
+            VoiceError::Llm(format!("malformed SSE JSON chunk ({err}): {safe_data}"))
+        })?;
         if let Some(err_payload) = chunk.error {
             let msg = err_payload
                 .message
                 .unwrap_or_else(|| "unknown server error".to_owned());
-            return Err(VoiceError::Llm(format!("LLM stream error: {msg}")));
+            let safe_msg = redact_secrets(&msg, secrets);
+            return Err(VoiceError::Llm(format!("LLM stream error: {safe_msg}")));
         }
 
         if let Some(choice) = chunk.choices.into_iter().next() {
@@ -501,27 +616,44 @@ fn parse_sse_stream<R: BufRead>(
     })
 }
 
-/// OpenAI-compatible HTTP SSE streaming LLM client built on `ureq` 2.x.
-#[derive(Debug, Clone)]
-pub struct LocalLlmClient {
-    config: LocalLlmConfig,
-    agent: ureq::Agent,
+#[cfg(test)]
+fn parse_sse_stream<R: BufRead>(
+    reader: R,
+    cancel: &CancelToken,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<LlmStepOutput, VoiceError> {
+    parse_sse_stream_with_timeout(reader, cancel, Duration::from_secs(60), &[], on_delta)
 }
 
-impl LocalLlmClient {
-    /// Construct a new client with the provided [`LocalLlmConfig`].
+/// OpenAI-compatible HTTP SSE streaming LLM client built on `ureq` 2.x
+/// (also aliased as [`LocalLlmClient`]).
+#[derive(Clone)]
+pub struct OpenAiCompatLlmClient {
+    config: OpenAiCompatLlmConfig,
+}
+
+/// Backward-compatible alias for [`OpenAiCompatLlmClient`].
+pub type LocalLlmClient = OpenAiCompatLlmClient;
+
+impl fmt::Debug for OpenAiCompatLlmClient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpenAiCompatLlmClient")
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+impl OpenAiCompatLlmClient {
+    /// Construct a new client with the provided [`OpenAiCompatLlmConfig`].
     #[must_use]
-    pub fn new(config: LocalLlmConfig) -> Self {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(config.connect_timeout)
-            .timeout_read(config.read_timeout)
-            .build();
-        Self { config, agent }
+    pub const fn new(config: OpenAiCompatLlmConfig) -> Self {
+        Self { config }
     }
 
     /// Active client configuration.
     #[must_use]
-    pub const fn config(&self) -> &LocalLlmConfig {
+    pub const fn config(&self) -> &OpenAiCompatLlmConfig {
         &self.config
     }
 
@@ -531,7 +663,7 @@ impl LocalLlmClient {
     }
 }
 
-impl LlmBackend for LocalLlmClient {
+impl LlmBackend for OpenAiCompatLlmClient {
     fn stream_chat(
         &mut self,
         messages: &[ChatMessage],
@@ -568,53 +700,55 @@ impl LlmBackend for LocalLlmClient {
             (Some(specs), Some("auto"))
         };
 
+        let (max_tokens, max_completion_tokens) = if self.config.use_max_completion_tokens {
+            (None, self.config.max_tokens)
+        } else {
+            (self.config.max_tokens, None)
+        };
+
         let payload = ChatCompletionRequest {
             model: &self.config.model,
             messages,
             stream: true,
             temperature: self.config.temperature,
-            max_tokens: self.config.max_tokens,
+            max_tokens,
+            max_completion_tokens,
             tools: wire_tools,
             tool_choice,
         };
         let body = serde_json::to_string(&payload)?;
 
-        let mut request = self
-            .agent
-            .post(&self.config.endpoint)
-            .set("Content-Type", "application/json")
-            .set("Accept", "text/event-stream");
-        if let Some(key) = &self.config.api_key {
-            request = request.set("Authorization", &format!("Bearer {key}"));
+        let bearer = resolve_credential(
+            self.config.bearer_resolver.as_ref(),
+            self.config.api_key.as_deref(),
+        )?;
+        let secrets = collect_secrets(
+            bearer.as_deref(),
+            self.config.api_key.as_deref(),
+            &self.config.extra_headers,
+        );
+
+        let mut headers = Vec::with_capacity(self.config.extra_headers.len() + 3);
+        headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
+        headers.push(("Accept".to_owned(), "text/event-stream".to_owned()));
+        if let Some(token) = &bearer {
+            headers.push(("Authorization".to_owned(), format!("Bearer {token}")));
+        }
+        for (name, value) in &self.config.extra_headers {
+            headers.push((name.clone(), value.clone()));
         }
 
-        let response = match request.send_string(&body) {
-            Ok(resp) => resp,
-            Err(ureq::Error::Status(status, resp)) => {
-                let snippet = resp
-                    .into_string()
-                    .unwrap_or_default()
-                    .chars()
-                    .take(256)
-                    .collect::<String>();
-                return Err(VoiceError::Llm(format!(
-                    "LLM endpoint {} returned HTTP {status}: {}",
-                    self.config.endpoint,
-                    snippet.trim()
-                )));
-            }
-            Err(ureq::Error::Transport(err)) => {
-                return Err(VoiceError::Llm(format!(
-                    "failed to reach LLM endpoint {}: {err}",
-                    self.config.endpoint
-                )));
-            }
-        };
-
-        cancel.check()?;
-
-        let reader = BufReader::new(response.into_reader());
-        parse_sse_stream(reader, cancel, on_delta)
+        let stream = post_sse_cancellable(
+            &self.config.endpoint,
+            &headers,
+            &body,
+            &secrets,
+            self.config.connect_timeout,
+            self.config.read_timeout,
+            cancel,
+        )?;
+        let reader = BufReader::new(stream);
+        parse_sse_stream_with_timeout(reader, cancel, self.config.read_timeout, &secrets, on_delta)
     }
 }
 
@@ -1092,5 +1226,331 @@ mod tests {
         assert_eq!(tool_val["name"], "capture_screen");
         assert_eq!(tool_val["content"], "Syntax error on line 4");
         assert!(tool_val.get("tool_calls").is_none());
+    }
+
+    #[test]
+    fn sse_parser_deduplicates_repeated_tool_call_id_and_name() {
+        let stream = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_abc123\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_abc123\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"\\\"Austin\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_abc123\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let cancel = CancelToken::new();
+        let out = parse_sse_stream(stream.as_bytes(), &cancel, &mut |_| {}).expect("parse sse");
+
+        assert_eq!(
+            out.tool_calls,
+            vec![ToolCall {
+                id: "call_abc123".to_owned(),
+                name: "get_weather".to_owned(),
+                arguments: r#"{"city":"Austin"}"#.to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn openai_compat_debug_redacts_api_key_and_sensitive_headers() {
+        let cfg = super::OpenAiCompatLlmConfig::for_endpoint("http://127.0.0.1:8080")
+            .with_api_key("sk-super-secret-key-999")
+            .with_bearer_resolver(Arc::new(|| Ok(Some("oauth-live-token".to_owned()))))
+            .with_extra_header("HTTP-Referer", "https://softwake.app")
+            .with_extra_header("X-Title", "Softwake")
+            .with_extra_header("Authorization", "Bearer extra-secret-auth")
+            .with_extra_header("x-api-key", "extra-x-api-secret")
+            .with_extra_header("x-goog-api-key", "extra-goog-secret");
+        let client = super::OpenAiCompatLlmClient::new(cfg.clone());
+
+        let cfg_debug = format!("{cfg:?}");
+        let client_debug = format!("{client:?}");
+        for rendered in [&cfg_debug, &client_debug] {
+            assert!(!rendered.contains("sk-super-secret-key-999"), "{rendered}");
+            assert!(!rendered.contains("extra-secret-auth"), "{rendered}");
+            assert!(!rendered.contains("extra-x-api-secret"), "{rendered}");
+            assert!(!rendered.contains("extra-goog-secret"), "{rendered}");
+            assert!(rendered.contains("<redacted>"), "{rendered}");
+            assert!(rendered.contains("HTTP-Referer"), "{rendered}");
+            assert!(rendered.contains("https://softwake.app"), "{rendered}");
+            assert!(rendered.contains("X-Title"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn openai_compat_uses_dynamic_bearer_resolver_and_falls_back_to_static_key() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let handle = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let req = read_http_request(&mut stream);
+                captured_srv.lock().expect("lock").push(req);
+                let body =
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(http.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let cfg = super::OpenAiCompatLlmConfig::for_endpoint(format!("http://{addr}"))
+            .with_api_key("static-fallback-key")
+            .with_bearer_resolver(Arc::new(move || {
+                match calls_cb.fetch_add(1, Ordering::SeqCst) {
+                    0 => Ok(Some("dynamic-tok-1".to_owned())),
+                    1 => Ok(Some("dynamic-tok-2".to_owned())),
+                    _ => Ok(None),
+                }
+            }));
+
+        let mut client = super::OpenAiCompatLlmClient::new(cfg);
+        let cancel = CancelToken::new();
+        for _ in 0..3 {
+            let reply = client
+                .stream_chat(&[ChatMessage::user("ping")], &cancel, &mut |_| {})
+                .expect("stream");
+            assert_eq!(reply, "ok");
+        }
+        handle.join().expect("server");
+
+        let reqs = captured.lock().expect("lock");
+        assert!(
+            reqs[0]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer dynamic-tok-1"),
+            "{}",
+            reqs[0]
+        );
+        assert!(
+            reqs[1]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer dynamic-tok-2"),
+            "{}",
+            reqs[1]
+        );
+        assert!(
+            reqs[2]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer static-fallback-key"),
+            "{}",
+            reqs[2]
+        );
+    }
+
+    #[test]
+    fn openai_compat_supports_max_completion_tokens_omitted_temperature_and_extra_headers() {
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            *captured_srv.lock().expect("lock") = read_http_request(&mut stream);
+            let body =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"reasoned\"}}]}\n\ndata: [DONE]\n\n";
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(http.as_bytes());
+            let _ = stream.flush();
+        });
+
+        let mut cfg = super::OpenAiCompatLlmConfig::for_endpoint(format!("http://{addr}"))
+            .with_temperature(None)
+            .with_max_completion_tokens(true)
+            .with_extra_header("HTTP-Referer", "https://softwake.app")
+            .with_extra_header("X-Title", "Softwake");
+        cfg.model = "o3-mini".to_owned();
+        cfg.max_tokens = Some(2048);
+
+        let mut client = super::OpenAiCompatLlmClient::new(cfg);
+        let cancel = CancelToken::new();
+        let reply = client
+            .stream_chat(&[ChatMessage::user("think")], &cancel, &mut |_| {})
+            .expect("stream");
+        handle.join().expect("server");
+
+        assert_eq!(reply, "reasoned");
+        let raw_http = captured.lock().expect("lock").clone();
+        let (raw_headers, raw_body) = raw_http.split_once("\r\n\r\n").unwrap_or(("", ""));
+        let lower_headers = raw_headers.to_ascii_lowercase();
+        assert!(
+            lower_headers.contains("http-referer: https://softwake.app"),
+            "{raw_headers}"
+        );
+        assert!(lower_headers.contains("x-title: softwake"), "{raw_headers}");
+
+        let parsed: Value = serde_json::from_str(raw_body).expect("json body");
+        assert!(parsed.get("temperature").is_none(), "{parsed}");
+        assert!(parsed.get("max_tokens").is_none(), "{parsed}");
+        assert_eq!(parsed["max_completion_tokens"], 2048);
+        assert_eq!(parsed["model"], "o3-mini");
+    }
+
+    #[test]
+    fn openai_compat_rejects_302_and_307_redirects_without_contacting_location() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for status_line in ["302 Found", "307 Temporary Redirect"] {
+            let target_listener = TcpListener::bind("127.0.0.1:0").expect("bind target");
+            let target_addr = target_listener.local_addr().expect("target addr");
+            target_listener
+                .set_nonblocking(true)
+                .expect("nonblocking target");
+            let target_hits = Arc::new(AtomicUsize::new(0));
+            let target_hits_srv = Arc::clone(&target_hits);
+            let target_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let target_stop_srv = Arc::clone(&target_stop);
+
+            let target_handle = thread::spawn(move || {
+                while !target_stop_srv.load(Ordering::Relaxed) {
+                    if target_listener.accept().is_ok() {
+                        target_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            });
+
+            let http = format!(
+                "HTTP/1.1 {status_line}\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let (redirect_base, redirect_handle) = spawn_single_response_server(http);
+
+            let cfg = super::OpenAiCompatLlmConfig::for_endpoint(redirect_base)
+                .with_api_key("sk-do-not-leak");
+            let mut client = super::OpenAiCompatLlmClient::new(cfg);
+            let cancel = CancelToken::new();
+            let err = client
+                .stream_chat(&[ChatMessage::user("hi")], &cancel, &mut |_| {})
+                .expect_err("redirect must be rejected");
+
+            redirect_handle.join().expect("redirect server");
+            target_stop.store(true, Ordering::Relaxed);
+            target_handle.join().expect("target server");
+
+            assert!(
+                matches!(err, VoiceError::Llm(ref msg) if msg.contains("redirect")),
+                "expected redirect error for {status_line}, got: {err:?}"
+            );
+            assert_eq!(
+                target_hits.load(Ordering::SeqCst),
+                0,
+                "redirect target must receive 0 requests"
+            );
+        }
+    }
+
+    #[test]
+    fn openai_compat_cancels_stalled_sse_stream_within_500ms() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let release_server = Arc::new(AtomicBool::new(false));
+        let release_srv = Arc::clone(&release_server);
+
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = read_http_request(&mut stream);
+            let header =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            let first = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n";
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(first.as_bytes());
+            let _ = stream.flush();
+            // Hold socket open without sending more bytes until the test finishes.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !release_srv.load(Ordering::Relaxed) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let mut cfg = super::OpenAiCompatLlmConfig::for_endpoint(format!("http://{addr}"));
+        cfg.read_timeout = Duration::from_secs(10);
+        let mut client = super::OpenAiCompatLlmClient::new(cfg);
+
+        let cancel = CancelToken::new();
+        let cancel_trigger = cancel.clone();
+        let cancel_started = Arc::new(Mutex::new(None::<Instant>));
+        let cancel_started_cb = Arc::clone(&cancel_started);
+
+        let err = client
+            .stream_chat(&[ChatMessage::user("stall")], &cancel, &mut |_delta| {
+                let trigger = cancel_trigger.clone();
+                let started = Arc::clone(&cancel_started_cb);
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(50));
+                    *started.lock().expect("lock") = Some(Instant::now());
+                    trigger.cancel();
+                });
+            })
+            .expect_err("stalled stream must cancel");
+
+        let elapsed = cancel_started
+            .lock()
+            .expect("lock")
+            .expect("cancel timestamp")
+            .elapsed();
+        release_server.store(true, Ordering::Relaxed);
+        handle.join().expect("server");
+
+        assert!(matches!(err, VoiceError::Cancelled), "got {err:?}");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "expected cancel within 500ms, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn openai_compat_redacts_secret_in_401_error_message() {
+        let body = r#"{"error":{"message":"Invalid key sk-secret-401-leak"}}"#;
+        let http = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (base_url, handle) = spawn_single_response_server(http);
+        let cfg =
+            super::OpenAiCompatLlmConfig::for_endpoint(base_url).with_api_key("sk-secret-401-leak");
+        let mut client = super::OpenAiCompatLlmClient::new(cfg);
+        let cancel = CancelToken::new();
+
+        let err = client
+            .stream_chat(&[ChatMessage::user("hi")], &cancel, &mut |_| {})
+            .expect_err("401 should fail");
+        handle.join().expect("server");
+
+        let msg = err.to_string();
+        assert!(msg.contains("401"), "{msg}");
+        assert!(!msg.contains("sk-secret-401-leak"), "{msg}");
+        assert!(msg.contains("<redacted>"), "{msg}");
+    }
+
+    #[cfg(not(feature = "https"))]
+    #[test]
+    fn openai_compat_https_without_feature_returns_actionable_error() {
+        let mut client = super::OpenAiCompatLlmClient::new(
+            super::OpenAiCompatLlmConfig::for_endpoint("https://api.openai.com/v1"),
+        );
+        let cancel = CancelToken::new();
+        let err = client
+            .stream_chat(&[ChatMessage::user("hi")], &cancel, &mut |_| {})
+            .expect_err("https without feature must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("https"), "{msg}");
     }
 }

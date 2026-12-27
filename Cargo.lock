@@ -3878,14 +3878,19 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "ort",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sherpa-onnx",
+ "socket2",
  "softwake-tools",
  "thiserror 2.0.19",
  "tracing",
  "tungstenite",
  "ureq",
+ "url",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
