@@ -15,13 +15,14 @@
 
 use std::fmt::Write as _;
 use std::io::{self, BufRead, ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use socket2::{Domain, Protocol, Socket, Type};
 use url::Url;
 
 use crate::traits::{CancelToken, VoiceError};
@@ -37,6 +38,18 @@ pub(crate) const SSE_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// promptly even before/without `shutdown(Shutdown::Both)`, while preserving full
 /// multi-second cloud TTFT up to `read_timeout`.
 const SOCKET_READ_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Maximum poll slice while waiting for a non-blocking TCP `connect()` handshake
+/// to complete or observe cancellation.
+const CONNECT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Initial short poll slice for non-blocking TCP connect so local loopback handshakes
+/// settle in `< 2 ms` while blackholed connections quickly back off to `25 ms`.
+const INITIAL_CONNECT_POLL_INTERVAL: Duration = Duration::from_millis(1);
+
+/// Bounded wait used by `cleanup_worker` to join the `softwake-llm-sse` thread after
+/// cancellation/timeout without hanging indefinitely on an unresponsive OS DNS resolver.
+const CLEANUP_JOIN_TIMEOUT: Duration = Duration::from_millis(400);
 
 /// Default socket write timeout for outbound LLM HTTP requests.
 pub(crate) const DEFAULT_LLM_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -68,17 +81,41 @@ fn take_test_worker_exit_hook() -> Option<mpsc::Sender<()>> {
 }
 
 struct WorkerExitGuard {
+    done: Arc<(Mutex<bool>, Condvar)>,
     #[cfg(test)]
     exit_tx: Option<mpsc::Sender<()>>,
 }
 
 impl Drop for WorkerExitGuard {
     fn drop(&mut self) {
+        let (lock, cvar) = &*self.done;
+        {
+            let mut finished = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            *finished = true;
+        }
+        cvar.notify_all();
         #[cfg(test)]
         if let Some(tx) = self.exit_tx.take() {
             let _ = tx.send(());
         }
     }
+}
+
+fn wait_for_worker_done(done: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
+    let (lock, cvar) = done;
+    let deadline = Instant::now() + timeout;
+    let mut finished = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    while !*finished {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let (next, _) = cvar
+            .wait_timeout(finished, remaining)
+            .unwrap_or_else(PoisonError::into_inner);
+        finished = next;
+    }
+    true
 }
 
 /// Guard `https://` requests when compiled without the `https` crate feature.
@@ -936,12 +973,103 @@ fn build_http_request_bytes(
     Ok(req.into_bytes())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectPoll {
+    Pending,
+    Connected,
+}
+
+fn is_connect_in_progress(err: &io::Error) -> bool {
+    if err.kind() == ErrorKind::WouldBlock {
+        return true;
+    }
+    // Linux EINPROGRESS (115), macOS/BSD EINPROGRESS (36),
+    // Windows WSAEWOULDBLOCK (10035) and WSAEINPROGRESS (10036).
+    matches!(err.raw_os_error(), Some(36 | 115 | 10_035 | 10_036))
+}
+
+fn poll_connect_until_ready<F>(
+    deadline: Instant,
+    cancel: &CancelToken,
+    aborted: &AtomicBool,
+    mut poll_step: F,
+) -> io::Result<()>
+where
+    F: FnMut() -> io::Result<ConnectPoll>,
+{
+    let mut poll_sleep = INITIAL_CONNECT_POLL_INTERVAL;
+    loop {
+        if is_aborted(cancel, aborted) {
+            return Err(io::Error::new(ErrorKind::Interrupted, "request cancelled"));
+        }
+        match poll_step()? {
+            ConnectPoll::Connected => return Ok(()),
+            ConnectPoll::Pending => {}
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(ErrorKind::TimedOut, "TCP connect timed out"));
+        }
+        thread::sleep(poll_sleep.min(remaining));
+        poll_sleep = poll_sleep.saturating_mul(2).min(CONNECT_POLL_INTERVAL);
+    }
+}
+
+fn connect_addr_cancellable(
+    addr: SocketAddr,
+    deadline: Instant,
+    cancel: &CancelToken,
+    aborted: &AtomicBool,
+) -> io::Result<TcpStream> {
+    if is_aborted(cancel, aborted) {
+        return Err(io::Error::new(ErrorKind::Interrupted, "request cancelled"));
+    }
+    if Instant::now() >= deadline {
+        return Err(io::Error::new(ErrorKind::TimedOut, "TCP connect timed out"));
+    }
+
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_nonblocking(true)?;
+
+    match socket.connect(&addr.into()) {
+        Ok(()) => {
+            socket.set_nonblocking(false)?;
+            return Ok(TcpStream::from(socket));
+        }
+        Err(err) if is_connect_in_progress(&err) => {}
+        Err(err) => return Err(err),
+    }
+
+    // Keep the single SYN handshake in flight while polling for completion,
+    // fast error (`ECONNREFUSED`), deadline expiry, or cancellation.
+    // Dropping `socket` on cancel/error aborts the in-flight SYN immediately.
+    poll_connect_until_ready(deadline, cancel, aborted, || {
+        if let Some(err) = socket.take_error()? {
+            return Err(err);
+        }
+        if socket.peer_addr().is_ok() {
+            // Belt-and-suspenders SO_ERROR check on Linux/Windows before adopting socket.
+            if let Some(err) = socket.take_error()? {
+                return Err(err);
+            }
+            return Ok(ConnectPoll::Connected);
+        }
+        Ok(ConnectPoll::Pending)
+    })?;
+
+    socket.set_nonblocking(false)?;
+    Ok(TcpStream::from(socket))
+}
+
 fn connect_tcp_cancellable(
     parsed: &Url,
     connect_timeout: Duration,
     cancel: &CancelToken,
     aborted: &AtomicBool,
 ) -> io::Result<TcpStream> {
+    if is_aborted(cancel, aborted) {
+        return Err(io::Error::new(ErrorKind::Interrupted, "request cancelled"));
+    }
     let addrs = parsed.socket_addrs(|| None)?;
     if addrs.is_empty() {
         return Err(io::Error::new(
@@ -956,13 +1084,17 @@ fn connect_tcp_cancellable(
         if is_aborted(cancel, aborted) {
             return Err(io::Error::new(ErrorKind::Interrupted, "request cancelled"));
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if Instant::now() >= deadline {
             return Err(io::Error::new(ErrorKind::TimedOut, "TCP connect timed out"));
         }
-        match TcpStream::connect_timeout(&addr, remaining) {
+        match connect_addr_cancellable(addr, deadline, cancel, aborted) {
             Ok(stream) => return Ok(stream),
-            Err(err) => last_err = Some(err),
+            Err(err) => {
+                if is_aborted(cancel, aborted) {
+                    return Err(io::Error::new(ErrorKind::Interrupted, "request cancelled"));
+                }
+                last_err = Some(err);
+            }
         }
     }
 
@@ -1082,6 +1214,8 @@ pub(crate) fn post_sse_cancellable(
     let aborted_worker = Arc::clone(&aborted);
     let socket_slot = Arc::new(Mutex::new(SharedSocket::default()));
     let socket_worker = Arc::clone(&socket_slot);
+    let worker_done = Arc::new((Mutex::new(false), Condvar::new()));
+    let worker_done_bg = Arc::clone(&worker_done);
 
     let (header_tx, header_rx) = mpsc::sync_channel::<Result<(), VoiceError>>(1);
     let (body_tx, body_rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(16);
@@ -1093,6 +1227,7 @@ pub(crate) fn post_sse_cancellable(
         .name("softwake-llm-sse".to_owned())
         .spawn(move || {
             let _exit_guard = WorkerExitGuard {
+                done: worker_done_bg,
                 #[cfg(test)]
                 exit_tx: test_exit_tx,
             };
@@ -1296,7 +1431,7 @@ pub(crate) fn post_sse_cancellable(
     let cleanup_worker = |worker: JoinHandle<()>, force_join: bool| {
         aborted.store(true, Ordering::Release);
         let had_socket = shutdown_socket(&socket_slot);
-        if force_join || had_socket {
+        if force_join || had_socket || wait_for_worker_done(&worker_done, CLEANUP_JOIN_TIMEOUT) {
             let _ = worker.join();
         }
     };
@@ -1413,7 +1548,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        TEST_WORKER_EXIT_HOOK, collect_secrets, debug_redacted_headers, is_sensitive_header_name,
+        ConnectPoll, TEST_WORKER_EXIT_HOOK, collect_secrets, connect_tcp_cancellable,
+        debug_redacted_headers, is_sensitive_header_name, poll_connect_until_ready,
         read_line_cancellable, redact_secrets,
     };
     use crate::llm::{ChatMessage, LlmBackend, OpenAiCompatLlmClient, OpenAiCompatLlmConfig};
@@ -1759,5 +1895,163 @@ mod tests {
 
         release_server.store(true, Ordering::Release);
         server.join().expect("server");
+    }
+
+    #[test]
+    fn blackholed_tcp_connect_cancel_exits_worker_promptly() {
+        let mut cfg = OpenAiCompatLlmConfig::for_endpoint("http://192.0.2.1:9");
+        cfg.connect_timeout = Duration::from_secs(5);
+        cfg.read_timeout = Duration::from_secs(5);
+        let mut client = OpenAiCompatLlmClient::new(cfg);
+
+        let cancel = CancelToken::new();
+        let exit_rx = install_worker_exit_hook();
+
+        let cancel_trigger = cancel.clone();
+        let cancel_at = Arc::new(std::sync::Mutex::new(None::<Instant>));
+        let cancel_at_bg = Arc::clone(&cancel_at);
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            *cancel_at_bg.lock().expect("lock") = Some(Instant::now());
+            cancel_trigger.cancel();
+        });
+
+        let err = client
+            .stream_chat(&[ChatMessage::user("blackhole")], &cancel, &mut |_| {})
+            .expect_err("blackholed connect must cancel or fail");
+
+        // Some offline sandboxes immediately return NetworkUnreachable/HostUnreachable
+        // for TEST-NET-1 (192.0.2.1) before the 100ms cancel fires; handle gracefully
+        // while still asserting prompt worker exit.
+        let cancelled_timestamp = *cancel_at.lock().expect("lock");
+        if cancelled_timestamp.is_none() {
+            if let VoiceError::Llm(ref msg) = err {
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("unreachable")
+                    || lower.contains("no route")
+                    || lower.contains("refused")
+                    || lower.contains("permission denied")
+                {
+                    assert!(
+                        exit_rx.recv_timeout(Duration::from_millis(400)).is_ok(),
+                        "worker should exit promptly on immediate route error"
+                    );
+                    canceller.join().expect("canceller");
+                    return;
+                }
+            }
+        }
+
+        canceller.join().expect("canceller");
+        let cancelled_at = cancel_at
+            .lock()
+            .expect("lock")
+            .expect("cancel timestamp recorded");
+        assert!(matches!(err, VoiceError::Cancelled), "got {err:?}");
+        assert!(
+            cancelled_at.elapsed() < Duration::from_millis(400),
+            "stream_chat cancel during TCP connect took {:?}",
+            cancelled_at.elapsed()
+        );
+        assert!(
+            exit_rx.recv_timeout(Duration::from_millis(400)).is_ok(),
+            "softwake-llm-sse worker remained alive after blackholed TCP connect cancel"
+        );
+        assert!(
+            cancelled_at.elapsed() < Duration::from_millis(400),
+            "worker exit exceeded 400ms budget: {:?}",
+            cancelled_at.elapsed()
+        );
+    }
+
+    #[test]
+    fn connect_poll_loop_cancels_deterministically_and_propagates_errors_and_timeout() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Deterministic cancel while connect remains in-flight (5s timeout, cancel at 60ms).
+        let cancel = CancelToken::new();
+        let aborted = AtomicBool::new(false);
+        let polls = AtomicUsize::new(0);
+        let cancel_trigger = cancel.clone();
+        let cancel_at = Arc::new(std::sync::Mutex::new(None::<Instant>));
+        let cancel_at_bg = Arc::clone(&cancel_at);
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            *cancel_at_bg.lock().expect("lock") = Some(Instant::now());
+            cancel_trigger.cancel();
+        });
+
+        let err = poll_connect_until_ready(
+            Instant::now() + Duration::from_secs(5),
+            &cancel,
+            &aborted,
+            || {
+                polls.fetch_add(1, Ordering::Relaxed);
+                Ok(ConnectPoll::Pending)
+            },
+        )
+        .expect_err("must cancel");
+        canceller.join().expect("canceller");
+
+        let cancelled_at = cancel_at
+            .lock()
+            .expect("lock")
+            .expect("cancel timestamp recorded");
+        assert_eq!(err.kind(), ErrorKind::Interrupted);
+        assert!(
+            cancelled_at.elapsed() < Duration::from_millis(200),
+            "connect poll cancel took {:?}",
+            cancelled_at.elapsed()
+        );
+        assert!(
+            polls.load(Ordering::Relaxed) >= 2,
+            "expected multiple poll slices before cancel"
+        );
+
+        // 2. Fast fail on connection error (e.g. ECONNREFUSED).
+        let fresh_cancel = CancelToken::new();
+        let err_refused = poll_connect_until_ready(
+            Instant::now() + Duration::from_secs(5),
+            &fresh_cancel,
+            &aborted,
+            || Err(io::Error::new(ErrorKind::ConnectionRefused, "refused")),
+        )
+        .expect_err("must propagate refused");
+        assert_eq!(err_refused.kind(), ErrorKind::ConnectionRefused);
+
+        // 3. Deadline expiration returns TimedOut.
+        let err_timeout = poll_connect_until_ready(
+            Instant::now() + Duration::from_millis(20),
+            &fresh_cancel,
+            &aborted,
+            || Ok(ConnectPoll::Pending),
+        )
+        .expect_err("must time out");
+        assert_eq!(err_timeout.kind(), ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn loopback_tcp_connect_completes_fast() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accept_handle = thread::spawn(move || {
+            let (_stream, _) = listener.accept().expect("accept");
+        });
+
+        let parsed = url::Url::parse(&format!("http://{addr}/v1/chat/completions")).expect("url");
+        let cancel = CancelToken::new();
+        let aborted = AtomicBool::new(false);
+
+        let started = Instant::now();
+        let stream = connect_tcp_cancellable(&parsed, Duration::from_secs(2), &cancel, &aborted)
+            .expect("loopback connect must succeed");
+        let elapsed = started.elapsed();
+        drop(stream);
+        accept_handle.join().expect("accept");
+
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "loopback TCP connect should be fast, took {elapsed:?}"
+        );
     }
 }

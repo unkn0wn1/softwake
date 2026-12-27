@@ -3883,6 +3883,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sherpa-onnx",
+ "socket2",
  "softwake-tools",
  "thiserror 2.0.19",
  "tracing",
