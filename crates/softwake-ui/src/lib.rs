@@ -913,4 +913,229 @@ mod tests {
             }
         }
     }
+
+    const HUD_CASCADED_SETUP_HARNESS: &str = r#"
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const elements = new Map();
+function makeEl(id) {
+  const classes = new Set();
+  const el = {
+    id,
+    hidden: false,
+    disabled: false,
+    textContent: "",
+    innerHTML: "",
+    title: "",
+    value: "",
+    placeholder: "",
+    scrollTop: 0,
+    scrollHeight: 0,
+    clientHeight: 0,
+    offsetWidth: 0,
+    children: [],
+    style: {},
+    dataset: {},
+    className: "",
+    classList: {
+      add(...xs) { xs.forEach((x) => classes.add(x)); },
+      remove(...xs) { xs.forEach((x) => classes.delete(x)); },
+      toggle(x, force) {
+        if (force === undefined) {
+          if (classes.has(x)) classes.delete(x); else classes.add(x);
+        } else if (force) { classes.add(x); } else { classes.delete(x); }
+      },
+      contains(x) { return classes.has(x); },
+    },
+    setAttribute() {},
+    addEventListener() {},
+    appendChild(child) { this.children.push(child); },
+    removeChild(child) {
+      const i = this.children.indexOf(child);
+      if (i >= 0) this.children.splice(i, 1);
+    },
+    focus() {},
+  };
+  return el;
+}
+
+const context = vm.createContext({
+  window: { __TAURI__: null, addEventListener() {} },
+  document: {
+    body: { dataset: {} },
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, makeEl(id));
+      return elements.get(id);
+    },
+    createElement(tag) { return makeEl(tag); },
+  },
+  requestAnimationFrame(fn) { fn(); },
+  setTimeout,
+  clearTimeout,
+  setInterval,
+  clearInterval,
+  Date,
+  Math,
+  Set,
+  Map,
+  Array,
+  String,
+  Number,
+  Boolean,
+  Object,
+  console,
+});
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+vm.runInContext(src, context);
+
+const banner = elements.get("hud-setup-banner");
+const detail = elements.get("hud-setup-detail");
+
+const setupMissingSttTtsLlm = {
+  ready: false,
+  soul_ready: true,
+  models: [
+    { id: "silero-vad-v5", name: "Silero VAD v5", stage: "vad", installed: true },
+    { id: "kws-zipformer", name: "Zipformer KWS", stage: "kws", installed: true },
+    { id: "moonshine-tiny", name: "Moonshine Tiny EN", stage: "stt", installed: false },
+    { id: "kokoro-en", name: "Kokoro-82M EN", stage: "tts", installed: false },
+    { id: "qwen2.5-3b", name: "Qwen2.5-3B", stage: "llm", installed: false },
+  ],
+  missing_models: ["Moonshine Tiny EN", "Kokoro-82M EN"],
+};
+
+// 1. Hybrid with missing Moonshine + Kokoro must show HUD setup banner.
+context.applySetup(setupMissingSttTtsLlm);
+context.applyStatus({
+  state: "sleep",
+  turn_phase: "idle",
+  backend: "cascaded",
+  capture_running: true,
+  mic_muted: false,
+  cascaded_settings: {
+    stt_provider: "local-moonshine",
+    llm_provider: "xai",
+    tts_provider: "local-kokoro",
+  },
+});
+assert.strictEqual(banner.hidden, false, "Hybrid with missing Moonshine/Kokoro must show banner");
+assert.ok(detail.textContent.includes("Moonshine Tiny EN"), detail.textContent);
+assert.ok(detail.textContent.includes("Kokoro-82M EN"), detail.textContent);
+assert.ok(!detail.textContent.includes("Qwen2.5-3B"), detail.textContent);
+
+// 2. Live cascaded_settings_changed -> Cloud fast with soul+VAD+KWS hides banner.
+context.handleDaemonEvent({
+  event: "cascaded_settings_changed",
+  settings: {
+    stt_provider: "deepgram",
+    llm_provider: "xai",
+    tts_provider: "elevenlabs",
+  },
+});
+assert.strictEqual(banner.hidden, true, "Cloud fast with soul+VAD+KWS must hide banner");
+
+// 3. Live cascaded_settings_changed -> Hybrid again re-shows banner.
+context.handleDaemonEvent({
+  event: "cascaded_settings_changed",
+  settings: {
+    stt_provider: "local-moonshine",
+    llm_provider: "xai",
+    tts_provider: "local-kokoro",
+  },
+});
+assert.strictEqual(banner.hidden, false, "Switching back to Hybrid must show banner");
+
+// 4. Hybrid with Moonshine + Kokoro installed (LLM missing) hides banner.
+const setupReadyForHybrid = {
+  ready: true,
+  soul_ready: true,
+  models: [
+    { id: "silero-vad-v5", name: "Silero VAD v5", stage: "vad", installed: true },
+    { id: "kws-zipformer", name: "Zipformer KWS", stage: "kws", installed: true },
+    { id: "moonshine-tiny", name: "Moonshine Tiny EN", stage: "stt", installed: true },
+    { id: "kokoro-en", name: "Kokoro-82M EN", stage: "tts", installed: true },
+    { id: "qwen2.5-3b", name: "Qwen2.5-3B", stage: "llm", installed: false },
+  ],
+  missing_models: [],
+};
+context.applySetup(setupReadyForHybrid);
+assert.strictEqual(banner.hidden, true, "Hybrid with VAD+KWS+Moonshine+Kokoro must hide banner");
+
+// 5. local-llama with missing local LLM shows banner and mentions --with-llm.
+context.handleDaemonEvent({
+  event: "cascaded_settings_changed",
+  settings: {
+    stt_provider: "local-moonshine",
+    llm_provider: "local-llama",
+    tts_provider: "local-kokoro",
+  },
+});
+assert.strictEqual(banner.hidden, false, "local-llama with missing local LLM must show banner");
+assert.ok(detail.textContent.includes("Qwen2.5-3B"), detail.textContent);
+assert.ok(detail.textContent.includes("--with-llm"), detail.textContent);
+
+// 6. Cloud fast with missing VAD still shows banner.
+context.applySetup({
+  ready: false,
+  soul_ready: true,
+  models: [
+    { id: "silero-vad-v5", name: "Silero VAD v5", stage: "vad", installed: false },
+    { id: "kws-zipformer", name: "Zipformer KWS", stage: "kws", installed: true },
+  ],
+  missing_models: ["Silero VAD v5"],
+});
+context.handleDaemonEvent({
+  event: "cascaded_settings_changed",
+  settings: {
+    stt_provider: "deepgram",
+    llm_provider: "xai",
+    tts_provider: "elevenlabs",
+  },
+});
+assert.strictEqual(banner.hidden, false, "Cloud fast with missing VAD must show banner");
+assert.ok(detail.textContent.includes("Silero VAD v5"), detail.textContent);
+"#;
+
+    #[test]
+    fn hud_cascaded_setup_banner_tracks_stage_models() {
+        let hud_js = include_str!("../ui/hud.js");
+        assert!(
+            hud_js.contains("function computeCascadedMissingSetup("),
+            "hud.js missing computeCascadedMissingSetup"
+        );
+        assert!(
+            hud_js.contains("status.cascaded_settings"),
+            "hud.js must track status.cascaded_settings"
+        );
+        assert!(
+            hud_js.contains("case \"cascaded_settings_changed\":"),
+            "hud.js must update cascaded settings on cascaded_settings_changed events"
+        );
+
+        // Execute hud.js deterministically under Node with a minimal DOM harness
+        // when Node is available (installed locally and on both Linux/Windows CI).
+        let hud_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("ui")
+            .join("hud.js");
+        match std::process::Command::new("node")
+            .arg("-e")
+            .arg(HUD_CASCADED_SETUP_HARNESS)
+            .arg(&hud_path)
+            .output()
+        {
+            Ok(output) => {
+                assert!(
+                    output.status.success(),
+                    "HUD cascaded setup banner Node test failed:\nstdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => panic!("failed to spawn node for HUD banner test: {err}"),
+        }
+    }
 }

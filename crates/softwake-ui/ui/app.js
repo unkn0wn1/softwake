@@ -234,7 +234,10 @@ const LLM_PLACEHOLDERS = {
   openai: { model: "gpt-4o-mini", baseUrl: "https://api.openai.com/v1" },
   openrouter: { model: "openai/gpt-4o-mini", baseUrl: "https://openrouter.ai/api/v1" },
   "custom-openai": { model: "gpt-4o-mini", baseUrl: "http://127.0.0.1:8080/v1" },
-  "local-llama": { model: "qwen2.5-3b-instruct", baseUrl: "http://127.0.0.1:8080/v1" },
+  "local-llama": {
+    model: "qwen2.5-3b-instruct",
+    baseUrl: "http://127.0.0.1:8080/v1 (optional for managed llama-server)",
+  },
 };
 
 const TTS_PLACEHOLDERS = {
@@ -1196,12 +1199,13 @@ function positionStageBaseUrlField({
   advancedBody,
   urlField,
   urlInput,
-  openRequired,
+  openVisible,
+  required,
   placeholder,
 }) {
   urlInput.placeholder = placeholder;
-  urlInput.required = Boolean(openRequired);
-  if (openRequired) {
+  urlInput.required = Boolean(required);
+  if (openVisible) {
     if (urlField.parentElement !== openSlot) {
       openSlot.appendChild(urlField);
     }
@@ -1233,7 +1237,8 @@ function updateCascadedStageLayout() {
       advancedBody: cascadedSttAdvancedBody,
       urlField: cascadedSttUrlField,
       urlInput: cascadedSttBaseUrl,
-      openRequired: sttProv === "custom-openai",
+      openVisible: sttProv === "custom-openai",
+      required: sttProv === "custom-openai",
       placeholder: ph.baseUrl,
     });
   }
@@ -1248,7 +1253,8 @@ function updateCascadedStageLayout() {
     advancedBody: cascadedLlmAdvancedBody,
     urlField: cascadedLlmUrlField,
     urlInput: cascadedLlmBaseUrl,
-    openRequired: llmProv === "custom-openai" || llmProv === "local-llama",
+    openVisible: llmProv === "custom-openai" || llmProv === "local-llama",
+    required: llmProv === "custom-openai",
     placeholder: llmPh.baseUrl,
   });
 
@@ -1265,7 +1271,8 @@ function updateCascadedStageLayout() {
       advancedBody: cascadedTtsAdvancedBody,
       urlField: cascadedTtsUrlField,
       urlInput: cascadedTtsBaseUrl,
-      openRequired: ttsProv === "custom-openai",
+      openVisible: ttsProv === "custom-openai",
+      required: ttsProv === "custom-openai",
       placeholder: ph.baseUrl,
     });
   }
@@ -1964,8 +1971,23 @@ btnApplyBackend.addEventListener("click", async () => {
         showInlineError(backendOk, backendError, "backend", precheckErr);
         return;
       }
+      const wasCascaded = (lastStatus?.backend || "local") === "cascaded";
+      const prevCascaded = { ...persistedCascaded };
       await invoke("set_cascaded_settings", { settings: cascadedPayload });
-      const status = await invoke("set_backend", { backend: "cascaded", voice: null });
+      let status;
+      try {
+        status = await invoke("set_backend", { backend: "cascaded", voice: null });
+      } catch (backendErr) {
+        if (!wasCascaded) {
+          try {
+            await invoke("set_cascaded_settings", { settings: prevCascaded });
+            persistedCascaded = { ...prevCascaded };
+          } catch {
+            // Best-effort rollback only; surface the original set_backend error.
+          }
+        }
+        throw backendErr;
+      }
       backendDirty = false;
       cascadedDirty = false;
       thinkingBargeInDirty = false;
@@ -1976,8 +1998,11 @@ btnApplyBackend.addEventListener("click", async () => {
       const voice = backend === "xai-s2s" ? xaiVoiceSelect.value : null;
       const status = await invoke("set_backend", { backend, voice });
       backendDirty = false;
+      cascadedDirty = false;
+      thinkingBargeInDirty = false;
       setError(null);
       renderStatus(status);
+      applyCascadedToInputs(status?.cascaded_settings || persistedCascaded);
       showInlineOk(backendOk, backendError, "backend", "Saved");
     }
   } catch (err) {

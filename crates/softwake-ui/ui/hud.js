@@ -126,6 +126,11 @@ let currentMode = "mini";
 let currentState = "sleep";
 let currentPhase = "idle";
 let currentBackend = "local";
+let currentCascadedSettings = {
+  stt_provider: "local-moonshine",
+  llm_provider: "xai",
+  tts_provider: "local-kokoro",
+};
 let xaiSignedIn = false;
 let micMuted = false;
 let connected = true;
@@ -563,6 +568,78 @@ function clearLiveTranscriptIfUnedited() {
   }
 }
 
+function computeCascadedMissingSetup(setup, cascadedSettings) {
+  if (!setup) {
+    return { issues: [], missingLocalLlm: false };
+  }
+  const cfg = cascadedSettings || {};
+  const sttProvider = String(cfg.stt_provider || "local-moonshine")
+    .trim()
+    .toLowerCase();
+  const llmProvider = String(cfg.llm_provider || "xai")
+    .trim()
+    .toLowerCase();
+  const ttsProvider = String(cfg.tts_provider || "local-kokoro")
+    .trim()
+    .toLowerCase();
+
+  const needsLocalStt = sttProvider === "local-moonshine";
+  const needsLocalTts = ttsProvider === "local-kokoro";
+  const needsLocalLlm = llmProvider === "local-llama";
+
+  const requiredStages = new Set(["vad", "kws"]);
+  if (needsLocalStt) requiredStages.add("stt");
+  if (needsLocalTts) requiredStages.add("tts");
+  if (needsLocalLlm) requiredStages.add("llm");
+
+  const issues = [];
+  let missingLocalLlm = false;
+
+  if (!setup.soul_ready) {
+    issues.push("soul pack");
+  }
+
+  if (Array.isArray(setup.models) && setup.models.length > 0) {
+    for (const m of setup.models) {
+      if (m && requiredStages.has(m.stage) && !m.installed) {
+        issues.push(m.name || m.id || m.stage);
+        if (m.stage === "llm") {
+          missingLocalLlm = true;
+        }
+      }
+    }
+  } else if (Array.isArray(setup.missing_models) && setup.missing_models.length > 0) {
+    for (const rawName of setup.missing_models) {
+      const name = String(rawName || "");
+      const lower = name.toLowerCase();
+      const isSleepGate =
+        lower.includes("vad") || lower.includes("kws") || lower.includes("zipformer");
+      const isStt =
+        lower.includes("moonshine") || lower.includes("parakeet") || lower.includes("stt");
+      const isTts = lower.includes("kokoro") || lower.includes("tts");
+      const isLlm =
+        lower.includes("qwen") ||
+        lower.includes("llama") ||
+        lower.includes("gguf") ||
+        lower.includes("llm");
+
+      if (
+        isSleepGate ||
+        (needsLocalStt && isStt) ||
+        (needsLocalTts && isTts) ||
+        (needsLocalLlm && isLlm)
+      ) {
+        issues.push(name);
+        if (isLlm) {
+          missingLocalLlm = true;
+        }
+      }
+    }
+  }
+
+  return { issues, missingLocalLlm };
+}
+
 function renderSetupBanner() {
   if (!lastSetup) {
     hudSetupBanner.hidden = true;
@@ -605,24 +682,18 @@ function renderSetupBanner() {
   }
 
   if (currentBackend === "cascaded") {
-    const issues = [];
-    if (!lastSetup.soul_ready) {
-      issues.push("soul pack");
-    }
-    if (Array.isArray(lastSetup.models)) {
-      for (const m of lastSetup.models) {
-        if ((m.stage === "vad" || m.stage === "kws") && !m.installed) {
-          issues.push(m.name || m.id);
-        }
-      }
-    }
+    const { issues, missingLocalLlm } = computeCascadedMissingSetup(
+      lastSetup,
+      currentCascadedSettings,
+    );
     if (issues.length === 0) {
       hudSetupBanner.hidden = true;
       return;
     }
     hudSetupBanner.hidden = false;
-    hudSetupTitle.textContent = "Local Sleep Gate setup needed";
-    hudSetupDetail.textContent = `Missing: ${issues.join(", ")} (run \`softwaked setup\`).`;
+    hudSetupTitle.textContent = "Cascaded setup needed";
+    const setupCmd = missingLocalLlm ? "softwaked setup --with-llm" : "softwaked setup";
+    hudSetupDetail.textContent = `Missing: ${issues.join(", ")} (run \`${setupCmd}\`).`;
     return;
   }
 
@@ -758,6 +829,9 @@ function applyStatus(status) {
   }
   if (status.tools) {
     currentTools = status.tools;
+  }
+  if (status.cascaded_settings) {
+    currentCascadedSettings = status.cascaded_settings;
   }
   micMuted = Boolean(status.mic_muted);
   hudDetail.textContent =
@@ -934,6 +1008,13 @@ function handleDaemonEvent(ev) {
       if (ev.tools) {
         currentTools = ev.tools;
         updateYoloBadges();
+      }
+      break;
+
+    case "cascaded_settings_changed":
+      if (ev.settings) {
+        currentCascadedSettings = ev.settings;
+        renderSetupBanner();
       }
       break;
 
