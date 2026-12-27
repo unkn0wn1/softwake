@@ -138,6 +138,10 @@ pub fn run() {
             commands::respond_tool_confirm,
             commands::set_tools_settings,
             commands::set_hud_confirm_expanded,
+            commands::set_cascaded_settings,
+            commands::get_provider_key_statuses,
+            commands::set_provider_key,
+            commands::remove_provider_key,
         ])
         .setup(|app| {
             ensure_daemon::ensure_daemon_running();
@@ -687,6 +691,10 @@ mod tests {
         "respond_tool_confirm",
         "set_tools_settings",
         "set_hud_confirm_expanded",
+        "set_cascaded_settings",
+        "get_provider_key_statuses",
+        "set_provider_key",
+        "remove_provider_key",
     ];
 
     const PERMISSIONS: &[&str] = &[
@@ -717,26 +725,102 @@ mod tests {
         "allow-respond-tool-confirm",
         "allow-set-tools-settings",
         "allow-set-hud-confirm-expanded",
+        "allow-set-cascaded-settings",
+        "allow-get-provider-key-statuses",
+        "allow-set-provider-key",
+        "allow-remove-provider-key",
     ];
 
     #[test]
-    fn capability_allows_phase1_commands() {
+    fn capability_allows_all_registered_commands_in_4_way_sync() {
+        let lib_src = include_str!("lib.rs");
+        let commands_src = include_str!("commands.rs");
         let permissions = include_str!("../permissions/commands.toml");
         let capability = include_str!("../capabilities/default.json");
-        assert_eq!(COMMANDS.len(), 27);
-        assert_eq!(PERMISSIONS.len(), 27);
-        for command in COMMANDS {
-            let needle = format!("\"{command}\"");
-            assert!(
-                permissions.contains(needle.as_str()),
-                "permissions missing {command}"
+
+        assert_eq!(COMMANDS.len(), 31);
+        assert_eq!(PERMISSIONS.len(), 31);
+
+        // Extract `commands::<name>` lines registered in tauri::generate_handler![...].
+        let handler_start = lib_src
+            .find("tauri::generate_handler![")
+            .expect("generate_handler! present in lib.rs");
+        let handler_tail = &lib_src[handler_start..];
+        let handler_end = handler_tail
+            .find("])")
+            .expect("generate_handler! closing delimiter");
+        let handler_block = &handler_tail[..handler_end];
+        let registered_count = handler_block
+            .lines()
+            .filter(|line| line.trim().starts_with("commands::"))
+            .count();
+        assert_eq!(
+            registered_count,
+            COMMANDS.len(),
+            "lib.rs generate_handler! command count mismatch"
+        );
+
+        let toml_permission_count = permissions
+            .lines()
+            .filter(|line| line.trim() == "[[permission]]")
+            .count();
+        assert_eq!(
+            toml_permission_count,
+            PERMISSIONS.len(),
+            "permissions/commands.toml permission count mismatch"
+        );
+
+        let cap_json: serde_json::Value =
+            serde_json::from_str(capability).expect("valid capabilities/default.json");
+        let cap_perms: Vec<&str> = cap_json["permissions"]
+            .as_array()
+            .expect("permissions array")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .filter(|perm| perm.starts_with("allow-"))
+            .collect();
+        assert_eq!(
+            cap_perms.len(),
+            PERMISSIONS.len(),
+            "capabilities/default.json allow-* count mismatch"
+        );
+
+        for (command, permission) in COMMANDS.iter().zip(PERMISSIONS.iter()) {
+            let expected_perm = format!("allow-{}", command.replace('_', "-"));
+            assert_eq!(
+                *permission, expected_perm,
+                "permission naming mismatch for {command}"
             );
-        }
-        for permission in PERMISSIONS {
-            let needle = format!("\"{permission}\"");
+
+            let handler_entry = format!("commands::{command},");
             assert!(
-                capability.contains(needle.as_str()),
-                "capability missing {permission}"
+                handler_block.contains(handler_entry.as_str()),
+                "lib.rs generate_handler! missing {command}"
+            );
+
+            let sync_sig = format!("pub fn {command}(");
+            let async_sig = format!("pub async fn {command}(");
+            assert!(
+                commands_src.contains(sync_sig.as_str())
+                    || commands_src.contains(async_sig.as_str()),
+                "commands.rs missing #[tauri::command] fn {command}"
+            );
+
+            let cmd_needle = format!("[\"{command}\"]");
+            assert!(
+                permissions.contains(cmd_needle.as_str()),
+                "permissions/commands.toml missing command {command}"
+            );
+
+            let perm_id_needle = format!("identifier = \"{permission}\"");
+            assert!(
+                permissions.contains(perm_id_needle.as_str()),
+                "permissions/commands.toml missing identifier {permission}"
+            );
+
+            assert!(
+                cap_perms.contains(permission),
+                "capabilities/default.json missing {permission}"
             );
         }
         assert!(
@@ -784,5 +868,274 @@ mod tests {
             clamp_to_work_area(1800.0, -10.0, 440.0, 64.0, area),
             (1480.0, 0.0)
         );
+    }
+
+    #[test]
+    fn controls_ui_dom_ids_xss_and_copy_invariants() {
+        let html = include_str!("../ui/index.html");
+        let js = include_str!("../ui/app.js");
+        let css = include_str!("../ui/app.css");
+
+        // Every getElementById("...") referenced in app.js must exist in index.html.
+        let mut cursor = js;
+        let mut checked_ids = 0usize;
+        while let Some(pos) = cursor.find("getElementById(\"") {
+            let after = &cursor[pos + "getElementById(\"".len()..];
+            let end = after.find('"').expect("closing quote for getElementById");
+            let id = &after[..end];
+            let needle = format!("id=\"{id}\"");
+            assert!(
+                html.contains(needle.as_str()),
+                "index.html missing DOM id referenced in app.js: {id}"
+            );
+            checked_ids += 1;
+            cursor = &after[end + 1..];
+        }
+        assert!(
+            checked_ids >= 100,
+            "expected at least 100 DOM IDs in app.js, found {checked_ids}"
+        );
+
+        // Zero innerHTML usage in Controls UI JS (XSS-safe textContent / DOM builders only).
+        assert!(
+            !js.to_ascii_lowercase().contains("innerhtml"),
+            "app.js must not use innerHTML"
+        );
+
+        // Zero banned copy words across Controls UI files.
+        for (file_name, content) in [("index.html", html), ("app.js", js), ("app.css", css)] {
+            let lower = content.to_ascii_lowercase();
+            for banned in ["seamless", "powerful", "unlock"] {
+                assert!(
+                    !lower.contains(banned),
+                    "{file_name} must not contain banned copy word `{banned}`"
+                );
+            }
+        }
+    }
+
+    const HUD_CASCADED_SETUP_HARNESS: &str = r#"
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const elements = new Map();
+function makeEl(id) {
+  const classes = new Set();
+  const el = {
+    id,
+    hidden: false,
+    disabled: false,
+    textContent: "",
+    innerHTML: "",
+    title: "",
+    value: "",
+    placeholder: "",
+    scrollTop: 0,
+    scrollHeight: 0,
+    clientHeight: 0,
+    offsetWidth: 0,
+    children: [],
+    style: {},
+    dataset: {},
+    className: "",
+    classList: {
+      add(...xs) { xs.forEach((x) => classes.add(x)); },
+      remove(...xs) { xs.forEach((x) => classes.delete(x)); },
+      toggle(x, force) {
+        if (force === undefined) {
+          if (classes.has(x)) classes.delete(x); else classes.add(x);
+        } else if (force) { classes.add(x); } else { classes.delete(x); }
+      },
+      contains(x) { return classes.has(x); },
+    },
+    setAttribute() {},
+    addEventListener() {},
+    appendChild(child) { this.children.push(child); },
+    removeChild(child) {
+      const i = this.children.indexOf(child);
+      if (i >= 0) this.children.splice(i, 1);
+    },
+    focus() {},
+  };
+  return el;
+}
+
+const context = vm.createContext({
+  window: { __TAURI__: null, addEventListener() {} },
+  document: {
+    body: { dataset: {} },
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, makeEl(id));
+      return elements.get(id);
+    },
+    createElement(tag) { return makeEl(tag); },
+  },
+  requestAnimationFrame(fn) { fn(); },
+  setTimeout,
+  clearTimeout,
+  setInterval,
+  clearInterval,
+  Date,
+  Math,
+  Set,
+  Map,
+  Array,
+  String,
+  Number,
+  Boolean,
+  Object,
+  console,
+});
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+vm.runInContext(src, context);
+
+const banner = elements.get("hud-setup-banner");
+const detail = elements.get("hud-setup-detail");
+
+const setupMissingSttTtsLlm = {
+  ready: false,
+  soul_ready: true,
+  models: [
+    { id: "silero-vad-v5", name: "Silero VAD v5", stage: "vad", installed: true },
+    { id: "kws-zipformer", name: "Zipformer KWS", stage: "kws", installed: true },
+    { id: "moonshine-tiny", name: "Moonshine Tiny EN", stage: "stt", installed: false },
+    { id: "kokoro-en", name: "Kokoro-82M EN", stage: "tts", installed: false },
+    { id: "qwen2.5-3b", name: "Qwen2.5-3B", stage: "llm", installed: false },
+  ],
+  missing_models: ["Moonshine Tiny EN", "Kokoro-82M EN"],
+};
+
+// 1. Hybrid with missing Moonshine + Kokoro must show HUD setup banner.
+context.applySetup(setupMissingSttTtsLlm);
+context.applyStatus({
+  state: "sleep",
+  turn_phase: "idle",
+  backend: "cascaded",
+  capture_running: true,
+  mic_muted: false,
+  cascaded_settings: {
+    stt_provider: "local-moonshine",
+    llm_provider: "xai",
+    tts_provider: "local-kokoro",
+  },
+});
+assert.strictEqual(banner.hidden, false, "Hybrid with missing Moonshine/Kokoro must show banner");
+assert.ok(detail.textContent.includes("Moonshine Tiny EN"), detail.textContent);
+assert.ok(detail.textContent.includes("Kokoro-82M EN"), detail.textContent);
+assert.ok(!detail.textContent.includes("Qwen2.5-3B"), detail.textContent);
+
+// 2. Live cascaded_settings_changed -> Cloud fast with soul+VAD+KWS hides banner.
+context.handleDaemonEvent({
+  event: "cascaded_settings_changed",
+  settings: {
+    stt_provider: "deepgram",
+    llm_provider: "xai",
+    tts_provider: "elevenlabs",
+  },
+});
+assert.strictEqual(banner.hidden, true, "Cloud fast with soul+VAD+KWS must hide banner");
+
+// 3. Live cascaded_settings_changed -> Hybrid again re-shows banner.
+context.handleDaemonEvent({
+  event: "cascaded_settings_changed",
+  settings: {
+    stt_provider: "local-moonshine",
+    llm_provider: "xai",
+    tts_provider: "local-kokoro",
+  },
+});
+assert.strictEqual(banner.hidden, false, "Switching back to Hybrid must show banner");
+
+// 4. Hybrid with Moonshine + Kokoro installed (LLM missing) hides banner.
+const setupReadyForHybrid = {
+  ready: true,
+  soul_ready: true,
+  models: [
+    { id: "silero-vad-v5", name: "Silero VAD v5", stage: "vad", installed: true },
+    { id: "kws-zipformer", name: "Zipformer KWS", stage: "kws", installed: true },
+    { id: "moonshine-tiny", name: "Moonshine Tiny EN", stage: "stt", installed: true },
+    { id: "kokoro-en", name: "Kokoro-82M EN", stage: "tts", installed: true },
+    { id: "qwen2.5-3b", name: "Qwen2.5-3B", stage: "llm", installed: false },
+  ],
+  missing_models: [],
+};
+context.applySetup(setupReadyForHybrid);
+assert.strictEqual(banner.hidden, true, "Hybrid with VAD+KWS+Moonshine+Kokoro must hide banner");
+
+// 5. local-llama with missing local LLM shows banner and mentions --with-llm.
+context.handleDaemonEvent({
+  event: "cascaded_settings_changed",
+  settings: {
+    stt_provider: "local-moonshine",
+    llm_provider: "local-llama",
+    tts_provider: "local-kokoro",
+  },
+});
+assert.strictEqual(banner.hidden, false, "local-llama with missing local LLM must show banner");
+assert.ok(detail.textContent.includes("Qwen2.5-3B"), detail.textContent);
+assert.ok(detail.textContent.includes("--with-llm"), detail.textContent);
+
+// 6. Cloud fast with missing VAD still shows banner.
+context.applySetup({
+  ready: false,
+  soul_ready: true,
+  models: [
+    { id: "silero-vad-v5", name: "Silero VAD v5", stage: "vad", installed: false },
+    { id: "kws-zipformer", name: "Zipformer KWS", stage: "kws", installed: true },
+  ],
+  missing_models: ["Silero VAD v5"],
+});
+context.handleDaemonEvent({
+  event: "cascaded_settings_changed",
+  settings: {
+    stt_provider: "deepgram",
+    llm_provider: "xai",
+    tts_provider: "elevenlabs",
+  },
+});
+assert.strictEqual(banner.hidden, false, "Cloud fast with missing VAD must show banner");
+assert.ok(detail.textContent.includes("Silero VAD v5"), detail.textContent);
+"#;
+
+    #[test]
+    fn hud_cascaded_setup_banner_tracks_stage_models() {
+        let hud_js = include_str!("../ui/hud.js");
+        assert!(
+            hud_js.contains("function computeCascadedMissingSetup("),
+            "hud.js missing computeCascadedMissingSetup"
+        );
+        assert!(
+            hud_js.contains("status.cascaded_settings"),
+            "hud.js must track status.cascaded_settings"
+        );
+        assert!(
+            hud_js.contains("case \"cascaded_settings_changed\":"),
+            "hud.js must update cascaded settings on cascaded_settings_changed events"
+        );
+
+        // Execute hud.js deterministically under Node with a minimal DOM harness
+        // when Node is available (installed locally and on both Linux/Windows CI).
+        let hud_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("ui")
+            .join("hud.js");
+        match std::process::Command::new("node")
+            .arg("-e")
+            .arg(HUD_CASCADED_SETUP_HARNESS)
+            .arg(&hud_path)
+            .output()
+        {
+            Ok(output) => {
+                assert!(
+                    output.status.success(),
+                    "HUD cascaded setup banner Node test failed:\nstdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => panic!("failed to spawn node for HUD banner test: {err}"),
+        }
     }
 }

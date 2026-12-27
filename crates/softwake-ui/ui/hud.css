@@ -833,6 +833,12 @@ body[data-mode="full"] .mini-stack {
   color: #ddd6fe;
 }
 
+.backend-cascaded {
+  background: rgba(16, 185, 129, 0.18);
+  border: 1px solid rgba(52, 211, 153, 0.34);
+  color: #6ee7b7;
+}
+
 .hud-detail {
   font-size: 0.76rem;
   color: rgba(203, 213, 225, 0.78);

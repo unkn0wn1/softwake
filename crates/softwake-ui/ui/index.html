@@ -73,15 +73,16 @@
 
       <section class="card">
         <h2 class="section-title">Voice Backend</h2>
-        <div class="field-grid">
+        <div id="backend-field-grid" class="field-grid is-single">
           <label class="field">
-            <span class="label">Awake Engine</span>
+            <span class="label">Awake engine</span>
             <select id="backend-select">
-              <option value="local">Local (STT + LLM + Kokoro)</option>
+              <option value="local">Local (runs on this computer)</option>
+              <option value="cascaded">Cascaded (choose each part)</option>
               <option value="xai-s2s">xAI Realtime (grok-voice-latest)</option>
             </select>
           </label>
-          <label class="field">
+          <label id="xai-voice-field" class="field" hidden>
             <span class="label">xAI Voice</span>
             <select id="xai-voice-select">
               <option value="eve">eve</option>
@@ -92,6 +93,170 @@
             </select>
           </label>
         </div>
+        <p id="backend-desc" class="hint">
+          Private. Nothing leaves this computer. The language model needs a GPU.
+        </p>
+
+        <div id="cascaded-fields" class="field-stack" hidden>
+          <div class="field-stack">
+            <div class="segmented" role="group" aria-label="Cascaded preset">
+              <button id="btn-preset-hybrid" type="button">Hybrid</button>
+              <button id="btn-preset-cloud-fast" type="button">Cloud fast</button>
+              <button id="btn-preset-custom" type="button">Custom</button>
+            </div>
+            <p id="cascaded-preset-hint" class="hint">
+              Recommended. Listens and speaks on this computer, thinks in the cloud. Replies in about a second, and only the language model costs money.
+            </p>
+          </div>
+
+          <div id="cascaded-pipeline" class="field-stack">
+            <div class="subcard">
+              <div class="stage-head">
+                <span class="subcard-title-plain">1  Listen<small>speech to text</small></span>
+                <span id="cascaded-stt-badge" class="badge badge-muted">On this computer</span>
+              </div>
+              <select id="cascaded-stt-provider" aria-label="Listen provider">
+                <option value="local-moonshine">Local (Moonshine)</option>
+                <option value="openai">OpenAI</option>
+                <option value="xai">xAI</option>
+                <option value="deepgram">Deepgram</option>
+                <option value="custom-openai">Custom OpenAI-compatible</option>
+              </select>
+              <div id="cascaded-stt-key-slot" class="field-stack" hidden></div>
+              <div id="cascaded-stt-extra" class="field-stack" hidden>
+                <label class="field">
+                  <span class="label">Model</span>
+                  <input
+                    id="cascaded-stt-model"
+                    type="text"
+                    spellcheck="false"
+                    placeholder="nova-3"
+                  />
+                </label>
+                <div id="cascaded-stt-url-open" class="field-stack" hidden></div>
+                <details id="cascaded-stt-advanced" class="advanced">
+                  <summary>Advanced</summary>
+                  <div id="cascaded-stt-advanced-body" class="field-stack advanced-body">
+                    <label id="cascaded-stt-url-field" class="field">
+                      <span class="label">Base URL</span>
+                      <input
+                        id="cascaded-stt-base-url"
+                        type="text"
+                        spellcheck="false"
+                        placeholder="https://api.deepgram.com/v1"
+                      />
+                    </label>
+                  </div>
+                </details>
+              </div>
+            </div>
+
+            <div class="subcard">
+              <div class="stage-head">
+                <span class="subcard-title-plain">2  Think<small>language model</small></span>
+                <span id="cascaded-llm-badge" class="badge badge-warn">Needs a key</span>
+              </div>
+              <select id="cascaded-llm-provider" aria-label="Think provider">
+                <option value="xai">xAI</option>
+                <option value="gemini">Google Gemini</option>
+                <option value="anthropic">Anthropic</option>
+                <option value="openai">OpenAI</option>
+                <option value="openrouter">OpenRouter</option>
+                <option value="custom-openai">Custom OpenAI-compatible</option>
+                <option value="local-llama">Local (llama-server)</option>
+              </select>
+              <div id="cascaded-llm-key-slot" class="field-stack" hidden></div>
+              <div id="cascaded-llm-extra" class="field-stack">
+                <label class="field">
+                  <span class="label">Model</span>
+                  <input
+                    id="cascaded-llm-model"
+                    type="text"
+                    spellcheck="false"
+                    placeholder="grok-3-mini-fast"
+                  />
+                </label>
+                <div id="cascaded-llm-url-open" class="field-stack" hidden></div>
+                <details id="cascaded-llm-advanced" class="advanced">
+                  <summary>Advanced</summary>
+                  <div id="cascaded-llm-advanced-body" class="field-stack advanced-body">
+                    <label id="cascaded-llm-url-field" class="field">
+                      <span class="label">Base URL</span>
+                      <input
+                        id="cascaded-llm-base-url"
+                        type="text"
+                        spellcheck="false"
+                        placeholder="https://api.x.ai/v1"
+                      />
+                    </label>
+                  </div>
+                </details>
+              </div>
+            </div>
+
+            <div class="subcard">
+              <div class="stage-head">
+                <span class="subcard-title-plain">3  Speak<small>text to speech</small></span>
+                <span id="cascaded-tts-badge" class="badge badge-muted">On this computer</span>
+              </div>
+              <select id="cascaded-tts-provider" aria-label="Speak provider">
+                <option value="local-kokoro">Local (Kokoro)</option>
+                <option value="openai">OpenAI</option>
+                <option value="xai">xAI</option>
+                <option value="elevenlabs">ElevenLabs</option>
+                <option value="custom-openai">Custom OpenAI-compatible</option>
+              </select>
+              <div id="cascaded-tts-key-slot" class="field-stack" hidden></div>
+              <div id="cascaded-tts-extra" class="field-stack" hidden>
+                <div class="field-grid tts-voice-model-grid">
+                  <label class="field">
+                    <span class="label">Voice</span>
+                    <input
+                      id="cascaded-tts-voice"
+                      type="text"
+                      spellcheck="false"
+                      placeholder="alloy"
+                    />
+                  </label>
+                  <label class="field">
+                    <span class="label">Model</span>
+                    <input
+                      id="cascaded-tts-model"
+                      type="text"
+                      spellcheck="false"
+                      placeholder="gpt-4o-mini-tts"
+                    />
+                  </label>
+                </div>
+                <div id="cascaded-tts-url-open" class="field-stack" hidden></div>
+                <details id="cascaded-tts-advanced" class="advanced">
+                  <summary>Advanced</summary>
+                  <div id="cascaded-tts-advanced-body" class="field-stack advanced-body">
+                    <label id="cascaded-tts-url-field" class="field">
+                      <span class="label">Base URL</span>
+                      <input
+                        id="cascaded-tts-base-url"
+                        type="text"
+                        spellcheck="false"
+                        placeholder="https://api.openai.com/v1"
+                      />
+                    </label>
+                  </div>
+                </details>
+              </div>
+            </div>
+          </div>
+
+          <details id="all-api-keys-details" class="subcard all-keys-details">
+            <summary id="all-api-keys-summary" class="all-keys-summary">
+              All API keys (0 of 7 set)
+            </summary>
+            <div id="all-api-keys-list" class="field-stack all-keys-list"></div>
+          </details>
+        </div>
+
+        <p id="backend-ok" class="inline-ok" hidden></p>
+        <p id="backend-error" class="inline-error" hidden></p>
         <div class="card-actions">
           <button id="btn-apply-backend" class="btn-primary" type="button">
             Apply Backend
@@ -146,6 +311,13 @@
             step="0.05"
             value="0.65"
           />
+        </div>
+        <div id="thinking-barge-in-group" class="toggle-group" hidden>
+          <label class="checkbox-row">
+            <input id="cascaded-thinking-barge-in" type="checkbox" checked />
+            <span>Let me interrupt while it's thinking</span>
+          </label>
+          <p class="hint">Start talking to cancel a reply before it's spoken.</p>
         </div>
         <p id="barge-in-ok" class="inline-ok" hidden></p>
         <p id="barge-in-error" class="inline-error" hidden></p>
@@ -385,14 +557,15 @@
         </div>
       </div>
 
-      <section class="card">
+      <section id="card-xai-account" class="card card-xai-account">
         <div class="row">
           <h2 class="section-title">xAI Account</h2>
           <span id="xai-auth-badge" class="badge badge-muted">Checking…</span>
         </div>
-        <p id="xai-auth-detail" class="hint">
-          Local Sleep Gate always runs offline; xAI credentials are used only while Awake in <code>xai-s2s</code> mode.
+        <p id="xai-auth-hint" class="hint">
+          Signing in to xAI powers xAI Realtime and any Cascaded part set to xAI. The wake and sleep check always runs offline.
         </p>
+        <p id="xai-auth-detail" class="hint" hidden></p>
 
         <div id="xai-oauth-box" class="oauth-box" hidden>
           <div class="oauth-code-row">
