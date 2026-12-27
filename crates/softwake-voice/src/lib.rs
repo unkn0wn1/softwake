@@ -98,7 +98,7 @@ pub use stt_cloud::{
     DeepgramSttConfig, MAX_STT_RESPONSE_BYTES, OPENAI_STT_API_BASE, OpenAiCompatStt,
     OpenAiCompatSttConfig, build_deepgram_listen_url, build_multipart_transcription_body,
     normalize_audio_transcriptions_url, parse_deepgram_stt_response, parse_openai_stt_response,
-    percent_encode_query_value, validate_deepgram_param,
+    percent_encode_query_value, validate_deepgram_param, validate_openai_stt_field,
 };
 pub use traits::{
     AudioSink, CancelToken, ConversationEngine, MockAudioSink, ToolTurnDispatcher, TurnEvent,

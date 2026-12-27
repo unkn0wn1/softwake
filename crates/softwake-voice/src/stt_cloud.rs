@@ -211,18 +211,58 @@ fn pick_collision_safe_boundary(
     }
 }
 
+/// Validate an `OpenAI`-compatible STT multipart text field (`model`, `language`, or `prompt`).
+///
+/// Rejects `\r`, `\n`, and any ASCII or Unicode control character to prevent
+/// multipart header or part-boundary injection.
+///
+/// # Errors
+///
+/// Returns [`VoiceError::InvalidInput`] if `value` contains any control character.
+pub fn validate_openai_stt_field(label: &str, value: &str) -> Result<(), VoiceError> {
+    if value.chars().any(char::is_control) {
+        return Err(VoiceError::InvalidInput(format!(
+            "OpenAI-compatible STT `{label}` parameter cannot contain CR, LF, or control characters"
+        )));
+    }
+    Ok(())
+}
+
 /// Build a `multipart/form-data` body for `POST /audio/transcriptions`, returning
 /// `(boundary, body_bytes)`.
-#[must_use]
+///
+/// Validates `model`, `language`, and `prompt` against CR/LF/control-character
+/// injection and selects a boundary guaranteed not to collide with any field or
+/// WAV payload bytes.
+///
+/// # Errors
+///
+/// Returns [`VoiceError::InvalidInput`] if `model` is empty or any text field
+/// contains CR, LF, or control characters.
 pub fn build_multipart_transcription_body(
     wav_bytes: &[u8],
     model: &str,
     language: Option<&str>,
     prompt: Option<&str>,
-) -> (String, Vec<u8>) {
+) -> Result<(String, Vec<u8>), VoiceError> {
+    validate_openai_stt_field("model", model)?;
+    let clean_model = model.trim();
+    if clean_model.is_empty() {
+        return Err(VoiceError::InvalidInput(
+            "OpenAI-compatible STT model cannot be empty".to_owned(),
+        ));
+    }
+
+    if let Some(raw_lang) = language {
+        validate_openai_stt_field("language", raw_lang)?;
+    }
+    if let Some(raw_prompt) = prompt {
+        validate_openai_stt_field("prompt", raw_prompt)?;
+    }
+
     let clean_lang = language.map(str::trim).filter(|v| !v.is_empty());
     let clean_prompt = prompt.map(str::trim).filter(|v| !v.is_empty());
-    let boundary = pick_collision_safe_boundary(wav_bytes, model, clean_lang, clean_prompt);
+    let boundary = pick_collision_safe_boundary(wav_bytes, clean_model, clean_lang, clean_prompt);
 
     let mut body = Vec::with_capacity(wav_bytes.len().saturating_add(512));
 
@@ -246,7 +286,7 @@ pub fn build_multipart_transcription_body(
         buf.extend_from_slice(b"\r\n");
     };
 
-    push_text_field(&mut body, "model", model);
+    push_text_field(&mut body, "model", clean_model);
     push_text_field(&mut body, "response_format", "json");
     if let Some(lang) = clean_lang {
         push_text_field(&mut body, "language", lang);
@@ -259,7 +299,7 @@ pub fn build_multipart_transcription_body(
     body.extend_from_slice(boundary.as_bytes());
     body.extend_from_slice(b"--\r\n");
 
-    (boundary, body)
+    Ok((boundary, body))
 }
 
 /// Parse an `OpenAI` transcription JSON response (`{"text": "..."}`) into trimmed text.
@@ -307,11 +347,18 @@ impl SttEngine for OpenAiCompatStt {
             return Ok(String::new());
         }
 
+        validate_openai_stt_field("model", &self.config.model)?;
         let model = self.config.model.trim();
         if model.is_empty() {
             return Err(VoiceError::InvalidInput(
                 "OpenAI-compatible STT model cannot be empty".to_owned(),
             ));
+        }
+        if let Some(lang) = self.config.language.as_deref() {
+            validate_openai_stt_field("language", lang)?;
+        }
+        if let Some(prompt) = self.config.prompt.as_deref() {
+            validate_openai_stt_field("prompt", prompt)?;
         }
 
         let pcm16 = f32_to_pcm16_samples(pcm_16khz);
@@ -333,7 +380,7 @@ impl SttEngine for OpenAiCompatStt {
             model,
             self.config.language.as_deref(),
             self.config.prompt.as_deref(),
-        );
+        )?;
 
         let mut headers = Vec::with_capacity(3 + self.config.extra_headers.len());
         headers.push((
@@ -707,7 +754,8 @@ mod tests {
 
     use super::{
         DeepgramStt, DeepgramSttConfig, OpenAiCompatStt, OpenAiCompatSttConfig,
-        build_deepgram_listen_url, normalize_audio_transcriptions_url, parse_deepgram_stt_response,
+        build_deepgram_listen_url, build_multipart_transcription_body,
+        normalize_audio_transcriptions_url, parse_deepgram_stt_response,
         percent_encode_query_value,
     };
     use crate::llm_http::install_worker_exit_hook;
@@ -800,6 +848,68 @@ mod tests {
                 "must reject language `{bad}`"
             );
         }
+    }
+
+    #[test]
+    fn openai_stt_rejects_control_chars_in_model_language_and_prompt_before_http() {
+        let payloads = [
+            "whisper-1\r\n\r\n--x\r\nContent-Disposition: form-data; name=\"injected\"\r\n\r\npwn",
+            "bad\nnewline",
+            "bad\rcarriage",
+            "bad\0nul",
+            "bad\ttab",
+            "bad\u{007f}del",
+        ];
+
+        for bad in payloads {
+            // Invalid model rejected before any network call (unreachable port 1 would error as Stt if touched).
+            let mut stt_model = OpenAiCompatStt::new(
+                OpenAiCompatSttConfig::for_endpoint("http://127.0.0.1:1").with_model(bad),
+            );
+            let err = stt_model
+                .transcribe(&[0.1; 16], &CancelToken::new())
+                .expect_err("control chars in model must fail");
+            assert!(
+                matches!(err, VoiceError::InvalidInput(_)),
+                "expected InvalidInput for model `{bad:?}`, got {err:?}"
+            );
+
+            // Invalid language rejected before any network call.
+            let mut stt_lang = OpenAiCompatStt::new(
+                OpenAiCompatSttConfig::for_endpoint("http://127.0.0.1:1").with_language(bad),
+            );
+            let err = stt_lang
+                .transcribe(&[0.1; 16], &CancelToken::new())
+                .expect_err("control chars in language must fail");
+            assert!(
+                matches!(err, VoiceError::InvalidInput(_)),
+                "expected InvalidInput for language `{bad:?}`, got {err:?}"
+            );
+
+            // Invalid prompt rejected before any network call.
+            let mut stt_prompt = OpenAiCompatStt::new(
+                OpenAiCompatSttConfig::for_endpoint("http://127.0.0.1:1").with_prompt(bad),
+            );
+            let err = stt_prompt
+                .transcribe(&[0.1; 16], &CancelToken::new())
+                .expect_err("control chars in prompt must fail");
+            assert!(
+                matches!(err, VoiceError::InvalidInput(_)),
+                "expected InvalidInput for prompt `{bad:?}`, got {err:?}"
+            );
+        }
+
+        // Verify boundary collision avoidance advances when initial candidate appears in payload.
+        let colliding_prompt = "mention ----SoftwakeSttBoundary00000000000000007f9a3c inside";
+        let (boundary, body) = build_multipart_transcription_body(
+            b"RIFFfake----SoftwakeSttBoundary00000000000000017f9a3c",
+            "whisper-1",
+            Some("en"),
+            Some(colliding_prompt),
+        )
+        .expect("collision-safe multipart build");
+        assert_eq!(boundary, "----SoftwakeSttBoundary00000000000000027f9a3c");
+        assert!(String::from_utf8_lossy(&body).contains(colliding_prompt));
     }
 
     #[test]

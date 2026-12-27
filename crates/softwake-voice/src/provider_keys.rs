@@ -17,11 +17,13 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -271,25 +273,112 @@ fn load_key_map(path: &Path) -> Result<ProviderKeyMap, VoiceError> {
     }
 }
 
+/// Process-wide mutex serializing in-process read-modify-write mutations on `provider-keys.json`.
+static KEY_STORE_PROCESS_MUTEX: Mutex<()> = Mutex::new(());
+
+/// Maximum wall-clock duration spent waiting to acquire the exclusive `.lock` file.
+const LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Initial retry backoff while waiting on a contended `.lock` file.
+const INITIAL_LOCK_BACKOFF: Duration = Duration::from_millis(5);
+
+/// Maximum retry backoff while waiting on a contended `.lock` file.
+const MAX_LOCK_BACKOFF: Duration = Duration::from_millis(25);
+
+/// Age threshold after which an abandoned `.lock` file is treated as stale and reclaimed.
+const STALE_LOCK_AGE: Duration = Duration::from_secs(30);
+
+fn lock_path_for(path: &Path) -> PathBuf {
+    let mut name = path.file_name().map_or_else(
+        || std::ffi::OsString::from(PROVIDER_KEYS_FILENAME),
+        ToOwned::to_owned,
+    );
+    name.push(".lock");
+    path.with_file_name(name)
+}
+
+/// RAII exclusive cross-process lock guard backed by `<path>.lock` created with `create_new(true)`.
+struct ProviderKeysLockGuard {
+    lock_path: PathBuf,
+}
+
+impl ProviderKeysLockGuard {
+    fn acquire(path: &Path) -> Result<Self, VoiceError> {
+        ensure_private_parent_dir(path)?;
+        let lock_path = lock_path_for(path);
+        let deadline = Instant::now() + LOCK_ACQUIRE_TIMEOUT;
+        let mut backoff = INITIAL_LOCK_BACKOFF;
+
+        loop {
+            reject_if_symlink(&lock_path)?;
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&lock_path) {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "pid={}", std::process::id());
+                    let _ = file.flush();
+                    return Ok(Self { lock_path });
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    reject_if_symlink(&lock_path)?;
+                    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+                        if let Ok(modified) = meta.modified() {
+                            if SystemTime::now()
+                                .duration_since(modified)
+                                .is_ok_and(|age| age >= STALE_LOCK_AGE)
+                            {
+                                let _ = fs::remove_file(&lock_path);
+                                continue;
+                            }
+                        }
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(VoiceError::Io(io::Error::new(
+                            ErrorKind::TimedOut,
+                            format!(
+                                "timed out waiting for provider keys lock at {}",
+                                lock_path.display()
+                            ),
+                        )));
+                    }
+                    thread::sleep(backoff.min(remaining));
+                    backoff = backoff.saturating_mul(2).min(MAX_LOCK_BACKOFF);
+                }
+                Err(err) => return Err(VoiceError::Io(err)),
+            }
+        }
+    }
+}
+
+impl Drop for ProviderKeysLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
 fn ensure_private_parent_dir(path: &Path) -> Result<(), VoiceError> {
     let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Ok(());
     };
-    let existed = parent.exists();
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        if !existed {
+        if !parent.exists() {
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true).mode(0o700);
             builder.create(parent)?;
-            // Explicitly enforce 0700 on the leaf state directory even under permissive umasks.
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
         }
+        // Always enforce 0700 on the state directory, including pre-existing permissive dirs.
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
     }
     #[cfg(not(unix))]
     {
-        let _ = existed;
         fs::create_dir_all(parent)?;
     }
     Ok(())
@@ -357,6 +446,11 @@ pub fn set_key(
     raw_key: &str,
 ) -> Result<ProviderKeyStatus, VoiceError> {
     let cleaned = validate_api_key(raw_key)?;
+    let _proc_guard = KEY_STORE_PROCESS_MUTEX
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    reject_if_symlink(path)?;
+    let _file_lock = ProviderKeysLockGuard::acquire(path)?;
     reject_if_symlink(path)?;
     let mut map = load_key_map(path)?;
     map.keys.insert(provider, cleaned);
@@ -377,6 +471,18 @@ pub fn set_key(
 /// Returns [`VoiceError::InvalidInput`] if `path` is a symlink, or [`VoiceError::Io`] /
 /// [`VoiceError::Json`] on filesystem or parse failure.
 pub fn remove_key(path: &Path, provider: ProviderKeyId) -> Result<bool, VoiceError> {
+    let _proc_guard = KEY_STORE_PROCESS_MUTEX
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    reject_if_symlink(path)?;
+    let parent_exists = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .is_none_or(Path::exists);
+    if !parent_exists && !path.exists() {
+        return Ok(false);
+    }
+    let _file_lock = ProviderKeysLockGuard::acquire(path)?;
     reject_if_symlink(path)?;
     let mut map = load_key_map(path)?;
     if map.keys.remove(&provider).is_none() {
@@ -455,10 +561,18 @@ pub fn resolve_xai_key<T: XaiTransport + ?Sized>(
     env_api_key: Option<&str>,
     now_ms: u64,
 ) -> Result<Option<(String, ProviderKeySource)>, VoiceError> {
-    if let Some(tokens) = load_xai_tokens(xai_auth_file)? {
-        if !tokens.access_token.trim().is_empty() {
+    match load_xai_tokens(xai_auth_file) {
+        Ok(Some(tokens)) if !tokens.access_token.trim().is_empty() => {
             let bearer = resolve_valid_bearer(transport, xai_auth_file, None, now_ms)?;
             return Ok(Some((bearer, ProviderKeySource::OAuth)));
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(
+                path = %xai_auth_file.display(),
+                error = %err,
+                "failed to load xai-auth.json; falling back to provider-keys.json and XAI_API_KEY"
+            );
         }
     }
 
@@ -988,6 +1102,129 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&victim).expect("read victim"),
             "do-not-overwrite"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_set_key_preserves_all_providers_without_lost_updates() {
+        use std::sync::Barrier;
+
+        let (root, keys_path, _) = temp_state_paths("concurrent-set");
+        set_key(&keys_path, ProviderKeyId::OpenAi, "sk-openai-initial").expect("seed openai");
+
+        let providers = [
+            (ProviderKeyId::Deepgram, "dg-concurrent-key"),
+            (ProviderKeyId::Gemini, "gm-concurrent-key"),
+            (ProviderKeyId::Anthropic, "ant-concurrent-key"),
+            (ProviderKeyId::ElevenLabs, "el-concurrent-key"),
+            (ProviderKeyId::OpenRouter, "or-concurrent-key"),
+            (ProviderKeyId::Xai, "xai-concurrent-key"),
+        ];
+        let barrier = Arc::new(Barrier::new(providers.len()));
+        let mut handles = Vec::with_capacity(providers.len());
+
+        for (provider, key) in providers {
+            let path = keys_path.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                set_key(&path, provider, key).expect("concurrent set_key must succeed");
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("worker thread panicked");
+        }
+
+        // Verify ALL 7 providers are present with exact values.
+        assert_eq!(
+            resolve_key(&keys_path, ProviderKeyId::OpenAi, |_| None).expect("openai"),
+            Some(("sk-openai-initial".to_owned(), ProviderKeySource::File))
+        );
+        for (provider, expected_key) in providers {
+            assert_eq!(
+                resolve_key(&keys_path, provider, |_| None).expect("resolve provider"),
+                Some((expected_key.to_owned(), ProviderKeySource::File)),
+                "lost update for provider {provider}"
+            );
+        }
+
+        // Lock file must be cleaned up on drop.
+        assert!(!super::lock_path_for(&keys_path).exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preexisting_permissive_parent_dir_is_tightened_to_0700() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (root, keys_path, _) = temp_state_paths("tighten-dir");
+        let parent = keys_path.parent().expect("parent");
+        fs::create_dir_all(parent).expect("create parent");
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o755)).expect("set 0755");
+        let before = fs::metadata(parent).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(before, 0o755);
+
+        set_key(&keys_path, ProviderKeyId::Gemini, "gm-tighten-test").expect("set key");
+
+        let dir_mode = fs::metadata(parent).expect("meta").permissions().mode() & 0o777;
+        let file_mode = fs::metadata(&keys_path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(
+            dir_mode, 0o700,
+            "pre-existing dir must be tightened to 0700"
+        );
+        assert_eq!(file_mode, 0o600, "provider-keys.json must be mode 0600");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_xai_auth_json_falls_back_consistently_in_status_and_resolve() {
+        let (root, keys_path, xai_auth) = temp_state_paths("corrupt-xai-auth");
+        fs::create_dir_all(xai_auth.parent().expect("parent")).expect("mkdir");
+        fs::write(&xai_auth, "{corrupt json").expect("write corrupt xai-auth.json");
+
+        let transport = MockOAuthTransport {
+            responses: Mutex::new(VecDeque::new()),
+        };
+
+        // 1. Corrupt xai-auth.json + env var only -> both status and resolve agree on Env.
+        let env_fn = |var: &str| (var == "XAI_API_KEY").then(|| "xai-env-fallback".to_owned());
+        assert_eq!(
+            provider_key_status(&keys_path, &xai_auth, ProviderKeyId::Xai, env_fn),
+            ProviderKeyStatus::from_source(ProviderKeyId::Xai, ProviderKeySource::Env)
+        );
+        assert_eq!(
+            resolve_xai_key(
+                &transport,
+                &xai_auth,
+                &keys_path,
+                Some("xai-env-fallback"),
+                now_unix_ms()
+            )
+            .expect("resolve falls back to env"),
+            Some(("xai-env-fallback".to_owned(), ProviderKeySource::Env))
+        );
+
+        // 2. Corrupt xai-auth.json + saved provider-keys.json key -> both agree on File.
+        set_key(&keys_path, ProviderKeyId::Xai, "xai-file-fallback").expect("set xai key");
+        assert_eq!(
+            provider_key_status(&keys_path, &xai_auth, ProviderKeyId::Xai, env_fn),
+            ProviderKeyStatus::from_source(ProviderKeyId::Xai, ProviderKeySource::File)
+        );
+        assert_eq!(
+            resolve_xai_key(
+                &transport,
+                &xai_auth,
+                &keys_path,
+                Some("xai-env-fallback"),
+                now_unix_ms()
+            )
+            .expect("resolve falls back to file"),
+            Some(("xai-file-fallback".to_owned(), ProviderKeySource::File))
         );
 
         let _ = fs::remove_dir_all(&root);
