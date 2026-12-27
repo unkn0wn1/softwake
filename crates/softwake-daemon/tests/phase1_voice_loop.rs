@@ -33,8 +33,9 @@ use softwake_audio::{
     PlaybackControl,
 };
 use softwake_daemon::{
-    ActorDaemon, BargeInConfig, LocalEngineAdapter, PersistedToolsConfig, S2sProvider,
-    SupervisorConfig, WakeDetectorFactory, load_config_from, serve_with_handle,
+    ActorDaemon, BargeInConfig, LocalEngineAdapter, PersistedCascadedConfig, PersistedToolsConfig,
+    ProviderKeyStoreConfig, S2sProvider, SupervisorConfig, WakeDetectorFactory, load_config_from,
+    serve_with_handle,
 };
 use softwake_ipc::{
     BargeInSettings, CallError, Client, Command, DaemonEvent, IpcError, Listener, ServerMessage,
@@ -640,6 +641,8 @@ fn phase1_full_voice_loop_sleep_wake_duplex_barge_in_sleep_hibernate() {
         barge_in: BargeInConfig::for_unit_tests(),
         phrases: DefaultPhrases::default(),
         tools: PersistedToolsConfig::default(),
+        cascaded: PersistedCascadedConfig::default(),
+        key_store: ProviderKeyStoreConfig::default(),
         config_path: None,
     };
 
@@ -984,6 +987,8 @@ fn ipc_text_turn_setup_status_and_fail_closed_soul() {
         barge_in: BargeInConfig::default(),
         phrases: DefaultPhrases::default(),
         tools: PersistedToolsConfig::default(),
+        cascaded: PersistedCascadedConfig::default(),
+        key_store: ProviderKeyStoreConfig::default(),
         config_path: None,
     };
     let daemon = ActorDaemon::spawn(
@@ -1218,6 +1223,8 @@ fn phase15_xai_s2s_e2e_sleep_gate_stream_resample_aec_barge_in_and_sync_close() 
         barge_in: BargeInConfig::for_unit_tests(),
         phrases: DefaultPhrases::default(),
         tools: PersistedToolsConfig::default(),
+        cascaded: PersistedCascadedConfig::default(),
+        key_store: ProviderKeyStoreConfig::default(),
         config_path: None,
     };
 
@@ -1641,6 +1648,8 @@ impl S2sTestHarness {
             barge_in,
             phrases: DefaultPhrases::default(),
             tools: PersistedToolsConfig::default(),
+            cascaded: PersistedCascadedConfig::default(),
+            key_store: ProviderKeyStoreConfig::default(),
             config_path,
         };
 
@@ -2340,6 +2349,8 @@ fn live_set_phrases_rejects_invalid_and_hot_reloads_kws_in_sleep() {
         barge_in: BargeInConfig::default(),
         phrases: DefaultPhrases::default(),
         tools: PersistedToolsConfig::default(),
+        cascaded: PersistedCascadedConfig::default(),
+        key_store: ProviderKeyStoreConfig::default(),
         config_path: Some(config_path.clone()),
     };
 

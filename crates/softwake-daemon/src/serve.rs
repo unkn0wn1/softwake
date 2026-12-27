@@ -29,12 +29,16 @@ use softwake_wake::{
 };
 
 use crate::audio_loop::BargeInConfig;
-use crate::config::{PersistedToolsConfig, default_config_path};
+use crate::cascaded::{
+    LazySharedStt, LazySharedTts, LocalLlmFactory, ProviderKeyStoreConfig,
+    SwappableConversationEngine,
+};
+use crate::config::{PersistedCascadedConfig, PersistedToolsConfig, default_config_path};
 use crate::doctor::{find_on_path, llama_server_binary_name};
 use crate::s2s_bridge::LiveS2sProvider;
 use crate::setup::{DEFAULT_LLM_URL, detect_installed_gguf};
 use crate::supervisor::{ActorDaemon, DaemonHandle, SupervisorConfig};
-use crate::worker::{BoxLlm, BoxStt, BoxTts, LocalEngineAdapter, MissingStt, SilentTts};
+use crate::worker::{BoxLlm, BoxStt, BoxTts, MissingStt, SilentTts};
 
 const CLIENT_WRITER_CAP: usize = 128;
 
@@ -75,7 +79,7 @@ pub struct ServeOptions {
     pub mock_audio: bool,
     /// Force mock STT/LLM/TTS engines (useful for offline UI testing).
     pub mock_voice: bool,
-    /// Active awake voice backend (`local` or `xai-s2s`).
+    /// Active awake voice backend (`local`, `cascaded`, or `xai-s2s`).
     pub backend: VoiceBackend,
     /// Configured xAI S2S voice name (`eve`, `ara`, `leo`, `rex`, `sal`).
     pub xai_voice: String,
@@ -85,6 +89,8 @@ pub struct ServeOptions {
     pub phrases: DefaultPhrases,
     /// Guarded Phase 2 tools, Orca bridge, allowlisted apps, MCP, and vision config.
     pub tools: PersistedToolsConfig,
+    /// Modular cascaded voice pipeline configuration (`Listen` / `Think` / `Speak`).
+    pub cascaded: PersistedCascadedConfig,
     /// Optional path to `config.json` for persisting live IPC setting updates.
     pub config_path: Option<PathBuf>,
 }
@@ -118,6 +124,7 @@ impl ServeOptions {
             barge_in: BargeInConfig::default(),
             phrases: DefaultPhrases::default(),
             tools: PersistedToolsConfig::default(),
+            cascaded: PersistedCascadedConfig::default(),
             config_path: default_config_path(),
         }
     }
@@ -298,6 +305,38 @@ fn handle_client(client_id: u64, stream: IpcStream, handle: &DaemonHandle) {
                 };
                 ServerMessage::Response { id, body }
             }
+            ClientMessage::SetCascadedSettings { id, settings } => {
+                let body = match handle.set_cascaded_settings(settings) {
+                    Ok(status) => ResponseBody::ok(status),
+                    Err(error) => ResponseBody::Err { error },
+                };
+                ServerMessage::Response { id, body }
+            }
+            ClientMessage::GetProviderKeyStatuses { id } => {
+                let body = match handle.get_provider_key_statuses() {
+                    Ok(status) => ResponseBody::ok(status),
+                    Err(error) => ResponseBody::Err { error },
+                };
+                ServerMessage::Response { id, body }
+            }
+            ClientMessage::SetProviderKey {
+                id,
+                provider,
+                api_key,
+            } => {
+                let body = match handle.set_provider_key(provider, api_key) {
+                    Ok(status) => ResponseBody::ok(status),
+                    Err(error) => ResponseBody::Err { error },
+                };
+                ServerMessage::Response { id, body }
+            }
+            ClientMessage::RemoveProviderKey { id, provider } => {
+                let body = match handle.remove_provider_key(provider) {
+                    Ok(status) => ResponseBody::ok(status),
+                    Err(error) => ResponseBody::Err { error },
+                };
+                ServerMessage::Response { id, body }
+            }
         };
 
         if writer_tx.send(response).is_err() {
@@ -425,13 +464,17 @@ fn build_production_daemon(options: &ServeOptions) -> ActorDaemon {
     let (wake, kws_label) = build_wake_detector(&options.data_dir, &options.phrases);
     let sleep_gate = SleepGate::new(vad, wake);
     let (turn_detector, turn_label) = build_turn_detector(&options.data_dir);
+    let key_store = ProviderKeyStoreConfig::default();
     let (engine, llm_endpoint, stt_label, llm_label, tts_label) =
-        build_conversation_engine(options);
+        build_conversation_engine(options, key_store.clone());
 
     tracing::info!(
         state = "sleep",
         backend = %options.backend,
         xai_voice = %options.xai_voice,
+        cascaded_stt = %options.cascaded.stt_provider,
+        cascaded_llm = %options.cascaded.llm_provider,
+        cascaded_tts = %options.cascaded.tts_provider,
         audio = %audio_label,
         vad = %vad_label,
         barge_in_vad = %barge_in_vad_label,
@@ -465,6 +508,8 @@ fn build_production_daemon(options: &ServeOptions) -> ActorDaemon {
         barge_in: options.barge_in.clone(),
         phrases: options.phrases.clone(),
         tools: options.tools.clone(),
+        cascaded: options.cascaded.clone(),
+        key_store,
         config_path: options.config_path.clone(),
     };
 
@@ -725,21 +770,32 @@ fn build_turn_detector(data_dir: &Path) -> (BoxTurnDetector, &'static str) {
 
 fn build_conversation_engine(
     options: &ServeOptions,
-) -> (
-    LocalEngineAdapter<BoxStt, BoxLlm, BoxTts>,
-    String,
-    String,
-    String,
-    String,
-) {
+    key_store: ProviderKeyStoreConfig,
+) -> (SwappableConversationEngine, String, String, String, String) {
+    let llm_endpoint = options
+        .llm_url
+        .clone()
+        .unwrap_or_else(|| DEFAULT_LLM_URL.to_owned());
+
     if options.mock_voice {
-        let stt = BoxStt(Box::new(MockStt::with_fixed("hello softwake")));
-        let llm = BoxLlm(Box::new(MockLlm::with_fixed_deltas([
-            "Hello from Softwake mock voice mode.",
-        ])));
-        let tts = BoxTts(Box::new(MockTts::new(2, 160)));
+        let local_stt =
+            LazySharedStt::from_ready(BoxStt(Box::new(MockStt::with_fixed("hello softwake"))));
+        let local_tts = LazySharedTts::from_ready(BoxTts(Box::new(MockTts::new(2, 160))));
+        let local_llm_factory: LocalLlmFactory = Box::new(|_url, _model| {
+            BoxLlm(Box::new(MockLlm::with_fixed_deltas([
+                "Hello from Softwake mock voice mode.",
+            ])))
+        });
+        let engine = SwappableConversationEngine::new(
+            options.backend,
+            &options.cascaded,
+            local_stt,
+            local_tts,
+            local_llm_factory,
+            key_store,
+        );
         return (
-            LocalEngineAdapter::new(stt, llm, tts),
+            engine,
             "mock://local".to_owned(),
             "mock".to_owned(),
             "mock".to_owned(),
@@ -747,16 +803,51 @@ fn build_conversation_engine(
         );
     }
 
-    let (stt, stt_label) = build_stt(&options.data_dir);
-    let (llm, llm_endpoint, llm_label) = build_llm(options);
-    let (tts, tts_label) = build_tts(&options.data_dir);
-    (
-        LocalEngineAdapter::new(stt, llm, tts),
-        llm_endpoint,
-        stt_label,
-        llm_label,
-        tts_label,
-    )
+    let stt_data_dir = options.data_dir.clone();
+    let local_stt = LazySharedStt::new(move || build_stt(&stt_data_dir).0);
+    let tts_data_dir = options.data_dir.clone();
+    let local_tts = LazySharedTts::new(move || build_tts(&tts_data_dir).0);
+
+    let llm_opts = options.clone();
+    let local_llm_factory: LocalLlmFactory = Box::new(move |base_url_override, model_override| {
+        let mut effective = llm_opts.clone();
+        if let Some(url) = base_url_override {
+            effective.llm_url = Some(url.to_owned());
+        }
+        if let Some(model) = model_override {
+            model.clone_into(&mut effective.llm_model);
+        }
+        build_llm(&effective).0
+    });
+
+    let engine = SwappableConversationEngine::new(
+        options.backend,
+        &options.cascaded,
+        local_stt,
+        local_tts,
+        local_llm_factory,
+        key_store,
+    );
+
+    let (stt_label, llm_label, tts_label) = match options.backend {
+        VoiceBackend::Local => (
+            "local-lazy".to_owned(),
+            "local-llama-lazy".to_owned(),
+            "local-lazy".to_owned(),
+        ),
+        VoiceBackend::Cascaded => (
+            format!("cascaded:{}", options.cascaded.stt_provider),
+            format!("cascaded:{}", options.cascaded.llm_provider),
+            format!("cascaded:{}", options.cascaded.tts_provider),
+        ),
+        VoiceBackend::XaiS2s => (
+            "xai-s2s".to_owned(),
+            "xai-s2s".to_owned(),
+            "xai-s2s".to_owned(),
+        ),
+    };
+
+    (engine, llm_endpoint, stt_label, llm_label, tts_label)
 }
 
 fn build_stt(data_dir: &Path) -> (BoxStt, String) {
@@ -964,6 +1055,8 @@ mod tests {
                 barge_in: BargeInConfig::default(),
                 phrases: softwake_wake::DefaultPhrases::default(),
                 tools: crate::config::PersistedToolsConfig::default(),
+                cascaded: crate::config::PersistedCascadedConfig::default(),
+                key_store: crate::cascaded::ProviderKeyStoreConfig::default(),
                 config_path: None,
             },
             duplex,

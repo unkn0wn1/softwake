@@ -220,6 +220,8 @@ mod tests {
                     phrases: None,
                     tools: None,
                     pending_confirm: None,
+                    cascaded_settings: None,
+                    provider_keys: None,
                 }),
             }),
             line(&ServerMessage::Event {

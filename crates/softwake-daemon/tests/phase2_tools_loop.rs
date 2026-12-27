@@ -40,9 +40,9 @@ use softwake_audio::{
     PlaybackControl,
 };
 use softwake_daemon::{
-    ActorDaemon, BargeInConfig, LocalEngineAdapter, PersistedOrcaConfig, PersistedToolsConfig,
-    PersistedVisionConfig, S2sProvider, SupervisorConfig, ToolsBackends, load_config_from,
-    serve_with_handle,
+    ActorDaemon, BargeInConfig, LocalEngineAdapter, PersistedCascadedConfig, PersistedOrcaConfig,
+    PersistedToolsConfig, PersistedVisionConfig, ProviderKeyStoreConfig, S2sProvider,
+    SupervisorConfig, ToolsBackends, load_config_from, serve_with_handle,
 };
 use softwake_ipc::{
     BargeInSettings, CallError, Client, Command, DaemonEvent, IpcError, Listener, ShellModeWire,
@@ -636,6 +636,8 @@ fn zero_tools_in_sleep_and_sleep_transition_cancels_pending_confirmation() {
         barge_in: BargeInConfig::for_unit_tests(),
         phrases: DefaultPhrases::default(),
         tools: PersistedToolsConfig::default(),
+        cascaded: PersistedCascadedConfig::default(),
+        key_store: ProviderKeyStoreConfig::default(),
         config_path: Some(ws.config_path.clone()),
     };
 
@@ -776,6 +778,8 @@ fn xai_s2s_tier1_auto_dedup_and_tier2_ui_spoken_and_typed_confirmations() {
         barge_in: BargeInConfig::for_unit_tests(),
         phrases: DefaultPhrases::default(),
         tools: PersistedToolsConfig::default(),
+        cascaded: PersistedCascadedConfig::default(),
+        key_store: ProviderKeyStoreConfig::default(),
         config_path: Some(ws.config_path.clone()),
     };
 
@@ -1075,6 +1079,8 @@ fn xai_s2s_tier2_timeout_fails_closed_and_returns_error_output() {
         barge_in: BargeInConfig::for_unit_tests(),
         phrases: DefaultPhrases::default(),
         tools: PersistedToolsConfig::default(),
+        cascaded: PersistedCascadedConfig::default(),
+        key_store: ProviderKeyStoreConfig::default(),
         config_path: None,
     };
 
@@ -1210,6 +1216,8 @@ fn local_mode_tier2_tool_calling_and_spoken_confirm_e2e() {
         barge_in: BargeInConfig::for_unit_tests(),
         phrases: DefaultPhrases::default(),
         tools: PersistedToolsConfig::default(),
+        cascaded: PersistedCascadedConfig::default(),
+        key_store: ProviderKeyStoreConfig::default(),
         config_path: None,
     };
 
@@ -1399,6 +1407,8 @@ fn capture_screen_privacy_gate_flash_indicator_and_config_preservation() {
         barge_in: BargeInConfig::for_unit_tests(),
         phrases: DefaultPhrases::default(),
         tools: initial_tools.clone(),
+        cascaded: PersistedCascadedConfig::default(),
+        key_store: ProviderKeyStoreConfig::default(),
         config_path: Some(ws.config_path.clone()),
     };
 
@@ -1700,6 +1710,8 @@ fn inline_always_allow_persists_override_auto_runs_second_call_and_rejects_run_s
         barge_in: BargeInConfig::for_unit_tests(),
         phrases: DefaultPhrases::default(),
         tools: tools_cfg,
+        cascaded: PersistedCascadedConfig::default(),
+        key_store: ProviderKeyStoreConfig::default(),
         config_path: Some(ws.config_path.clone()),
     };
 
@@ -1906,6 +1918,8 @@ fn allow_all_standard_tools_auto_runs_standard_tier2_while_run_shell_still_promp
         barge_in: BargeInConfig::for_unit_tests(),
         phrases: DefaultPhrases::default(),
         tools: tools_cfg,
+        cascaded: PersistedCascadedConfig::default(),
+        key_store: ProviderKeyStoreConfig::default(),
         config_path: Some(ws.config_path.clone()),
     };
 
@@ -2028,6 +2042,8 @@ fn taint_aware_yolo_sticky_session_taint_e2e_s2s_and_local() {
             barge_in: BargeInConfig::for_unit_tests(),
             phrases: DefaultPhrases::default(),
             tools: tools_cfg,
+            cascaded: PersistedCascadedConfig::default(),
+            key_store: ProviderKeyStoreConfig::default(),
             config_path: Some(ws.config_path.clone()),
         };
 
@@ -2309,6 +2325,8 @@ fn taint_aware_yolo_sticky_session_taint_e2e_s2s_and_local() {
             barge_in: BargeInConfig::for_unit_tests(),
             phrases: DefaultPhrases::default(),
             tools: tools_cfg,
+            cascaded: PersistedCascadedConfig::default(),
+            key_store: ProviderKeyStoreConfig::default(),
             config_path: Some(ws.config_path.clone()),
         };
 
@@ -2438,6 +2456,8 @@ fn run_shell_killed_promptly_on_sleep_and_s2s_barge_in() {
         barge_in: BargeInConfig::for_unit_tests(),
         phrases: DefaultPhrases::default(),
         tools: tools_cfg,
+        cascaded: PersistedCascadedConfig::default(),
+        key_store: ProviderKeyStoreConfig::default(),
         config_path: Some(ws.config_path.clone()),
     };
 
@@ -2658,6 +2678,8 @@ fn reset_yolo_on_sleep_disarms_full_yolo_and_broadcasts_tools_settings_changed()
         barge_in: BargeInConfig::for_unit_tests(),
         phrases: DefaultPhrases::default(),
         tools: PersistedToolsConfig::default(),
+        cascaded: PersistedCascadedConfig::default(),
+        key_store: ProviderKeyStoreConfig::default(),
         config_path: Some(ws.config_path.clone()),
     };
 
@@ -2799,6 +2821,8 @@ fn live_s2s_session_update_syncs_policy_always_allow_taint_empty_tools_and_zero_
         barge_in: BargeInConfig::for_unit_tests(),
         phrases: DefaultPhrases::default(),
         tools: PersistedToolsConfig::default(),
+        cascaded: PersistedCascadedConfig::default(),
+        key_store: ProviderKeyStoreConfig::default(),
         config_path: Some(ws.config_path.clone()),
     };
 
@@ -3030,6 +3054,8 @@ fn long_soul_pack_is_unclipped_for_local_llm_and_clipped_safely_for_xai_s2s() {
         barge_in: BargeInConfig::for_unit_tests(),
         phrases: DefaultPhrases::default(),
         tools: PersistedToolsConfig::default(),
+        cascaded: PersistedCascadedConfig::default(),
+        key_store: ProviderKeyStoreConfig::default(),
         config_path: Some(ws.config_path.clone()),
     };
 

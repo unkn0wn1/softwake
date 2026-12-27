@@ -18,8 +18,9 @@ use serde::de::DeserializeOwned;
 
 use crate::framing::{TransportError, read_message, write_message};
 use crate::{
-    BargeInSettings, ClientMessage, Command, DaemonEvent, IpcError, PROTOCOL_VERSION,
-    ServerMessage, SetupStatus, Status, ToolsSettings, VoiceBackend, WakePhrasesSettings,
+    BargeInSettings, CascadedSettings, ClientMessage, Command, DaemonEvent, IpcError,
+    PROTOCOL_VERSION, ProviderKeyStatusDto, ServerMessage, SetupStatus, Status, ToolsSettings,
+    VoiceBackend, WakePhrasesSettings,
 };
 
 /// File name inside the Softwake runtime directory on Windows.
@@ -525,7 +526,11 @@ impl ServerConnection {
             | ClientMessage::SetBargeIn { .. }
             | ClientMessage::SetPhrases { .. }
             | ClientMessage::RespondToolConfirm { .. }
-            | ClientMessage::SetToolsSettings { .. } => {
+            | ClientMessage::SetToolsSettings { .. }
+            | ClientMessage::SetCascadedSettings { .. }
+            | ClientMessage::GetProviderKeyStatuses { .. }
+            | ClientMessage::SetProviderKey { .. }
+            | ClientMessage::RemoveProviderKey { .. } => {
                 let message = "expected a hello message".to_owned();
                 endpoint.write(&ServerMessage::HelloRejected {
                     protocol_version: PROTOCOL_VERSION,
@@ -795,6 +800,70 @@ impl Client {
         self.round_trip(&ClientMessage::SetToolsSettings { id, tools }, id)
     }
 
+    /// Validate, persist, and (when Cascaded is active) hot-swap cascaded voice settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallError`] on transport failure or a rejected request.
+    pub fn set_cascaded_settings(
+        &mut self,
+        settings: CascadedSettings,
+    ) -> Result<Status, CallError> {
+        let id = self.allocate_id();
+        self.round_trip(&ClientMessage::SetCascadedSettings { id, settings }, id)
+    }
+
+    /// Query read-only credential readiness statuses for all supported cloud providers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallError`] on transport failure or a rejected request.
+    pub fn get_provider_key_statuses(&mut self) -> Result<Vec<ProviderKeyStatusDto>, CallError> {
+        let id = self.allocate_id();
+        let status = self.round_trip(&ClientMessage::GetProviderKeyStatuses { id }, id)?;
+        Ok(status.provider_keys.unwrap_or_default())
+    }
+
+    /// Save a cloud provider API key atomically to `0600` `provider-keys.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallError`] on transport failure or a rejected request.
+    pub fn set_provider_key(
+        &mut self,
+        provider: impl Into<String>,
+        api_key: impl Into<String>,
+    ) -> Result<Status, CallError> {
+        let id = self.allocate_id();
+        self.round_trip(
+            &ClientMessage::SetProviderKey {
+                id,
+                provider: provider.into(),
+                api_key: api_key.into(),
+            },
+            id,
+        )
+    }
+
+    /// Remove a saved cloud provider API key from `provider-keys.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallError`] on transport failure or a rejected request.
+    pub fn remove_provider_key(
+        &mut self,
+        provider: impl Into<String>,
+    ) -> Result<Status, CallError> {
+        let id = self.allocate_id();
+        self.round_trip(
+            &ClientMessage::RemoveProviderKey {
+                id,
+                provider: provider.into(),
+            },
+            id,
+        )
+    }
+
     /// Inspect local model and soul-pack setup status.
     ///
     /// # Errors
@@ -1011,6 +1080,8 @@ mod tests {
                         phrases: None,
                         tools: None,
                         pending_confirm: None,
+                        cascaded_settings: None,
+                        provider_keys: None,
                     }),
                 })
                 .expect("response");

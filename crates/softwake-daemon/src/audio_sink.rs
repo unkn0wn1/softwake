@@ -42,6 +42,9 @@ pub enum AudioControl {
     /// Allow short spoken utterances (e.g. "confirm"/"cancel") during `TurnPhase::Thinking`
     /// while a Tier 2 tool confirmation is pending.
     SetAwaitingConfirmation(bool),
+    /// Enable or disable Thinking-phase barge-in while `Awake` (default `false`;
+    /// enabled only when `VoiceBackend::Cascaded && cascaded.allow_thinking_barge_in`).
+    SetThinkingBargeIn(bool),
     /// Switch between local utterance buffering and continuous S2S mic streaming.
     SetAwakeAudioMode(AwakeAudioMode),
     /// Attach or detach the bounded S2S outbound PCM16 mic stream sender.
@@ -106,6 +109,10 @@ impl fmt::Debug for AudioControl {
             Self::SetAwaitingConfirmation(awaiting) => formatter
                 .debug_tuple("SetAwaitingConfirmation")
                 .field(awaiting)
+                .finish(),
+            Self::SetThinkingBargeIn(enabled) => formatter
+                .debug_tuple("SetThinkingBargeIn")
+                .field(enabled)
                 .finish(),
             Self::SetAwakeAudioMode(mode) => formatter
                 .debug_tuple("SetAwakeAudioMode")
