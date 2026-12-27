@@ -31,6 +31,7 @@ rustls-pki-types = { version = "1", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 socket2 = "0.6"
+softwake-audio.workspace = true
 softwake-tools.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

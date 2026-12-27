@@ -76,8 +76,52 @@ thread_local! {
 }
 
 #[cfg(test)]
+pub(crate) fn install_worker_exit_hook() -> mpsc::Receiver<()> {
+    let (tx, rx) = mpsc::channel();
+    TEST_WORKER_EXIT_HOOK.with(|cell| {
+        *cell.borrow_mut() = Some(tx);
+    });
+    rx
+}
+
+#[cfg(test)]
 fn take_test_worker_exit_hook() -> Option<mpsc::Sender<()>> {
     TEST_WORKER_EXIT_HOOK.with(|cell| cell.borrow_mut().take())
+}
+
+/// Service domain used to classify transport and HTTP errors into the appropriate
+/// [`VoiceError`] variant (`Llm`, `Stt`, or `Tts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HttpErrorKind {
+    Llm,
+    Stt,
+    Tts,
+}
+
+impl HttpErrorKind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Llm => "LLM",
+            Self::Stt => "STT",
+            Self::Tts => "TTS",
+        }
+    }
+
+    const fn thread_name(self) -> &'static str {
+        match self {
+            Self::Llm => "softwake-llm-sse",
+            Self::Stt => "softwake-stt-http",
+            Self::Tts => "softwake-tts-http",
+        }
+    }
+
+    fn make_error(self, msg: String) -> VoiceError {
+        match self {
+            Self::Llm => VoiceError::Llm(msg),
+            Self::Stt => VoiceError::Stt(msg),
+            Self::Tts => VoiceError::Tts(msg),
+        }
+    }
 }
 
 struct WorkerExitGuard {
@@ -120,17 +164,23 @@ fn wait_for_worker_done(done: &(Mutex<bool>, Condvar), timeout: Duration) -> boo
 
 /// Guard `https://` requests when compiled without the `https` crate feature.
 #[allow(clippy::unnecessary_wraps)]
-pub(crate) fn check_https_feature(url: &str) -> Result<(), VoiceError> {
+pub(crate) fn check_https_feature_for(url: &str, kind: HttpErrorKind) -> Result<(), VoiceError> {
     #[cfg(not(feature = "https"))]
     if url.trim().to_ascii_lowercase().starts_with("https://") {
-        return Err(VoiceError::Llm(
-            "HTTPS LLM endpoints require TLS support; rebuild with `--features https` (or `xai-s2s`/`local-full`)"
-                .to_owned(),
-        ));
+        let label = kind.label();
+        return Err(kind.make_error(format!(
+            "HTTPS {label} endpoints require TLS support; rebuild with `--features https` (or `xai-s2s`/`local-full`)"
+        )));
     }
     #[cfg(feature = "https")]
-    let _ = url;
+    let _ = (url, kind);
     Ok(())
+}
+
+/// Guard `https://` LLM requests when compiled without the `https` crate feature.
+#[allow(clippy::unnecessary_wraps, dead_code)]
+pub(crate) fn check_https_feature(url: &str) -> Result<(), VoiceError> {
+    check_https_feature_for(url, HttpErrorKind::Llm)
 }
 
 /// Return `true` if `name` is an HTTP header whose value must be redacted in
@@ -143,6 +193,7 @@ pub(crate) fn is_sensitive_header_name(name: &str) -> bool {
         "authorization"
             | "proxy-authorization"
             | "x-api-key"
+            | "xi-api-key"
             | "x-goog-api-key"
             | "api-key"
             | "cookie"
@@ -225,27 +276,35 @@ pub(crate) fn resolve_credential(
         .map(str::to_owned))
 }
 
-fn redirect_rejected_error(status: u16) -> VoiceError {
-    VoiceError::Llm(format!(
-        "LLM endpoint redirected with HTTP {status}; redirects are disabled to protect credentials"
+fn redirect_rejected_error(status: u16, kind: HttpErrorKind) -> VoiceError {
+    let label = kind.label();
+    kind.make_error(format!(
+        "{label} endpoint redirected with HTTP {status}; redirects are disabled to protect credentials"
     ))
 }
 
-fn sanitize_http_error(url: &str, status: u16, body_snippet: &str, secrets: &[&str]) -> VoiceError {
+fn sanitize_http_error(
+    url: &str,
+    status: u16,
+    body_snippet: &str,
+    secrets: &[&str],
+    kind: HttpErrorKind,
+) -> VoiceError {
+    let label = kind.label();
     let safe_url = redact_secrets(url, secrets);
     let safe_snippet = redact_secrets(body_snippet.trim(), secrets);
     if matches!(status, 401 | 403) {
         if safe_snippet.is_empty() {
-            return VoiceError::Llm(format!(
-                "LLM endpoint {safe_url} rejected credentials with HTTP {status}"
+            return kind.make_error(format!(
+                "{label} endpoint {safe_url} rejected credentials with HTTP {status}"
             ));
         }
-        return VoiceError::Llm(format!(
-            "LLM endpoint {safe_url} rejected credentials with HTTP {status}: {safe_snippet}"
+        return kind.make_error(format!(
+            "{label} endpoint {safe_url} rejected credentials with HTTP {status}: {safe_snippet}"
         ));
     }
-    VoiceError::Llm(format!(
-        "LLM endpoint {safe_url} returned HTTP {status}: {safe_snippet}"
+    kind.make_error(format!(
+        "{label} endpoint {safe_url} returned HTTP {status}: {safe_snippet}"
     ))
 }
 
@@ -903,11 +962,13 @@ fn stream_http_body(
 fn build_http_request_bytes(
     parsed: &Url,
     headers: &[(String, String)],
-    body: &str,
+    body: &[u8],
+    kind: HttpErrorKind,
 ) -> Result<Vec<u8>, VoiceError> {
+    let label = kind.label();
     let host_str = parsed
         .host_str()
-        .ok_or_else(|| VoiceError::Llm("LLM endpoint URL is missing a host".to_owned()))?;
+        .ok_or_else(|| kind.make_error(format!("{label} endpoint URL is missing a host")))?;
     let default_port = if parsed.scheme().eq_ignore_ascii_case("https") {
         443
     } else {
@@ -929,23 +990,23 @@ fn build_http_request_bytes(
     };
 
     if target.contains(['\r', '\n']) || host_header.contains(['\r', '\n']) {
-        return Err(VoiceError::Llm(
-            "LLM endpoint URL contains illegal CR/LF characters".to_owned(),
-        ));
+        return Err(kind.make_error(format!(
+            "{label} endpoint URL contains illegal CR/LF characters"
+        )));
     }
 
     let has_user_agent = headers
         .iter()
         .any(|(name, _)| name.trim().eq_ignore_ascii_case("user-agent"));
 
-    let mut req = String::with_capacity(256 + body.len());
+    let mut head = String::with_capacity(256);
     let _ = write!(
-        req,
+        head,
         "POST {target} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nAccept-Encoding: identity\r\nContent-Length: {}\r\n",
         body.len()
     );
     if !has_user_agent {
-        req.push_str("User-Agent: softwake/0.1\r\n");
+        head.push_str("User-Agent: softwake/0.1\r\n");
     }
 
     for (name, value) in headers {
@@ -954,9 +1015,9 @@ fn build_http_request_bytes(
             continue;
         }
         if trimmed_name.contains(['\r', '\n', ':']) || value.contains(['\r', '\n']) {
-            return Err(VoiceError::Llm(
-                "LLM request header contains illegal characters".to_owned(),
-            ));
+            return Err(kind.make_error(format!(
+                "{label} request header contains illegal characters"
+            )));
         }
         if trimmed_name.eq_ignore_ascii_case("host")
             || trimmed_name.eq_ignore_ascii_case("connection")
@@ -966,11 +1027,14 @@ fn build_http_request_bytes(
         {
             continue;
         }
-        let _ = write!(req, "{trimmed_name}: {value}\r\n");
+        let _ = write!(head, "{trimmed_name}: {value}\r\n");
     }
-    req.push_str("\r\n");
-    req.push_str(body);
-    Ok(req.into_bytes())
+    head.push_str("\r\n");
+
+    let mut req = Vec::with_capacity(head.len().saturating_add(body.len()));
+    req.extend_from_slice(head.as_bytes());
+    req.extend_from_slice(body);
+    Ok(req)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1101,12 +1165,15 @@ fn connect_tcp_cancellable(
     Err(last_err.unwrap_or_else(|| io::Error::new(ErrorKind::NotConnected, "TCP connect failed")))
 }
 
-/// Streaming [`Read`] adapter backed by a cancellable `softwake-llm-sse` HTTP/1.1
-/// reader thread. Yields `ErrorKind::TimedOut` every [`SSE_CANCEL_POLL_INTERVAL`]
-/// when idle so callers can poll [`CancelToken`] and enforce an overall idle deadline
-/// without `tokio`. Dropping the reader shuts down the underlying TCP socket and joins
-/// the worker thread cleanly so cancelled turns never leak threads.
-pub(crate) struct CancellableSseReader {
+/// Streaming HTTP/1.1 response reader backed by a cancellable worker thread.
+///
+/// Yields `ErrorKind::TimedOut` every [`SSE_CANCEL_POLL_INTERVAL`] via [`Read`]
+/// when idle so SSE line readers can poll [`CancelToken`] without `tokio`, and
+/// exposes [`Self::next_chunk_cancellable`] and [`Self::read_bounded_body_cancellable`]
+/// for binary PCM streaming (TTS) and bounded JSON responses (STT).
+/// Dropping the reader shuts down the underlying TCP socket and joins the worker
+/// thread cleanly so cancelled turns never leak threads.
+pub(crate) struct CancellableHttpStream {
     rx: Option<Receiver<io::Result<Vec<u8>>>>,
     socket: Arc<Mutex<SharedSocket>>,
     aborted: Arc<AtomicBool>,
@@ -1116,7 +1183,99 @@ pub(crate) struct CancellableSseReader {
     poll_interval: Duration,
 }
 
-impl Drop for CancellableSseReader {
+/// Backward-compatible alias for LLM SSE callers.
+pub(crate) type CancellableSseReader = CancellableHttpStream;
+
+impl CancellableHttpStream {
+    /// Receive the next raw body chunk from the streaming response while polling
+    /// [`CancelToken`] and enforcing `idle_timeout`.
+    ///
+    /// Returns `Ok(Some(bytes))` for each non-empty chunk, or `Ok(None)` on clean EOF.
+    pub(crate) fn next_chunk_cancellable(
+        &mut self,
+        cancel: &CancelToken,
+        last_activity: &mut Instant,
+        idle_timeout: Duration,
+        secrets: &[&str],
+        kind: HttpErrorKind,
+    ) -> Result<Option<Vec<u8>>, VoiceError> {
+        cancel.check()?;
+        if self.offset < self.buf.len() {
+            let tail = self.buf.split_off(self.offset);
+            self.buf.clear();
+            self.offset = 0;
+            if !tail.is_empty() {
+                *last_activity = Instant::now();
+                return Ok(Some(tail));
+            }
+        }
+
+        let Some(rx) = &self.rx else {
+            return Ok(None);
+        };
+
+        loop {
+            cancel.check()?;
+            match rx.recv_timeout(self.poll_interval) {
+                Ok(Ok(chunk)) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    *last_activity = Instant::now();
+                    return Ok(Some(chunk));
+                }
+                Ok(Err(err)) => {
+                    cancel.check()?;
+                    let safe_err = redact_secrets(&err.to_string(), secrets);
+                    return Err(
+                        kind.make_error(format!("{} stream read error: {safe_err}", kind.label()))
+                    );
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    cancel.check()?;
+                    if last_activity.elapsed() >= idle_timeout {
+                        return Err(kind.make_error(format!(
+                            "{} stream timed out after {} ms without data",
+                            kind.label(),
+                            idle_timeout.as_millis()
+                        )));
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return Ok(None),
+            }
+        }
+    }
+
+    /// Read the complete response body into a `Vec<u8>`, aborting immediately if
+    /// cancellation triggers, `idle_timeout` elapses, or the body exceeds `max_bytes`.
+    pub(crate) fn read_bounded_body_cancellable(
+        &mut self,
+        max_bytes: usize,
+        cancel: &CancelToken,
+        idle_timeout: Duration,
+        secrets: &[&str],
+        kind: HttpErrorKind,
+    ) -> Result<Vec<u8>, VoiceError> {
+        let mut out = Vec::new();
+        let mut last_activity = Instant::now();
+        while let Some(chunk) =
+            self.next_chunk_cancellable(cancel, &mut last_activity, idle_timeout, secrets, kind)?
+        {
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(kind.make_error(format!(
+                    "{} response body exceeded {} byte limit",
+                    kind.label(),
+                    max_bytes
+                )));
+            }
+            out.extend_from_slice(&chunk);
+        }
+        cancel.check()?;
+        Ok(out)
+    }
+}
+
+impl Drop for CancellableHttpStream {
     fn drop(&mut self) {
         self.aborted.store(true, Ordering::Release);
         let _ = shutdown_socket(&self.socket);
@@ -1129,7 +1288,7 @@ impl Drop for CancellableSseReader {
     }
 }
 
-impl Read for CancellableSseReader {
+impl Read for CancellableHttpStream {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() {
             return Ok(0);
@@ -1164,20 +1323,17 @@ impl Read for CancellableSseReader {
                 Ok(count)
             }
             Ok(Err(err)) => Err(err),
-            Err(RecvTimeoutError::Timeout) => {
-                Err(io::Error::new(ErrorKind::TimedOut, "SSE read poll timeout"))
-            }
+            Err(RecvTimeoutError::Timeout) => Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "HTTP read poll timeout",
+            )),
             Err(RecvTimeoutError::Disconnected) => Ok(0),
         }
     }
 }
 
-/// POST a JSON request to an SSE endpoint with defensive `3xx` rejection (never
-/// following redirects), bounded connect/write/read timeouts, secret redaction,
-/// full slow-TTFT support up to `read_timeout`, and prompt worker termination
-/// (`< 500 ms`) upon [`CancelToken`] cancellation during both header wait and
-/// SSE body streaming.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+/// POST a JSON request to an LLM SSE endpoint using the shared cancellable HTTP/1.1 transport.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn post_sse_cancellable(
     url: &str,
     headers: &[(String, String)],
@@ -1187,26 +1343,57 @@ pub(crate) fn post_sse_cancellable(
     read_timeout: Duration,
     cancel: &CancelToken,
 ) -> Result<CancellableSseReader, VoiceError> {
+    post_stream_cancellable(
+        url,
+        headers,
+        body.as_bytes(),
+        secrets,
+        connect_timeout,
+        read_timeout,
+        cancel,
+        HttpErrorKind::Llm,
+    )
+}
+
+/// POST an arbitrary binary or JSON request body to an HTTP/1.1 endpoint with
+/// defensive `3xx` rejection (never following redirects), non-blocking `socket2`
+/// TCP connect cancellation, `401`/`403` no-body + secret redaction, bounded
+/// connect/write/read timeouts, and prompt worker termination (`< 500 ms`) upon
+/// [`CancelToken`] cancellation during connect, header wait, or body streaming.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn post_stream_cancellable(
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    secrets: &[&str],
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    cancel: &CancelToken,
+    kind: HttpErrorKind,
+) -> Result<CancellableHttpStream, VoiceError> {
+    let label = kind.label();
     cancel.check()?;
-    check_https_feature(url)?;
+    check_https_feature_for(url, kind)?;
 
     let parsed = Url::parse(url).map_err(|err| {
         let safe_url = redact_secrets(url, secrets);
         let safe_err = redact_secrets(&err.to_string(), secrets);
-        VoiceError::Llm(format!("invalid LLM endpoint URL {safe_url}: {safe_err}"))
+        kind.make_error(format!(
+            "invalid {label} endpoint URL {safe_url}: {safe_err}"
+        ))
     })?;
 
     let is_https = match parsed.scheme() {
         "http" => false,
         "https" => true,
         other => {
-            return Err(VoiceError::Llm(format!(
-                "unsupported LLM endpoint URL scheme `{other}` (expected http or https)"
+            return Err(kind.make_error(format!(
+                "unsupported {label} endpoint URL scheme `{other}` (expected http or https)"
             )));
         }
     };
 
-    let request_bytes = build_http_request_bytes(&parsed, headers, body)?;
+    let request_bytes = build_http_request_bytes(&parsed, headers, body, kind)?;
     let owned_url = url.to_owned();
     let owned_secrets: Vec<String> = secrets.iter().map(|s| (*s).to_owned()).collect();
     let cancel_worker = cancel.clone();
@@ -1224,7 +1411,7 @@ pub(crate) fn post_sse_cancellable(
     let test_exit_tx = take_test_worker_exit_hook();
 
     let worker_handle = thread::Builder::new()
-        .name("softwake-llm-sse".to_owned())
+        .name(kind.thread_name().to_owned())
         .spawn(move || {
             let _exit_guard = WorkerExitGuard {
                 done: worker_done_bg,
@@ -1236,7 +1423,9 @@ pub(crate) fn post_sse_cancellable(
             let map_transport_err = |err: &io::Error| -> VoiceError {
                 let safe_url = redact_secrets(&owned_url, &secret_refs);
                 let safe_err = redact_secrets(&err.to_string(), &secret_refs);
-                VoiceError::Llm(format!("failed to reach LLM endpoint {safe_url}: {safe_err}"))
+                kind.make_error(format!(
+                    "failed to reach {label} endpoint {safe_url}: {safe_err}"
+                ))
             };
 
             let tcp = match connect_tcp_cancellable(
@@ -1261,8 +1450,8 @@ pub(crate) fn post_sse_cancellable(
             let Ok(cloned_tcp) = tcp.try_clone() else {
                 if !is_aborted(&cancel_worker, &aborted_worker) {
                     let safe_url = redact_secrets(&owned_url, &secret_refs);
-                    let _ = header_tx.send(Err(VoiceError::Llm(format!(
-                        "failed to clone socket handle for LLM endpoint {safe_url}"
+                    let _ = header_tx.send(Err(kind.make_error(format!(
+                        "failed to clone socket handle for {label} endpoint {safe_url}"
                     ))));
                 }
                 return;
@@ -1288,7 +1477,7 @@ pub(crate) fn post_sse_cancellable(
                         Err(err) => {
                             if !is_aborted(&cancel_worker, &aborted_worker) {
                                 let safe_url = redact_secrets(&owned_url, &secret_refs);
-                                let _ = header_tx.send(Err(VoiceError::Llm(format!(
+                                let _ = header_tx.send(Err(kind.make_error(format!(
                                     "invalid TLS server name for {safe_url}: {err}"
                                 ))));
                             }
@@ -1303,7 +1492,7 @@ pub(crate) fn post_sse_cancellable(
                         Err(err) => {
                             if !is_aborted(&cancel_worker, &aborted_worker) {
                                 let safe_url = redact_secrets(&owned_url, &secret_refs);
-                                let _ = header_tx.send(Err(VoiceError::Llm(format!(
+                                let _ = header_tx.send(Err(kind.make_error(format!(
                                     "failed to initialize TLS for {safe_url}: {err}"
                                 ))));
                             }
@@ -1318,8 +1507,8 @@ pub(crate) fn post_sse_cancellable(
                         }
                         if Instant::now() >= handshake_deadline {
                             let safe_url = redact_secrets(&owned_url, &secret_refs);
-                            let _ = header_tx.send(Err(VoiceError::Llm(format!(
-                                "TLS handshake timed out for LLM endpoint {safe_url}"
+                            let _ = header_tx.send(Err(kind.make_error(format!(
+                                "TLS handshake timed out for {label} endpoint {safe_url}"
                             ))));
                             return;
                         }
@@ -1339,10 +1528,9 @@ pub(crate) fn post_sse_cancellable(
                 #[cfg(not(feature = "https"))]
                 {
                     let _ = tcp;
-                    let _ = header_tx.send(Err(VoiceError::Llm(
-                        "HTTPS LLM endpoints require TLS support; rebuild with `--features https` (or `xai-s2s`/`local-full`)"
-                            .to_owned(),
-                    )));
+                    let _ = header_tx.send(Err(kind.make_error(format!(
+                        "HTTPS {label} endpoints require TLS support; rebuild with `--features https` (or `xai-s2s`/`local-full`)"
+                    ))));
                     return;
                 }
             } else {
@@ -1375,8 +1563,8 @@ pub(crate) fn post_sse_cancellable(
                     if !is_aborted(&cancel_worker, &aborted_worker) {
                         let mapped = if err.kind() == ErrorKind::TimedOut {
                             let safe_url = redact_secrets(&owned_url, &secret_refs);
-                            VoiceError::Llm(format!(
-                                "LLM endpoint {safe_url} timed out waiting for response headers"
+                            kind.make_error(format!(
+                                "{label} endpoint {safe_url} timed out waiting for response headers"
                             ))
                         } else {
                             map_transport_err(&err)
@@ -1388,26 +1576,32 @@ pub(crate) fn post_sse_cancellable(
             };
 
             if (300..400).contains(&parsed_headers.status) {
-                let _ = header_tx.send(Err(redirect_rejected_error(parsed_headers.status)));
+                let _ = header_tx.send(Err(redirect_rejected_error(parsed_headers.status, kind)));
                 return;
             }
 
             let mut body_reader = PrefixedTransport::new(leftover, &mut transport);
 
             if !(200..300).contains(&parsed_headers.status) {
-                let snippet = read_error_body_snippet(
-                    &mut body_reader,
-                    parsed_headers.framing,
-                    &cancel_worker,
-                    &aborted_worker,
-                    read_timeout,
-                );
+                let snippet =
+                    if kind != HttpErrorKind::Llm && matches!(parsed_headers.status, 401 | 403) {
+                        String::new()
+                    } else {
+                        read_error_body_snippet(
+                            &mut body_reader,
+                            parsed_headers.framing,
+                            &cancel_worker,
+                            &aborted_worker,
+                            read_timeout,
+                        )
+                    };
                 if !is_aborted(&cancel_worker, &aborted_worker) {
                     let _ = header_tx.send(Err(sanitize_http_error(
                         &owned_url,
                         parsed_headers.status,
                         &snippet,
                         &secret_refs,
+                        kind,
                     )));
                 }
                 return;
@@ -1426,7 +1620,9 @@ pub(crate) fn post_sse_cancellable(
                 read_timeout,
             );
         })
-        .map_err(|err| VoiceError::Llm(format!("failed to spawn LLM SSE reader thread: {err}")))?;
+        .map_err(|err| {
+            kind.make_error(format!("failed to spawn {label} HTTP reader thread: {err}"))
+        })?;
 
     let cleanup_worker = |worker: JoinHandle<()>, force_join: bool| {
         aborted.store(true, Ordering::Release);
@@ -1446,7 +1642,7 @@ pub(crate) fn post_sse_cancellable(
         }
         match header_rx.recv_timeout(SSE_CANCEL_POLL_INTERVAL) {
             Ok(Ok(())) => {
-                return Ok(CancellableSseReader {
+                return Ok(CancellableHttpStream {
                     rx: Some(body_rx),
                     socket: socket_slot,
                     aborted,
@@ -1474,8 +1670,8 @@ pub(crate) fn post_sse_cancellable(
                     drop(body_rx);
                     cleanup_worker(worker_handle, false);
                     let safe_url = redact_secrets(url, secrets);
-                    return Err(VoiceError::Llm(format!(
-                        "LLM endpoint {safe_url} timed out waiting for response headers"
+                    return Err(kind.make_error(format!(
+                        "{label} endpoint {safe_url} timed out waiting for response headers"
                     )));
                 }
             }
@@ -1484,9 +1680,9 @@ pub(crate) fn post_sse_cancellable(
                 drop(body_rx);
                 cleanup_worker(worker_handle, true);
                 cancel.check()?;
-                return Err(VoiceError::Llm(
-                    "LLM SSE request worker exited before delivering headers".to_owned(),
-                ));
+                return Err(kind.make_error(format!(
+                    "{label} HTTP request worker exited before delivering headers"
+                )));
             }
         }
     }
@@ -1543,25 +1739,16 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
 
     use super::{
-        ConnectPoll, TEST_WORKER_EXIT_HOOK, collect_secrets, connect_tcp_cancellable,
-        debug_redacted_headers, is_sensitive_header_name, poll_connect_until_ready,
+        ConnectPoll, collect_secrets, connect_tcp_cancellable, debug_redacted_headers,
+        install_worker_exit_hook, is_sensitive_header_name, poll_connect_until_ready,
         read_line_cancellable, redact_secrets,
     };
     use crate::llm::{ChatMessage, LlmBackend, OpenAiCompatLlmClient, OpenAiCompatLlmConfig};
     use crate::traits::{CancelToken, VoiceError};
-
-    fn install_worker_exit_hook() -> mpsc::Receiver<()> {
-        let (tx, rx) = mpsc::channel();
-        TEST_WORKER_EXIT_HOOK.with(|cell| {
-            *cell.borrow_mut() = Some(tx);
-        });
-        rx
-    }
 
     fn read_http_request(stream: &mut std::net::TcpStream) {
         let mut raw = Vec::new();
@@ -1684,6 +1871,7 @@ mod tests {
     fn redaction_scrubs_secrets_and_sensitive_headers() {
         assert!(is_sensitive_header_name("Authorization"));
         assert!(is_sensitive_header_name("x-api-key"));
+        assert!(is_sensitive_header_name("xi-api-key"));
         assert!(is_sensitive_header_name("X-Goog-Api-Key"));
         assert!(!is_sensitive_header_name("HTTP-Referer"));
         assert!(!is_sensitive_header_name("X-Title"));
