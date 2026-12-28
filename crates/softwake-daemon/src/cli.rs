@@ -1355,7 +1355,7 @@ where
             }
             let Some(provider) = provider else {
                 return Err(
-                    "keys set requires a provider (openai|anthropic|gemini|openrouter|xai|deepgram|elevenlabs)"
+                    "keys set requires a provider (openai|anthropic|gemini|openrouter|xai|groq|deepgram|elevenlabs)"
                         .to_owned(),
                 );
             };
@@ -1388,7 +1388,7 @@ where
             }
             let Some(provider) = provider else {
                 return Err(
-                    "keys remove requires a provider (openai|anthropic|gemini|openrouter|xai|deepgram|elevenlabs)"
+                    "keys remove requires a provider (openai|anthropic|gemini|openrouter|xai|groq|deepgram|elevenlabs)"
                         .to_owned(),
                 );
             };
@@ -2203,7 +2203,7 @@ mod tests {
         assert!(!out_str.contains(secret), "stdout leaked secret: {out_str}");
         assert!(!err_str.contains(secret), "stderr leaked secret: {err_str}");
 
-        // Status lists all 7 providers and zero secret bytes.
+        // Status lists all 8 providers (including groq) and zero secret bytes.
         let mut out = Vec::new();
         let mut err = Vec::new();
         let mut empty_in = Cursor::new(Vec::<u8>::new());
@@ -2224,6 +2224,10 @@ mod tests {
         );
         assert!(
             status_str.contains("openai     : configured (env)"),
+            "{status_str}"
+        );
+        assert!(
+            status_str.contains("groq       : not configured"),
             "{status_str}"
         );
         assert!(

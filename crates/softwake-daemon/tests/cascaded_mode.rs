@@ -38,7 +38,10 @@ use softwake_voice::{
     VadSilenceTurnDetector, VoiceError, XAI_S2S_DEFAULT_SPEED, XAI_S2S_DEFAULT_VOICE,
     XAI_S2S_MODEL_DEFAULT,
 };
-use softwake_wake::{DefaultPhrases, NullDetector, SleepGate, VadDecision, VadEngine};
+use softwake_wake::{
+    DefaultPhrases, NullDetector, PhraseDetection, PhraseHit, PhraseKind, SleepGate, VadDecision,
+    VadEngine, WakeDetector,
+};
 
 struct TempWorkspace {
     root: PathBuf,
@@ -545,7 +548,7 @@ fn live_hot_swap_cascaded_keys_actionable_errors_and_zero_llama_spawn() {
         .expect("set el");
 
     let statuses = ctl.get_provider_key_statuses().expect("get statuses");
-    assert_eq!(statuses.len(), 7);
+    assert_eq!(statuses.len(), 8);
     assert!(
         statuses
             .iter()
@@ -1636,6 +1639,313 @@ fn sticky_turn_taint_persists_across_speaking_barge_in_and_clears_on_sleep() {
     assert!(
         !tools_rt.session_taint().is_tainted(),
         "TurnTaint must clear on Hibernate"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = connect_stream(&ws.socket);
+    let _ = server.join();
+    daemon.shutdown();
+}
+
+/// Scriptable local KWS detector for verifying strictly local wake & sleep phrase detection.
+struct ScriptedWakeDetector {
+    pending: Arc<Mutex<VecDeque<PhraseDetection>>>,
+}
+
+impl WakeDetector for ScriptedWakeDetector {
+    fn push_samples(&mut self, samples: &[i16]) -> PhraseHit {
+        self.push_samples_detected(samples)
+            .map_or(PhraseHit::None, |d| d.kind.to_hit())
+    }
+
+    fn push_samples_detected(&mut self, _samples: &[i16]) -> Option<PhraseDetection> {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+    }
+
+    fn reset_stream(&mut self) {}
+}
+
+/// Counting mock HTTP server for xAI `POST /v1/stt` verifying zero Sleep/Hibernate/wake/sleep requests.
+struct MockXaiSttServer {
+    base_url: String,
+    request_count: Arc<AtomicUsize>,
+    request_paths: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockXaiSttServer {
+    fn spawn(transcript: &'static str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock xai stt");
+        let addr = listener.local_addr().expect("local addr");
+        listener
+            .set_nonblocking(true)
+            .expect("set nonblocking mock xai stt");
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let request_paths = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let rc = Arc::clone(&request_count);
+        let rp = Arc::clone(&request_paths);
+        let st = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            while !st.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                        let mut first_line = String::new();
+                        let _ = reader.read_line(&mut first_line);
+                        let mut content_len = 0usize;
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                break;
+                            }
+                            if line == "\r\n" || line == "\n" {
+                                break;
+                            }
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        let mut body = vec![0u8; content_len];
+                        let _ = reader.read_exact(&mut body);
+                        rc.fetch_add(1, Ordering::AcqRel);
+                        rp.lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push(first_line.trim().to_owned());
+
+                        let payload = json!({ "text": transcript }).to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            base_url: format!("http://{addr}/v1"),
+            request_count,
+            request_paths,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for MockXaiSttServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cloud_stt_never_called_in_sleep_hibernate_or_during_local_wake_and_sleep_phrase_detection() {
+    let ws = TempWorkspace::new("local-only-wake-sleep");
+    let stt_server = MockXaiSttServer::spawn("hello cloud stt");
+    let llm_server = MockSseServer::spawn("Cloud reply complete.");
+    let key_store = ws.key_store();
+    softwake_voice::set_key(
+        &key_store.keys_path,
+        softwake_voice::ProviderKeyId::Xai,
+        "xai-test-key",
+    )
+    .expect("set xai key");
+
+    let cascaded = PersistedCascadedConfig {
+        stt_provider: "xai".to_owned(),
+        stt_model: Some("grok-voice-transcribe-2.0".to_owned()),
+        stt_base_url: Some(stt_server.base_url.clone()),
+        stt_language: Some("en".to_owned()),
+        llm_provider: "custom-openai".to_owned(),
+        llm_model: Some("test-model".to_owned()),
+        llm_base_url: Some(llm_server.base_url.clone()),
+        tts_provider: "local-kokoro".to_owned(),
+        ..PersistedCascadedConfig::default()
+    };
+
+    let engine = SwappableConversationEngine::new(
+        VoiceBackend::Cascaded,
+        &cascaded,
+        LazySharedStt::from_ready(BoxStt(Box::new(MockStt::with_fixed("unused local stt")))),
+        LazySharedTts::from_ready(BoxTts(Box::new(MockTts::new(1, 160)))),
+        Box::new(|_, _| panic!("local_llm_factory must never be called for custom-openai")),
+        key_store.clone(),
+    );
+
+    let (duplex, playback_ctrl, feeder) = BridgedMockDuplex::new();
+    let pending_hits = Arc::new(Mutex::new(VecDeque::new()));
+    let sleep_gate = SleepGate::new(
+        ThresholdVad,
+        ScriptedWakeDetector {
+            pending: Arc::clone(&pending_hits),
+        },
+    );
+    let turn_detector = VadSilenceTurnDetector::new(VadSilenceConfig {
+        silence_threshold_ms: 80,
+        min_utterance_ms: 40,
+        ..VadSilenceConfig::default()
+    });
+    let sup_cfg = SupervisorConfig {
+        soul_dir: SoulDir::new(ws.soul.clone()),
+        data_dir: ws.data.clone(),
+        llm_endpoint: "http://127.0.0.1:8080".to_owned(),
+        cooldowns: CooldownConfig {
+            post_wake: Duration::ZERO,
+            post_sleep: Duration::ZERO,
+        },
+        backend: VoiceBackend::Cascaded,
+        xai_voice: XAI_S2S_DEFAULT_VOICE.to_owned(),
+        xai_speed: XAI_S2S_DEFAULT_SPEED,
+        xai_model: XAI_S2S_MODEL_DEFAULT.to_owned(),
+        barge_in: BargeInConfig::for_unit_tests(),
+        phrases: DefaultPhrases::default(),
+        tools: PersistedToolsConfig::default(),
+        cascaded,
+        key_store,
+        config_path: None,
+    };
+
+    let daemon = ActorDaemon::spawn_with_s2s(
+        sup_cfg,
+        duplex,
+        playback_ctrl,
+        sleep_gate,
+        turn_detector,
+        engine,
+        Arc::new(DummyS2sProvider),
+    );
+
+    let listener = Listener::bind(&ws.socket).expect("bind socket");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let handle = daemon.handle();
+    let server = thread::spawn(move || serve_with_handle(&listener, &handle, &stop_bg));
+
+    let mut sub = Client::connect(&ws.socket).expect("sub");
+    sub.subscribe_events().expect("subscribe");
+    let mut ctl = Client::connect(&ws.socket).expect("ctl");
+
+    // 1. Boot in Sleep -> inject non-wake speech frames -> 0 cloud STT requests!
+    feeder.push_frames(40, 0.3);
+    feeder.push_frames(15, 0.0);
+    thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        stt_server.request_count.load(Ordering::Acquire),
+        0,
+        "non-wake speech in Sleep must trigger 0 cloud STT requests"
+    );
+
+    // Trigger local wake phrase (`hey softwake`) via SleepGate -> transitions to Awake with 0 cloud STT requests!
+    pending_hits
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push_back(PhraseDetection {
+            kind: PhraseKind::Wake,
+            phrase: "hey softwake".to_owned(),
+            score: 1.0,
+        });
+    feeder.push_frames(10, 0.3);
+    wait_for_event(&mut sub, Duration::from_secs(3), |e| {
+        matches!(
+            e,
+            DaemonEvent::StateChanged {
+                state: softwake_ipc::VoiceState::Awake,
+                ..
+            }
+        )
+    });
+    assert_eq!(
+        stt_server.request_count.load(Ordering::Acquire),
+        0,
+        "local wake phrase detection must trigger 0 cloud STT requests"
+    );
+
+    // 2. While Awake -> inject user utterance (25 speech frames + 20 silence frames) -> cloud STT IS called once!
+    feeder.push_frames(25, 0.3);
+    feeder.push_frames(20, 0.0);
+    let completed = wait_for_event(&mut sub, Duration::from_secs(5), |e| {
+        matches!(e, DaemonEvent::TurnCompleted { .. })
+    });
+    assert!(matches!(
+        completed,
+        DaemonEvent::TurnCompleted { reply } if reply.contains("Cloud reply complete.")
+    ));
+    assert_eq!(
+        stt_server.request_count.load(Ordering::Acquire),
+        1,
+        "awake speech utterance must call cloud STT exactly once"
+    );
+    let paths = stt_server
+        .request_paths
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert!(
+        paths.iter().any(|p| p.starts_with("POST /v1/stt ")),
+        "xAI STT must hit POST /v1/stt, got: {paths:?}"
+    );
+
+    // 3. Trigger local sleep phrase (`softwake sleep`) -> transitions back to Sleep with 0 extra cloud STT calls!
+    pending_hits
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push_back(PhraseDetection {
+            kind: PhraseKind::Sleep,
+            phrase: "softwake sleep".to_owned(),
+            score: 1.0,
+        });
+    feeder.push_frames(10, 0.3);
+    wait_for_event(&mut sub, Duration::from_secs(3), |e| {
+        matches!(
+            e,
+            DaemonEvent::StateChanged {
+                state: softwake_ipc::VoiceState::Sleep,
+                ..
+            }
+        )
+    });
+
+    // Inject 45 speech frames in Sleep -> 0 additional cloud STT calls!
+    feeder.push_frames(45, 0.3);
+    feeder.push_frames(15, 0.0);
+    thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        stt_server.request_count.load(Ordering::Acquire),
+        1,
+        "sleep phrase detection and Sleep speech must trigger 0 additional cloud STT calls"
+    );
+
+    // Transition to Hibernate and inject 45 speech frames -> 0 additional cloud STT calls!
+    ctl.call(Command::Hibernate).expect("hibernate");
+    feeder.push_frames(45, 0.3);
+    thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        stt_server.request_count.load(Ordering::Acquire),
+        1,
+        "Hibernate speech must trigger 0 additional cloud STT calls"
     );
 
     stop.store(true, Ordering::SeqCst);

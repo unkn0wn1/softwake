@@ -1,11 +1,15 @@
 //! Pluggable cloud speech-to-text clients implementing [`SttEngine`]:
 //! - [`OpenAiCompatStt`]: `POST <base>/audio/transcriptions` (`multipart/form-data`
-//!   WAV upload supporting `OpenAI` `gpt-4o-mini-transcribe`/`whisper-1`, Groq Whisper,
-//!   xAI STT, and custom OpenAI-compatible STT endpoints).
+//!   WAV upload supporting `OpenAI` `gpt-4o-mini-transcribe`, Groq `whisper-large-v3-turbo`,
+//!   and custom OpenAI-compatible STT endpoints).
+//! - [`XaiStt`]: `POST https://api.x.ai/v1/stt` (`multipart/form-data` with text fields
+//!   emitted strictly before `file`, default `grok-voice-transcribe-2.0`).
+//! - [`GeminiStt`]: `POST <base>/v1beta/models/<model>:generateContent` authenticated
+//!   strictly via `x-goog-api-key` header (inline base64 WAV + `thought` filtering).
 //! - [`DeepgramStt`]: `POST <base>/v1/listen` (raw WAV upload with `Authorization: Token`,
 //!   strictly validated/percent-encoded query parameters, and zero multipart overhead).
 //!
-//! Both clients reuse the hardened cancellable HTTP/1.1 transport in `llm_http`
+//! All clients reuse the hardened cancellable HTTP/1.1 transport in `llm_http`
 //! (non-blocking `socket2` TCP connect cancel, `rustls`/`webpki-roots` TLS,
 //! `.redirects(0)` / `3xx` rejection, `401`/`403` no-body + secret redaction,
 //! bounded response bodies, and `< 500 ms` cancel worker teardown).
@@ -14,7 +18,9 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use serde_json::Value;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use serde_json::{Value, json};
 
 use crate::llm::BearerResolver;
 use crate::llm_http::{
@@ -24,6 +30,8 @@ use crate::llm_http::{
 use crate::pcm_wav::wav_from_pcm16;
 use crate::stt::SttEngine;
 use crate::traits::{CancelToken, VoiceError};
+use crate::vision::{GEMINI_API_BASE, validate_gemini_model_id};
+use crate::xai_oauth::XAI_API_BASE;
 use crate::xai_s2s::f32_to_pcm16_samples;
 
 /// Default `OpenAI` Audio API base URL.
@@ -31,6 +39,18 @@ pub const OPENAI_STT_API_BASE: &str = "https://api.openai.com/v1";
 
 /// Default `OpenAI` transcription model identifier.
 pub const DEFAULT_OPENAI_STT_MODEL: &str = "gpt-4o-mini-transcribe";
+
+/// Default Groq OpenAI-compatible Audio API base URL.
+pub const GROQ_STT_API_BASE: &str = "https://api.groq.com/openai/v1";
+
+/// Default Groq Whisper transcription model identifier.
+pub const DEFAULT_GROQ_STT_MODEL: &str = "whisper-large-v3-turbo";
+
+/// Default xAI speech-to-text model identifier (`POST https://api.x.ai/v1/stt`).
+pub const DEFAULT_XAI_STT_MODEL: &str = "grok-voice-transcribe-2.0";
+
+/// Default Google Gemini speech-to-text model identifier.
+pub const DEFAULT_GEMINI_STT_MODEL: &str = "gemini-4-neon";
 
 /// Default Deepgram API base URL.
 pub const DEEPGRAM_API_BASE: &str = "https://api.deepgram.com";
@@ -266,16 +286,8 @@ pub fn build_multipart_transcription_body(
 
     let mut body = Vec::with_capacity(wav_bytes.len().saturating_add(512));
 
-    // Part 1: audio.wav binary payload
-    body.extend_from_slice(b"--");
-    body.extend_from_slice(boundary.as_bytes());
-    body.extend_from_slice(
-        b"\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
-    );
-    body.extend_from_slice(wav_bytes);
-    body.extend_from_slice(b"\r\n");
-
-    // Helper for text form fields
+    // Emit text form fields BEFORE the binary `file` part for universal
+    // compatibility with OpenAI, Groq, and streaming multipart parsers.
     let push_text_field = |buf: &mut Vec<u8>, name: &str, value: &str| {
         buf.extend_from_slice(b"--");
         buf.extend_from_slice(boundary.as_bytes());
@@ -294,6 +306,15 @@ pub fn build_multipart_transcription_body(
     if let Some(hint) = clean_prompt {
         push_text_field(&mut body, "prompt", hint);
     }
+
+    // Final part: audio.wav binary payload
+    body.extend_from_slice(b"--");
+    body.extend_from_slice(boundary.as_bytes());
+    body.extend_from_slice(
+        b"\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
+    );
+    body.extend_from_slice(wav_bytes);
+    body.extend_from_slice(b"\r\n");
 
     body.extend_from_slice(b"--");
     body.extend_from_slice(boundary.as_bytes());
@@ -743,6 +764,587 @@ impl SttEngine for DeepgramStt {
     }
 }
 
+/// Normalize a base URL or full endpoint into `<base>/v1/stt` for xAI speech-to-text.
+///
+/// Accepts:
+/// - `https://api.x.ai` -> `https://api.x.ai/v1/stt`
+/// - `https://api.x.ai/v1` -> `https://api.x.ai/v1/stt`
+/// - `https://api.x.ai/v1/stt` -> unchanged
+/// - `http://127.0.0.1:8080` -> `http://127.0.0.1:8080/v1/stt`
+#[must_use]
+pub fn normalize_xai_stt_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.ends_with("/v1/stt") {
+        trimmed.to_owned()
+    } else if trimmed.ends_with("/v1") {
+        format!("{trimmed}/stt")
+    } else {
+        format!("{trimmed}/v1/stt")
+    }
+}
+
+/// Build the `multipart/form-data` body for xAI `POST /v1/stt`, returning
+/// `(boundary, body_bytes)`.
+///
+/// Per official `docs.x.ai` requirements, emits text fields strictly **before** `file`:
+/// 1. `model` (e.g. `grok-voice-transcribe-2.0`)
+/// 2. `language` (optional, if non-empty)
+/// 3. `format` = `"true"` (emitted ONLY when `language` is set)
+/// 4. `file` (`filename="audio.wav"`, `Content-Type: audio/wav`)
+///
+/// # Errors
+///
+/// Returns [`VoiceError::InvalidInput`] if `model` is empty or any text field
+/// contains CR, LF, or control characters.
+pub fn build_xai_multipart_stt_body(
+    wav_bytes: &[u8],
+    model: &str,
+    language: Option<&str>,
+) -> Result<(String, Vec<u8>), VoiceError> {
+    validate_openai_stt_field("model", model)?;
+    let clean_model = model.trim();
+    if clean_model.is_empty() {
+        return Err(VoiceError::InvalidInput(
+            "xAI STT model cannot be empty".to_owned(),
+        ));
+    }
+
+    if let Some(raw_lang) = language {
+        validate_openai_stt_field("language", raw_lang)?;
+    }
+
+    let clean_lang = language.map(str::trim).filter(|v| !v.is_empty());
+    let boundary = pick_collision_safe_boundary(wav_bytes, clean_model, clean_lang, None);
+
+    let mut body = Vec::with_capacity(wav_bytes.len().saturating_add(512));
+
+    let push_text_field = |buf: &mut Vec<u8>, name: &str, value: &str| {
+        buf.extend_from_slice(b"--");
+        buf.extend_from_slice(boundary.as_bytes());
+        buf.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+        buf.extend_from_slice(name.as_bytes());
+        buf.extend_from_slice(b"\"\r\n\r\n");
+        buf.extend_from_slice(value.as_bytes());
+        buf.extend_from_slice(b"\r\n");
+    };
+
+    push_text_field(&mut body, "model", clean_model);
+    if let Some(lang) = clean_lang {
+        push_text_field(&mut body, "language", lang);
+        push_text_field(&mut body, "format", "true");
+    }
+
+    body.extend_from_slice(b"--");
+    body.extend_from_slice(boundary.as_bytes());
+    body.extend_from_slice(
+        b"\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
+    );
+    body.extend_from_slice(wav_bytes);
+    body.extend_from_slice(b"\r\n");
+
+    body.extend_from_slice(b"--");
+    body.extend_from_slice(boundary.as_bytes());
+    body.extend_from_slice(b"--\r\n");
+
+    Ok((boundary, body))
+}
+
+/// Configuration for [`XaiStt`] targeting `POST https://api.x.ai/v1/stt`.
+#[derive(Clone)]
+pub struct XaiSttConfig {
+    /// Full xAI STT endpoint URL (default: `"https://api.x.ai/v1/stt"`).
+    pub endpoint: String,
+    /// xAI transcription model identifier (default: `"grok-voice-transcribe-2.0"`).
+    pub model: String,
+    /// Optional ISO-639-1 language code (e.g. `"en"`); also enables `format=true` when set.
+    pub language: Option<String>,
+    /// Optional static bearer token (redacted in `Debug` output and errors).
+    pub api_key: Option<String>,
+    /// Optional dynamic per-request credential resolver (takes precedence over `api_key`).
+    pub bearer_resolver: Option<BearerResolver>,
+    /// Extra HTTP headers attached to every request (sensitive headers redacted in `Debug`).
+    pub extra_headers: Vec<(String, String)>,
+    /// TCP connect timeout (default: `10 s`).
+    pub connect_timeout: Duration,
+    /// Overall response header/body idle read timeout (default: `60 s`).
+    pub read_timeout: Duration,
+    /// Maximum response JSON size in bytes (default: `4 MiB`).
+    pub max_response_bytes: usize,
+}
+
+impl Default for XaiSttConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: normalize_xai_stt_url(XAI_API_BASE),
+            model: DEFAULT_XAI_STT_MODEL.to_owned(),
+            language: None,
+            api_key: None,
+            bearer_resolver: None,
+            extra_headers: Vec::new(),
+            connect_timeout: Duration::from_secs(10),
+            read_timeout: Duration::from_secs(60),
+            max_response_bytes: MAX_STT_RESPONSE_BYTES,
+        }
+    }
+}
+
+impl fmt::Debug for XaiSttConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("XaiSttConfig")
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("language", &self.language)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field(
+                "bearer_resolver",
+                &self.bearer_resolver.as_ref().map(|_| "<resolver>"),
+            )
+            .field(
+                "extra_headers",
+                &debug_redacted_headers(&self.extra_headers),
+            )
+            .field("connect_timeout", &self.connect_timeout)
+            .field("read_timeout", &self.read_timeout)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .finish()
+    }
+}
+
+impl XaiSttConfig {
+    /// Construct an xAI STT config pointing at `endpoint` (base URL or `/v1/stt` URL).
+    #[must_use]
+    pub fn for_endpoint(endpoint: impl AsRef<str>) -> Self {
+        Self {
+            endpoint: normalize_xai_stt_url(endpoint.as_ref()),
+            ..Self::default()
+        }
+    }
+
+    /// Override the xAI STT model identifier.
+    #[must_use]
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = model.into();
+        self
+    }
+
+    /// Attach an optional language hint (also emits `format=true` per xAI STT docs).
+    #[must_use]
+    pub fn with_language(mut self, language: impl Into<String>) -> Self {
+        self.language = Some(language.into());
+        self
+    }
+
+    /// Attach a static bearer API key.
+    #[must_use]
+    pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
+        self.api_key = Some(api_key.into());
+        self
+    }
+
+    /// Attach a dynamic per-request [`BearerResolver`].
+    #[must_use]
+    pub fn with_bearer_resolver(mut self, resolver: BearerResolver) -> Self {
+        self.bearer_resolver = Some(resolver);
+        self
+    }
+
+    /// Append an extra HTTP header.
+    #[must_use]
+    pub fn with_extra_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.push((name.into(), value.into()));
+        self
+    }
+}
+
+/// Cloud STT client targeting xAI's native `POST https://api.x.ai/v1/stt` endpoint.
+#[derive(Debug, Clone)]
+pub struct XaiStt {
+    config: XaiSttConfig,
+}
+
+impl XaiStt {
+    /// Construct a new [`XaiStt`] client from `config`.
+    #[must_use]
+    pub const fn new(config: XaiSttConfig) -> Self {
+        Self { config }
+    }
+
+    /// Active client configuration.
+    #[must_use]
+    pub const fn config(&self) -> &XaiSttConfig {
+        &self.config
+    }
+}
+
+impl SttEngine for XaiStt {
+    fn transcribe(
+        &mut self,
+        pcm_16khz: &[f32],
+        cancel: &CancelToken,
+    ) -> Result<String, VoiceError> {
+        cancel.check()?;
+        if pcm_16khz.is_empty() {
+            return Ok(String::new());
+        }
+
+        validate_openai_stt_field("model", &self.config.model)?;
+        let model = self.config.model.trim();
+        if model.is_empty() {
+            return Err(VoiceError::InvalidInput(
+                "xAI STT model cannot be empty".to_owned(),
+            ));
+        }
+        if let Some(lang) = self.config.language.as_deref() {
+            validate_openai_stt_field("language", lang)?;
+        }
+
+        let pcm16 = f32_to_pcm16_samples(pcm_16khz);
+        let wav_bytes = wav_from_pcm16(&pcm16);
+        cancel.check()?;
+
+        let resolved_key = resolve_credential(
+            self.config.bearer_resolver.as_ref(),
+            self.config.api_key.as_deref(),
+        )?;
+        let secrets = collect_secrets(
+            resolved_key.as_deref(),
+            self.config.api_key.as_deref(),
+            &self.config.extra_headers,
+        );
+
+        let (boundary, body) =
+            build_xai_multipart_stt_body(&wav_bytes, model, self.config.language.as_deref())?;
+
+        let mut headers = Vec::with_capacity(3 + self.config.extra_headers.len());
+        headers.push((
+            "Content-Type".to_owned(),
+            format!("multipart/form-data; boundary={boundary}"),
+        ));
+        headers.push(("Accept".to_owned(), "application/json".to_owned()));
+        if let Some(token) = resolved_key.as_deref() {
+            headers.push(("Authorization".to_owned(), format!("Bearer {token}")));
+        }
+        headers.extend(self.config.extra_headers.iter().cloned());
+
+        cancel.check()?;
+        let mut stream = post_stream_cancellable(
+            &self.config.endpoint,
+            &headers,
+            &body,
+            &secrets,
+            self.config.connect_timeout,
+            self.config.read_timeout,
+            cancel,
+            HttpErrorKind::Stt,
+        )?;
+
+        let raw_body = stream.read_bounded_body_cancellable(
+            self.config.max_response_bytes.max(1),
+            cancel,
+            self.config.read_timeout,
+            &secrets,
+            HttpErrorKind::Stt,
+        )?;
+        parse_openai_stt_response(&raw_body).map_err(|err| match err {
+            VoiceError::Stt(msg) => VoiceError::Stt(redact_secrets(
+                &msg.replace("OpenAI STT", "xAI STT"),
+                &secrets,
+            )),
+            other => other,
+        })
+    }
+}
+
+/// Build the validated Google Gemini `:generateContent` STT URL.
+///
+/// Never places credentials in the query string.
+///
+/// # Errors
+///
+/// Returns [`VoiceError::InvalidInput`] if `api_base` is empty or `model` fails
+/// [`validate_gemini_model_id`].
+pub fn build_gemini_stt_url(api_base: &str, model: &str) -> Result<String, VoiceError> {
+    validate_gemini_model_id(model).map_err(VoiceError::InvalidInput)?;
+    let base = api_base.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err(VoiceError::InvalidInput(
+            "Gemini api_base cannot be empty".to_owned(),
+        ));
+    }
+    let base = base.strip_suffix("/v1beta").unwrap_or(base);
+    Ok(format!("{base}/v1beta/models/{model}:generateContent"))
+}
+
+/// Build the JSON request payload for Google Gemini multimodal audio transcription.
+#[must_use]
+pub fn build_gemini_stt_request_json(wav_bytes: &[u8], language: Option<&str>) -> Value {
+    let mut instruction = String::from(
+        "Transcribe the spoken audio accurately. Return only the verbatim transcript text with no extra commentary.",
+    );
+    if let Some(lang) = language.map(str::trim).filter(|v| !v.is_empty()) {
+        let _ = write!(instruction, " Spoken language hint: {lang}.");
+    }
+    let encoded_wav = BASE64_STANDARD.encode(wav_bytes);
+    json!({
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    { "text": instruction },
+                    {
+                        "inlineData": {
+                            "mimeType": "audio/wav",
+                            "data": encoded_wav
+                        }
+                    }
+                ]
+            }
+        ]
+    })
+}
+
+/// Parse a Google Gemini `:generateContent` transcription JSON response.
+///
+/// Skips any part with `part.thought == true`, joins all non-thought `part.text`
+/// entries, and trims whitespace. Empty/silent candidates return `Ok(String::new())`.
+///
+/// # Errors
+///
+/// Returns [`VoiceError::Stt`] if the response is invalid JSON or contains an API `error` object.
+pub fn parse_gemini_stt_response(body: &[u8]) -> Result<String, VoiceError> {
+    let payload: Value = serde_json::from_slice(body)
+        .map_err(|err| VoiceError::Stt(format!("Gemini STT returned invalid JSON: {err}")))?;
+    if let Some(err_obj) = payload.get("error") {
+        let msg = err_obj
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown Gemini STT error");
+        return Err(VoiceError::Stt(format!("Gemini STT error: {msg}")));
+    }
+    let Some(parts) = payload
+        .get("candidates")
+        .and_then(Value::as_array)
+        .and_then(|cands| cands.first())
+        .and_then(|cand| cand.get("content"))
+        .and_then(|content| content.get("parts"))
+        .and_then(Value::as_array)
+    else {
+        return Ok(String::new());
+    };
+
+    let mut transcript = String::new();
+    for part in parts {
+        if part.get("thought").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        if let Some(text) = part.get("text").and_then(Value::as_str) {
+            transcript.push_str(text);
+        }
+    }
+    Ok(transcript.trim().to_owned())
+}
+
+/// Configuration for [`GeminiStt`] targeting Google Gemini `:generateContent`.
+#[derive(Clone)]
+pub struct GeminiSttConfig {
+    /// Gemini API base URL (default: `"https://generativelanguage.googleapis.com"`).
+    pub api_base: String,
+    /// Gemini model identifier (default: `"gemini-4-neon"`).
+    pub model: String,
+    /// Optional language hint appended to the transcription prompt.
+    pub language: Option<String>,
+    /// Optional static Gemini API key sent strictly via `x-goog-api-key` (redacted in `Debug`).
+    pub api_key: Option<String>,
+    /// Optional dynamic per-request credential resolver (takes precedence over `api_key`).
+    pub bearer_resolver: Option<BearerResolver>,
+    /// Extra HTTP headers attached to every request (sensitive headers redacted in `Debug`).
+    pub extra_headers: Vec<(String, String)>,
+    /// TCP connect timeout (default: `10 s`).
+    pub connect_timeout: Duration,
+    /// Overall response header/body idle read timeout (default: `60 s`).
+    pub read_timeout: Duration,
+    /// Maximum response JSON size in bytes (default: `4 MiB`).
+    pub max_response_bytes: usize,
+}
+
+impl Default for GeminiSttConfig {
+    fn default() -> Self {
+        Self {
+            api_base: GEMINI_API_BASE.to_owned(),
+            model: DEFAULT_GEMINI_STT_MODEL.to_owned(),
+            language: None,
+            api_key: None,
+            bearer_resolver: None,
+            extra_headers: Vec::new(),
+            connect_timeout: Duration::from_secs(10),
+            read_timeout: Duration::from_secs(60),
+            max_response_bytes: MAX_STT_RESPONSE_BYTES,
+        }
+    }
+}
+
+impl fmt::Debug for GeminiSttConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GeminiSttConfig")
+            .field("api_base", &self.api_base)
+            .field("model", &self.model)
+            .field("language", &self.language)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field(
+                "bearer_resolver",
+                &self.bearer_resolver.as_ref().map(|_| "<resolver>"),
+            )
+            .field(
+                "extra_headers",
+                &debug_redacted_headers(&self.extra_headers),
+            )
+            .field("connect_timeout", &self.connect_timeout)
+            .field("read_timeout", &self.read_timeout)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .finish()
+    }
+}
+
+impl GeminiSttConfig {
+    /// Construct a Gemini STT config targeting `api_base`.
+    #[must_use]
+    pub fn for_base(api_base: impl Into<String>) -> Self {
+        Self {
+            api_base: api_base.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Override the Gemini model identifier.
+    #[must_use]
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = model.into();
+        self
+    }
+
+    /// Attach an optional spoken language hint.
+    #[must_use]
+    pub fn with_language(mut self, language: impl Into<String>) -> Self {
+        self.language = Some(language.into());
+        self
+    }
+
+    /// Attach a static Gemini API key (sent strictly via `x-goog-api-key`).
+    #[must_use]
+    pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
+        self.api_key = Some(api_key.into());
+        self
+    }
+
+    /// Attach a dynamic per-request [`BearerResolver`].
+    #[must_use]
+    pub fn with_bearer_resolver(mut self, resolver: BearerResolver) -> Self {
+        self.bearer_resolver = Some(resolver);
+        self
+    }
+
+    /// Append an extra HTTP header.
+    #[must_use]
+    pub fn with_extra_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.push((name.into(), value.into()));
+        self
+    }
+}
+
+/// Cloud STT client targeting Google Gemini's native `:generateContent` endpoint.
+#[derive(Debug, Clone)]
+pub struct GeminiStt {
+    config: GeminiSttConfig,
+}
+
+impl GeminiStt {
+    /// Construct a new [`GeminiStt`] client from `config`.
+    #[must_use]
+    pub const fn new(config: GeminiSttConfig) -> Self {
+        Self { config }
+    }
+
+    /// Active client configuration.
+    #[must_use]
+    pub const fn config(&self) -> &GeminiSttConfig {
+        &self.config
+    }
+}
+
+impl SttEngine for GeminiStt {
+    fn transcribe(
+        &mut self,
+        pcm_16khz: &[f32],
+        cancel: &CancelToken,
+    ) -> Result<String, VoiceError> {
+        cancel.check()?;
+        if pcm_16khz.is_empty() {
+            return Ok(String::new());
+        }
+
+        let url = build_gemini_stt_url(&self.config.api_base, &self.config.model)?;
+        if let Some(lang) = self.config.language.as_deref() {
+            if lang.chars().any(char::is_control) {
+                return Err(VoiceError::InvalidInput(
+                    "Gemini STT `language` parameter cannot contain CR, LF, or control characters"
+                        .to_owned(),
+                ));
+            }
+        }
+
+        let pcm16 = f32_to_pcm16_samples(pcm_16khz);
+        let wav_bytes = wav_from_pcm16(&pcm16);
+        cancel.check()?;
+
+        let resolved_key = resolve_credential(
+            self.config.bearer_resolver.as_ref(),
+            self.config.api_key.as_deref(),
+        )?;
+        let secrets = collect_secrets(
+            resolved_key.as_deref(),
+            self.config.api_key.as_deref(),
+            &self.config.extra_headers,
+        );
+
+        let body_json =
+            build_gemini_stt_request_json(&wav_bytes, self.config.language.as_deref()).to_string();
+
+        let mut headers = Vec::with_capacity(3 + self.config.extra_headers.len());
+        headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
+        headers.push(("Accept".to_owned(), "application/json".to_owned()));
+        if let Some(key) = resolved_key.as_deref() {
+            headers.push(("x-goog-api-key".to_owned(), key.to_owned()));
+        }
+        headers.extend(self.config.extra_headers.iter().cloned());
+
+        cancel.check()?;
+        let mut stream = post_stream_cancellable(
+            &url,
+            &headers,
+            body_json.as_bytes(),
+            &secrets,
+            self.config.connect_timeout,
+            self.config.read_timeout,
+            cancel,
+            HttpErrorKind::Stt,
+        )?;
+
+        let raw_body = stream.read_bounded_body_cancellable(
+            self.config.max_response_bytes.max(1),
+            cancel,
+            self.config.read_timeout,
+            &secrets,
+            HttpErrorKind::Stt,
+        )?;
+        parse_gemini_stt_response(&raw_body).map_err(|err| match err {
+            VoiceError::Stt(msg) => VoiceError::Stt(redact_secrets(&msg, &secrets)),
+            other => other,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
@@ -752,11 +1354,17 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use serde_json::Value;
+
     use super::{
-        DeepgramStt, DeepgramSttConfig, OpenAiCompatStt, OpenAiCompatSttConfig,
-        build_deepgram_listen_url, build_multipart_transcription_body,
-        normalize_audio_transcriptions_url, parse_deepgram_stt_response,
-        percent_encode_query_value,
+        DEFAULT_GROQ_STT_MODEL, DEFAULT_XAI_STT_MODEL, DeepgramStt, DeepgramSttConfig,
+        GROQ_STT_API_BASE, GeminiStt, GeminiSttConfig, OpenAiCompatStt, OpenAiCompatSttConfig,
+        XaiStt, XaiSttConfig, build_deepgram_listen_url, build_gemini_stt_url,
+        build_multipart_transcription_body, build_xai_multipart_stt_body,
+        normalize_audio_transcriptions_url, normalize_xai_stt_url, parse_deepgram_stt_response,
+        parse_gemini_stt_response, percent_encode_query_value,
     };
     use crate::llm_http::install_worker_exit_hook;
     use crate::stt::SttEngine;
@@ -979,11 +1587,28 @@ mod tests {
         assert!(body.windows(4).any(|w| w == b"RIFF"));
         assert!(body.windows(4).any(|w| w == b"WAVE"));
         let body_lossy = String::from_utf8_lossy(body);
-        assert!(body_lossy.contains("name=\"file\"; filename=\"audio.wav\""));
-        assert!(body_lossy.contains("name=\"model\"\r\n\r\ngpt-4o-mini-transcribe"));
-        assert!(body_lossy.contains("name=\"response_format\"\r\n\r\njson"));
-        assert!(body_lossy.contains("name=\"language\"\r\n\r\nen"));
-        assert!(body_lossy.contains("name=\"prompt\"\r\n\r\nSoftwake"));
+        let model_pos = body_lossy
+            .find("name=\"model\"\r\n\r\ngpt-4o-mini-transcribe")
+            .expect("model part present");
+        let response_format_pos = body_lossy
+            .find("name=\"response_format\"\r\n\r\njson")
+            .expect("response_format part present");
+        let lang_pos = body_lossy
+            .find("name=\"language\"\r\n\r\nen")
+            .expect("language part present");
+        let prompt_pos = body_lossy
+            .find("name=\"prompt\"\r\n\r\nSoftwake")
+            .expect("prompt part present");
+        let file_pos = body_lossy
+            .find("name=\"file\"; filename=\"audio.wav\"")
+            .expect("file part present");
+        assert!(
+            model_pos < file_pos
+                && response_format_pos < file_pos
+                && lang_pos < file_pos
+                && prompt_pos < file_pos,
+            "OpenAI/Groq multipart text fields must precede file part"
+        );
     }
 
     #[test]
@@ -1268,5 +1893,431 @@ mod tests {
         assert!(matches!(err_dg, VoiceError::Stt(_)));
         assert!(msg_dg.contains("--features https"));
         assert!(!msg_dg.contains("dg-never-leak"));
+
+        let mut xai = XaiStt::new(XaiSttConfig::default().with_api_key("xai-never-leak"));
+        let xai_err = xai
+            .transcribe(&[0.1; 16], &cancel)
+            .expect_err("https without feature must fail");
+        let xai_msg = xai_err.to_string();
+        assert!(matches!(xai_err, VoiceError::Stt(_)));
+        assert!(xai_msg.contains("--features https"));
+        assert!(!xai_msg.contains("xai-never-leak"));
+
+        let mut gem = GeminiStt::new(GeminiSttConfig::default().with_api_key("gem-never-leak"));
+        let err_gem = gem
+            .transcribe(&[0.1; 16], &cancel)
+            .expect_err("https without feature must fail");
+        let msg_gem = err_gem.to_string();
+        assert!(matches!(err_gem, VoiceError::Stt(_)));
+        assert!(msg_gem.contains("--features https"));
+        assert!(!msg_gem.contains("gem-never-leak"));
+    }
+
+    #[test]
+    fn xai_stt_url_normalization_multipart_field_ordering_and_contract() {
+        assert_eq!(
+            normalize_xai_stt_url("https://api.x.ai"),
+            "https://api.x.ai/v1/stt"
+        );
+        assert_eq!(
+            normalize_xai_stt_url("https://api.x.ai/v1"),
+            "https://api.x.ai/v1/stt"
+        );
+        assert_eq!(
+            normalize_xai_stt_url("https://api.x.ai/v1/stt/"),
+            "https://api.x.ai/v1/stt"
+        );
+        assert_eq!(
+            normalize_xai_stt_url("http://127.0.0.1:8080"),
+            "http://127.0.0.1:8080/v1/stt"
+        );
+        assert_eq!(DEFAULT_XAI_STT_MODEL, "grok-voice-transcribe-2.0");
+
+        // Without language: `model` before `file`, and NO `format` field.
+        let (_b1, body_no_lang) =
+            build_xai_multipart_stt_body(b"RIFFtestWAVE", DEFAULT_XAI_STT_MODEL, None)
+                .expect("build without lang");
+        let no_lang_str = String::from_utf8_lossy(&body_no_lang);
+        let m1 = no_lang_str
+            .find("name=\"model\"\r\n\r\ngrok-voice-transcribe-2.0")
+            .expect("model");
+        let f1 = no_lang_str
+            .find("name=\"file\"; filename=\"audio.wav\"")
+            .expect("file");
+        assert!(m1 < f1, "xAI multipart model must precede file");
+        assert!(
+            !no_lang_str.contains("name=\"format\""),
+            "format must be omitted when language is not set"
+        );
+
+        // Live HTTP contract test with language set (`model`, `language`, `format=true` before `file`).
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            *captured_srv.lock().expect("lock") = read_full_http_request(&mut stream);
+            let body = r#"{"text":"  hello from xai stt  "}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let cfg = XaiSttConfig::for_endpoint(format!("http://{addr}/v1"))
+            .with_language("en")
+            .with_api_key("xai-static-ignored")
+            .with_bearer_resolver(Arc::new(|| Ok(Some("xai-oauth-bearer-live".to_owned()))));
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("xai-static-ignored"));
+        assert!(dbg.contains("<redacted>"));
+
+        let mut stt = XaiStt::new(cfg);
+        assert_eq!(stt.transcribe(&[], &CancelToken::new()).expect("empty"), "");
+        let text = stt
+            .transcribe(&[0.0, 0.25, -0.25, 0.5], &CancelToken::new())
+            .expect("xai stt succeeds");
+        server.join().expect("server");
+        assert_eq!(text, "hello from xai stt");
+
+        let raw = captured.lock().expect("lock");
+        let header_end = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("header end");
+        let headers = String::from_utf8_lossy(&raw[..header_end]);
+        let body = String::from_utf8_lossy(&raw[header_end + 4..]);
+
+        assert!(
+            headers.starts_with("POST /v1/stt HTTP/1.1\r\n"),
+            "{headers}"
+        );
+        assert!(
+            headers.lines().any(
+                |line| line.eq_ignore_ascii_case("authorization: bearer xai-oauth-bearer-live")
+            ),
+            "missing Bearer auth header in:\n{headers}"
+        );
+        let model_pos = body
+            .find("name=\"model\"\r\n\r\ngrok-voice-transcribe-2.0")
+            .expect("model");
+        let lang_pos = body.find("name=\"language\"\r\n\r\nen").expect("language");
+        let fmt_pos = body.find("name=\"format\"\r\n\r\ntrue").expect("format");
+        let file_pos = body
+            .find("name=\"file\"; filename=\"audio.wav\"")
+            .expect("file");
+        assert!(
+            model_pos < lang_pos && lang_pos < fmt_pos && fmt_pos < file_pos,
+            "xAI multipart ordering violation: model={model_pos} lang={lang_pos} fmt={fmt_pos} file={file_pos}"
+        );
+    }
+
+    #[test]
+    fn groq_stt_uses_openai_compat_with_groq_url_default_model_and_text_before_file() {
+        assert_eq!(
+            normalize_audio_transcriptions_url(GROQ_STT_API_BASE),
+            "https://api.groq.com/openai/v1/audio/transcriptions"
+        );
+        assert_eq!(DEFAULT_GROQ_STT_MODEL, "whisper-large-v3-turbo");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            *captured_srv.lock().expect("lock") = read_full_http_request(&mut stream);
+            let body = r#"{"text":"groq turbo transcript"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let mut stt = OpenAiCompatStt::new(
+            OpenAiCompatSttConfig::for_endpoint(format!("http://{addr}/openai/v1"))
+                .with_model(DEFAULT_GROQ_STT_MODEL)
+                .with_api_key("gsk-secret-groq-key"),
+        );
+        let text = stt
+            .transcribe(&[0.1, -0.1, 0.2, -0.2], &CancelToken::new())
+            .expect("groq stt");
+        server.join().expect("server");
+        assert_eq!(text, "groq turbo transcript");
+
+        let raw = captured.lock().expect("lock");
+        let header_end = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("header end");
+        let headers = String::from_utf8_lossy(&raw[..header_end]);
+        let body = String::from_utf8_lossy(&raw[header_end + 4..]);
+        assert!(
+            headers.starts_with("POST /openai/v1/audio/transcriptions HTTP/1.1\r\n"),
+            "{headers}"
+        );
+        assert!(
+            headers
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("authorization: bearer gsk-secret-groq-key"))
+        );
+        let model_pos = body
+            .find("name=\"model\"\r\n\r\nwhisper-large-v3-turbo")
+            .expect("groq model");
+        let file_pos = body
+            .find("name=\"file\"; filename=\"audio.wav\"")
+            .expect("file");
+        assert!(model_pos < file_pos);
+    }
+
+    #[test]
+    fn gemini_stt_sends_x_goog_api_key_inline_wav_and_filters_thought_parts() {
+        assert_eq!(
+            build_gemini_stt_url("https://generativelanguage.googleapis.com", "gemini-4-neon")
+                .expect("valid url"),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent"
+        );
+        assert_eq!(
+            build_gemini_stt_url(
+                "https://generativelanguage.googleapis.com/v1beta/",
+                "gemini-2.5-flash"
+            )
+            .expect("valid url"),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+        );
+        for bad in [
+            "",
+            "../evil",
+            "gemini?key=leak",
+            "gemini/bad",
+            "gemini\nbad",
+        ] {
+            assert!(
+                build_gemini_stt_url("https://generativelanguage.googleapis.com", bad).is_err(),
+                "must reject `{bad}`"
+            );
+        }
+
+        // Empty/silent candidates return Ok("") cleanly.
+        assert_eq!(
+            parse_gemini_stt_response(br#"{"candidates":[]}"#).expect("empty candidates"),
+            ""
+        );
+        assert_eq!(
+            parse_gemini_stt_response(
+                br#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"just thinking"}]}}]}"#
+            )
+            .expect("thought-only"),
+            ""
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            *captured_srv.lock().expect("lock") = read_full_http_request(&mut stream);
+            let body = r#"{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"Internal chain of thought must be skipped."},{"text":"  check the weather "},{"text":"in Austin  "}]}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let cfg = GeminiSttConfig::for_base(format!("http://{addr}"))
+            .with_model("gemini-4-neon")
+            .with_language("en")
+            .with_api_key("gem-stt-secret-key-99");
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("gem-stt-secret-key-99"));
+        assert!(dbg.contains("<redacted>"));
+
+        let mut stt = GeminiStt::new(cfg);
+        assert_eq!(stt.transcribe(&[], &CancelToken::new()).expect("empty"), "");
+        let text = stt
+            .transcribe(&[0.0, 0.3, -0.3, 0.6], &CancelToken::new())
+            .expect("gemini stt succeeds");
+        server.join().expect("server");
+        assert_eq!(text, "check the weather in Austin");
+        assert!(!text.contains("Internal chain of thought"));
+
+        let raw = captured.lock().expect("lock");
+        let header_end = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("header end");
+        let headers = String::from_utf8_lossy(&raw[..header_end]);
+        let body: Value = serde_json::from_slice(&raw[header_end + 4..]).expect("json body");
+
+        assert!(
+            headers.starts_with("POST /v1beta/models/gemini-4-neon:generateContent HTTP/1.1\r\n"),
+            "{headers}"
+        );
+        assert!(
+            !headers.contains("?key=") && !headers.contains("&key="),
+            "must never place Gemini key in URL"
+        );
+        assert!(
+            headers
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("x-goog-api-key: gem-stt-secret-key-99")),
+            "missing x-goog-api-key header in:\n{headers}"
+        );
+        let parts = body["contents"][0]["parts"].as_array().expect("parts");
+        assert_eq!(parts.len(), 2);
+        assert!(
+            parts[0]["text"]
+                .as_str()
+                .expect("prompt text")
+                .contains("Spoken language hint: en")
+        );
+        assert_eq!(parts[1]["inlineData"]["mimeType"], "audio/wav");
+        let wav_b64 = parts[1]["inlineData"]["data"].as_str().expect("b64 wav");
+        let wav = BASE64_STANDARD.decode(wav_b64).expect("valid base64 wav");
+        assert!(wav.starts_with(b"RIFF"));
+        assert_eq!(&wav[8..12], b"WAVE");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn xai_and_gemini_stt_reject_redirects_redact_401_and_cancel_under_500ms() {
+        // Redirect & 401 redaction for both XaiStt and GeminiStt.
+        for use_gemini in [false, true] {
+            // 302 redirect rejected
+            {
+                let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+                let addr = listener.local_addr().expect("addr");
+                let server = thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().expect("accept");
+                    let _ = read_full_http_request(&mut stream);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                });
+                let err = if use_gemini {
+                    let mut stt = GeminiStt::new(
+                        GeminiSttConfig::for_base(format!("http://{addr}"))
+                            .with_api_key("gem-redir-secret"),
+                    );
+                    stt.transcribe(&[0.1; 16], &CancelToken::new())
+                        .expect_err("redirect")
+                } else {
+                    let mut stt = XaiStt::new(
+                        XaiSttConfig::for_endpoint(format!("http://{addr}"))
+                            .with_api_key("xai-redir-secret"),
+                    );
+                    stt.transcribe(&[0.1; 16], &CancelToken::new())
+                        .expect_err("redirect")
+                };
+                server.join().expect("server");
+                let msg = err.to_string();
+                assert!(matches!(err, VoiceError::Stt(_)));
+                assert!(msg.contains("302") && msg.contains("redirect"));
+                assert!(!msg.contains("redir-secret"));
+            }
+
+            // 401/403 secret redaction + dropped body
+            {
+                let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+                let addr = listener.local_addr().expect("addr");
+                let server = thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().expect("accept");
+                    let _ = read_full_http_request(&mut stream);
+                    let body = r#"{"error":"denied secret-403-token"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                });
+                let err = if use_gemini {
+                    let mut stt = GeminiStt::new(
+                        GeminiSttConfig::for_base(format!("http://{addr}"))
+                            .with_api_key("secret-403-token"),
+                    );
+                    stt.transcribe(&[0.1; 16], &CancelToken::new())
+                        .expect_err("403")
+                } else {
+                    let mut stt = XaiStt::new(
+                        XaiSttConfig::for_endpoint(format!("http://{addr}"))
+                            .with_api_key("secret-403-token"),
+                    );
+                    stt.transcribe(&[0.1; 16], &CancelToken::new())
+                        .expect_err("403")
+                };
+                server.join().expect("server");
+                let msg = err.to_string();
+                assert!(msg.contains("403"));
+                assert!(!msg.contains("secret-403-token"));
+                assert!(!msg.contains("denied"));
+            }
+
+            // Stalled-body cancel exits worker under 500 ms.
+            {
+                let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+                let addr = listener.local_addr().expect("addr");
+                let release_server = Arc::new(AtomicBool::new(false));
+                let release_srv = Arc::clone(&release_server);
+                let server = thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().expect("accept");
+                    let _ = read_full_http_request(&mut stream);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"ca",
+                    );
+                    let _ = stream.flush();
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !release_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    drop(stream);
+                });
+
+                let cancel = CancelToken::new();
+                let exit_rx = install_worker_exit_hook();
+                let cancel_trigger = cancel.clone();
+                let cancel_at = Arc::new(Mutex::new(None::<Instant>));
+                let cancel_at_bg = Arc::clone(&cancel_at);
+                let canceller = thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(80));
+                    *cancel_at_bg.lock().expect("lock") = Some(Instant::now());
+                    cancel_trigger.cancel();
+                });
+
+                let err = if use_gemini {
+                    let mut stt = GeminiStt::new(
+                        GeminiSttConfig::for_base(format!("http://{addr}")).with_api_key("gem-key"),
+                    );
+                    stt.transcribe(&[0.1; 160], &cancel)
+                        .expect_err("gemini cancel")
+                } else {
+                    let mut stt = XaiStt::new(
+                        XaiSttConfig::for_endpoint(format!("http://{addr}"))
+                            .with_api_key("xai-key"),
+                    );
+                    stt.transcribe(&[0.1; 160], &cancel)
+                        .expect_err("xai cancel")
+                };
+                canceller.join().expect("canceller");
+
+                let cancelled_at = cancel_at.lock().expect("lock").expect("ts");
+                assert!(matches!(err, VoiceError::Cancelled), "got {err:?}");
+                assert!(cancelled_at.elapsed() < Duration::from_millis(500));
+                assert!(exit_rx.recv_timeout(Duration::from_millis(500)).is_ok());
+
+                release_server.store(true, Ordering::Release);
+                server.join().expect("server");
+            }
+        }
     }
 }

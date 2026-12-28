@@ -411,6 +411,7 @@ enum BodyFraming {
 struct ParsedHeaders {
     status: u16,
     framing: BodyFraming,
+    content_type: Option<String>,
 }
 
 struct PrefixedTransport<'a> {
@@ -587,6 +588,7 @@ fn parse_response_headers(raw: &[u8]) -> Result<ParsedHeaders, String> {
 
     let mut is_chunked = false;
     let mut content_length: Option<u64> = None;
+    let mut content_type: Option<String> = None;
 
     for line in lines {
         if line.is_empty() {
@@ -608,6 +610,8 @@ fn parse_response_headers(raw: &[u8]) -> Result<ParsedHeaders, String> {
                 if let Ok(len) = trimmed_val.parse::<u64>() {
                     content_length = Some(len);
                 }
+            } else if trimmed_name.eq_ignore_ascii_case("content-type") && content_type.is_none() {
+                content_type = Some(trimmed_val.to_owned());
             }
         }
     }
@@ -620,7 +624,11 @@ fn parse_response_headers(raw: &[u8]) -> Result<ParsedHeaders, String> {
         BodyFraming::Eof
     };
 
-    Ok(ParsedHeaders { status, framing })
+    Ok(ParsedHeaders {
+        status,
+        framing,
+        content_type,
+    })
 }
 
 fn read_response_headers_cancellable(
@@ -1181,12 +1189,18 @@ pub(crate) struct CancellableHttpStream {
     buf: Vec<u8>,
     offset: usize,
     poll_interval: Duration,
+    content_type: Option<String>,
 }
 
 /// Backward-compatible alias for LLM SSE callers.
 pub(crate) type CancellableSseReader = CancellableHttpStream;
 
 impl CancellableHttpStream {
+    /// Return the parsed HTTP response `Content-Type` header value, if present.
+    #[must_use]
+    pub(crate) fn content_type(&self) -> Option<&str> {
+        self.content_type.as_deref()
+    }
     /// Receive the next raw body chunk from the streaming response while polling
     /// [`CancelToken`] and enforcing `idle_timeout`.
     ///
@@ -1241,7 +1255,10 @@ impl CancellableHttpStream {
                         )));
                     }
                 }
-                Err(RecvTimeoutError::Disconnected) => return Ok(None),
+                Err(RecvTimeoutError::Disconnected) => {
+                    cancel.check()?;
+                    return Ok(None);
+                }
             }
         }
     }
@@ -1404,7 +1421,7 @@ pub(crate) fn post_stream_cancellable(
     let worker_done = Arc::new((Mutex::new(false), Condvar::new()));
     let worker_done_bg = Arc::clone(&worker_done);
 
-    let (header_tx, header_rx) = mpsc::sync_channel::<Result<(), VoiceError>>(1);
+    let (header_tx, header_rx) = mpsc::sync_channel::<Result<Option<String>, VoiceError>>(1);
     let (body_tx, body_rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(16);
 
     #[cfg(test)]
@@ -1607,7 +1624,9 @@ pub(crate) fn post_stream_cancellable(
                 return;
             }
 
-            if is_aborted(&cancel_worker, &aborted_worker) || header_tx.send(Ok(())).is_err() {
+            if is_aborted(&cancel_worker, &aborted_worker)
+                || header_tx.send(Ok(parsed_headers.content_type)).is_err()
+            {
                 return;
             }
 
@@ -1641,7 +1660,7 @@ pub(crate) fn post_stream_cancellable(
             return Err(VoiceError::Cancelled);
         }
         match header_rx.recv_timeout(SSE_CANCEL_POLL_INTERVAL) {
-            Ok(Ok(())) => {
+            Ok(Ok(content_type)) => {
                 return Ok(CancellableHttpStream {
                     rx: Some(body_rx),
                     socket: socket_slot,
@@ -1650,6 +1669,7 @@ pub(crate) fn post_stream_cancellable(
                     buf: Vec::new(),
                     offset: 0,
                     poll_interval: SSE_CANCEL_POLL_INTERVAL,
+                    content_type,
                 });
             }
             Ok(Err(err)) => {
@@ -1690,22 +1710,26 @@ pub(crate) fn post_stream_cancellable(
 
 /// Read one line from a [`BufRead`] stream while polling [`CancelToken`] on
 /// `TimedOut` / `WouldBlock` and enforcing an overall `idle_timeout` without
-/// losing partial line data across poll intervals.
+/// losing partial line data across poll intervals, mapping errors via `kind`.
 ///
 /// Returns `Ok(true)` when a line was read into `line`, or `Ok(false)` on clean EOF.
-pub(crate) fn read_line_cancellable<R: BufRead>(
+pub(crate) fn read_line_cancellable_for<R: BufRead>(
     reader: &mut R,
     line: &mut String,
     cancel: &CancelToken,
     last_activity: &mut Instant,
     idle_timeout: Duration,
     secrets: &[&str],
+    kind: HttpErrorKind,
 ) -> Result<bool, VoiceError> {
     line.clear();
     loop {
         cancel.check()?;
         match reader.read_line(line) {
-            Ok(0) => return Ok(!line.is_empty()),
+            Ok(0) => {
+                cancel.check()?;
+                return Ok(!line.is_empty());
+            }
             Ok(_) => {
                 *last_activity = Instant::now();
                 return Ok(true);
@@ -1718,7 +1742,7 @@ pub(crate) fn read_line_cancellable<R: BufRead>(
             {
                 cancel.check()?;
                 if last_activity.elapsed() >= idle_timeout {
-                    return Err(VoiceError::Llm(format!(
+                    return Err(kind.make_error(format!(
                         "SSE stream timed out after {} ms without data",
                         idle_timeout.as_millis()
                     )));
@@ -1727,10 +1751,34 @@ pub(crate) fn read_line_cancellable<R: BufRead>(
             Err(err) => {
                 cancel.check()?;
                 let safe_err = redact_secrets(&err.to_string(), secrets);
-                return Err(VoiceError::Llm(format!("SSE read error: {safe_err}")));
+                return Err(kind.make_error(format!("SSE read error: {safe_err}")));
             }
         }
     }
+}
+
+/// Read one line from a [`BufRead`] stream while polling [`CancelToken`] on
+/// `TimedOut` / `WouldBlock` and enforcing an overall `idle_timeout` without
+/// losing partial line data across poll intervals.
+///
+/// Returns `Ok(true)` when a line was read into `line`, or `Ok(false)` on clean EOF.
+pub(crate) fn read_line_cancellable<R: BufRead>(
+    reader: &mut R,
+    line: &mut String,
+    cancel: &CancelToken,
+    last_activity: &mut Instant,
+    idle_timeout: Duration,
+    secrets: &[&str],
+) -> Result<bool, VoiceError> {
+    read_line_cancellable_for(
+        reader,
+        line,
+        cancel,
+        last_activity,
+        idle_timeout,
+        secrets,
+        HttpErrorKind::Llm,
+    )
 }
 
 #[cfg(test)]

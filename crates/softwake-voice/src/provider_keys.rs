@@ -53,6 +53,9 @@ pub const OPENROUTER_API_KEY_ENV: &str = "OPENROUTER_API_KEY";
 /// Environment variable storing the xAI API key.
 pub const XAI_API_KEY_ENV: &str = "XAI_API_KEY";
 
+/// Environment variable storing the Groq API key.
+pub const GROQ_API_KEY_ENV: &str = "GROQ_API_KEY";
+
 /// Environment variable storing the Deepgram API key.
 pub const DEEPGRAM_API_KEY_ENV: &str = "DEEPGRAM_API_KEY";
 
@@ -75,6 +78,8 @@ pub enum ProviderKeyId {
     OpenRouter,
     /// xAI (`"xai"`, `XAI_API_KEY`).
     Xai,
+    /// Groq (`"groq"`, `GROQ_API_KEY`).
+    Groq,
     /// Deepgram (`"deepgram"`, `DEEPGRAM_API_KEY`).
     Deepgram,
     /// `ElevenLabs` (`"elevenlabs"`, `ELEVENLABS_API_KEY`).
@@ -90,6 +95,7 @@ impl ProviderKeyId {
         Self::Gemini,
         Self::OpenRouter,
         Self::Xai,
+        Self::Groq,
         Self::Deepgram,
         Self::ElevenLabs,
     ];
@@ -103,6 +109,7 @@ impl ProviderKeyId {
             Self::Gemini => "gemini",
             Self::OpenRouter => "openrouter",
             Self::Xai => "xai",
+            Self::Groq => "groq",
             Self::Deepgram => "deepgram",
             Self::ElevenLabs => "elevenlabs",
         }
@@ -117,6 +124,7 @@ impl ProviderKeyId {
             Self::Gemini => GEMINI_API_KEY_ENV,
             Self::OpenRouter => OPENROUTER_API_KEY_ENV,
             Self::Xai => XAI_API_KEY_ENV,
+            Self::Groq => GROQ_API_KEY_ENV,
             Self::Deepgram => DEEPGRAM_API_KEY_ENV,
             Self::ElevenLabs => ELEVENLABS_API_KEY_ENV,
         }
@@ -145,10 +153,11 @@ impl FromStr for ProviderKeyId {
             "gemini" => Ok(Self::Gemini),
             "openrouter" => Ok(Self::OpenRouter),
             "xai" => Ok(Self::Xai),
+            "groq" => Ok(Self::Groq),
             "deepgram" => Ok(Self::Deepgram),
             "elevenlabs" => Ok(Self::ElevenLabs),
             other => Err(VoiceError::InvalidInput(format!(
-                "unknown provider key id `{other}` (expected one of: openai, anthropic, gemini, openrouter, xai, deepgram, elevenlabs)"
+                "unknown provider key id `{other}` (expected one of: openai, anthropic, gemini, openrouter, xai, groq, deepgram, elevenlabs)"
             ))),
         }
     }
@@ -621,7 +630,7 @@ where
     ProviderKeyStatus::from_source(provider, ProviderKeySource::None)
 }
 
-/// Inspect read-only credential status for all 7 supported providers without network calls.
+/// Inspect read-only credential status for all 8 supported providers without network calls.
 #[must_use]
 pub fn all_provider_key_statuses<F>(
     keys_path: &Path,
@@ -638,7 +647,7 @@ where
         .collect()
 }
 
-/// Inspect read-only credential status for all 7 providers using default state paths and process env.
+/// Inspect read-only credential status for all 8 providers using default state paths and process env.
 #[must_use]
 pub fn current_provider_key_statuses() -> Vec<ProviderKeyStatus> {
     let keys = provider_keys_path();
@@ -757,6 +766,7 @@ mod tests {
                 "OPENROUTER_API_KEY",
             ),
             (ProviderKeyId::Xai, "xai", "XAI_API_KEY"),
+            (ProviderKeyId::Groq, "groq", "GROQ_API_KEY"),
             (ProviderKeyId::Deepgram, "deepgram", "DEEPGRAM_API_KEY"),
             (
                 ProviderKeyId::ElevenLabs,
@@ -764,7 +774,7 @@ mod tests {
                 "ELEVENLABS_API_KEY",
             ),
         ];
-        assert_eq!(ProviderKeyId::ALL.len(), 7);
+        assert_eq!(ProviderKeyId::ALL.len(), 8);
         for (id, wire, env) in expected {
             assert_eq!(id.as_str(), wire);
             assert_eq!(id.env_var(), env);
@@ -794,8 +804,8 @@ mod tests {
     }
 
     #[test]
-    fn set_replace_remove_all_seven_providers_and_verify_unix_permissions() {
-        let (root, keys_path, xai_auth) = temp_state_paths("all-seven");
+    fn set_replace_remove_all_eight_providers_and_verify_unix_permissions() {
+        let (root, keys_path, xai_auth) = temp_state_paths("all-eight");
 
         for provider in ProviderKeyId::ALL {
             let raw = format!("  sk-secret-{}-v1  ", provider.as_str());
@@ -854,7 +864,7 @@ mod tests {
         );
 
         let statuses = all_provider_key_statuses(&keys_path, &xai_auth, |_| None);
-        assert_eq!(statuses.len(), 7);
+        assert_eq!(statuses.len(), 8);
         for st in statuses {
             if st.provider == ProviderKeyId::OpenRouter {
                 assert!(!st.configured);
@@ -1121,6 +1131,7 @@ mod tests {
             (ProviderKeyId::ElevenLabs, "el-concurrent-key"),
             (ProviderKeyId::OpenRouter, "or-concurrent-key"),
             (ProviderKeyId::Xai, "xai-concurrent-key"),
+            (ProviderKeyId::Groq, "gsk-concurrent-key"),
         ];
         let barrier = Arc::new(Barrier::new(providers.len()));
         let mut handles = Vec::with_capacity(providers.len());

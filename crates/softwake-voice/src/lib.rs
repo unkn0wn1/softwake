@@ -74,11 +74,11 @@ pub use models::{
 pub use pcm_wav::{TALK_MAX_SAMPLES, TALK_MIN_SAMPLES, TalkBuffer, wav_from_pcm16};
 pub use provider_keys::{
     ANTHROPIC_API_KEY_ENV, DEEPGRAM_API_KEY_ENV, ELEVENLABS_API_KEY_ENV, EnvLookup,
-    OPENAI_API_KEY_ENV, OPENROUTER_API_KEY_ENV, PROVIDER_KEYS_FILENAME, ProviderKeyId,
-    ProviderKeySource, ProviderKeyStatus, all_provider_key_statuses, bearer_resolver_for_provider,
-    bearer_resolver_with_hooks, current_provider_key_statuses, default_bearer_resolver,
-    load_saved_key, provider_key_status, provider_keys_path, remove_key, resolve_key,
-    resolve_xai_key, set_key, system_env_lookup, validate_api_key,
+    GROQ_API_KEY_ENV, OPENAI_API_KEY_ENV, OPENROUTER_API_KEY_ENV, PROVIDER_KEYS_FILENAME,
+    ProviderKeyId, ProviderKeySource, ProviderKeyStatus, all_provider_key_statuses,
+    bearer_resolver_for_provider, bearer_resolver_with_hooks, current_provider_key_statuses,
+    default_bearer_resolver, load_saved_key, provider_key_status, provider_keys_path, remove_key,
+    resolve_key, resolve_xai_key, set_key, system_env_lookup, validate_api_key,
 };
 pub use sentence::{SentenceChunker, SentenceChunkerConfig, sanitize_for_speech};
 #[cfg(feature = "smart-turn")]
@@ -94,11 +94,15 @@ pub use smart_turn::{
 pub use stt::SherpaStt;
 pub use stt::{MockStt, SherpaSttConfig, SttEngine, SttModelKind};
 pub use stt_cloud::{
-    DEEPGRAM_API_BASE, DEFAULT_DEEPGRAM_STT_MODEL, DEFAULT_OPENAI_STT_MODEL, DeepgramStt,
-    DeepgramSttConfig, MAX_STT_RESPONSE_BYTES, OPENAI_STT_API_BASE, OpenAiCompatStt,
-    OpenAiCompatSttConfig, build_deepgram_listen_url, build_multipart_transcription_body,
-    normalize_audio_transcriptions_url, parse_deepgram_stt_response, parse_openai_stt_response,
-    percent_encode_query_value, validate_deepgram_param, validate_openai_stt_field,
+    DEEPGRAM_API_BASE, DEFAULT_DEEPGRAM_STT_MODEL, DEFAULT_GEMINI_STT_MODEL,
+    DEFAULT_GROQ_STT_MODEL, DEFAULT_OPENAI_STT_MODEL, DEFAULT_XAI_STT_MODEL, DeepgramStt,
+    DeepgramSttConfig, GROQ_STT_API_BASE, GeminiStt, GeminiSttConfig, MAX_STT_RESPONSE_BYTES,
+    OPENAI_STT_API_BASE, OpenAiCompatStt, OpenAiCompatSttConfig, XaiStt, XaiSttConfig,
+    build_deepgram_listen_url, build_gemini_stt_request_json, build_gemini_stt_url,
+    build_multipart_transcription_body, build_xai_multipart_stt_body,
+    normalize_audio_transcriptions_url, normalize_xai_stt_url, parse_deepgram_stt_response,
+    parse_gemini_stt_response, parse_openai_stt_response, percent_encode_query_value,
+    validate_deepgram_param, validate_openai_stt_field,
 };
 pub use traits::{
     AudioSink, CancelToken, ConversationEngine, MockAudioSink, ToolTurnDispatcher, TurnEvent,
@@ -109,10 +113,16 @@ pub use tts::SherpaKokoroTts;
 pub use tts::{KokoroTtsConfig, MockTts, TTS_OUTPUT_SAMPLE_RATE_HZ, TtsEngine, resample_to_16khz};
 pub use tts_cloud::{
     DEFAULT_CLOUD_TTS_CHUNK_SAMPLES_16KHZ, DEFAULT_ELEVENLABS_MODEL, DEFAULT_ELEVENLABS_VOICE_ID,
-    DEFAULT_OPENAI_TTS_MODEL, DEFAULT_OPENAI_TTS_VOICE, ELEVENLABS_API_BASE,
-    ElevenLabsOutputFormat, ElevenLabsTts, ElevenLabsTtsConfig, OPENAI_TTS_API_BASE,
-    OPENAI_TTS_PCM_RATE_HZ, OpenAiCompatTts, OpenAiCompatTtsConfig, build_elevenlabs_stream_url,
-    build_openai_tts_request_json, normalize_audio_speech_url, validate_elevenlabs_voice_id,
+    DEFAULT_GEMINI_TTS_MODEL, DEFAULT_GEMINI_TTS_VOICE, DEFAULT_OPENAI_TTS_MODEL,
+    DEFAULT_OPENAI_TTS_VOICE, DEFAULT_XAI_TTS_LANGUAGE, DEFAULT_XAI_TTS_SAMPLE_RATE_HZ,
+    DEFAULT_XAI_TTS_VOICE, ELEVENLABS_API_BASE, ElevenLabsOutputFormat, ElevenLabsTts,
+    ElevenLabsTtsConfig, GEMINI_TTS_DEFAULT_PCM_RATE_HZ, GEMINI_TTS_MAX_JSON_RESPONSE_BYTES,
+    GeminiTts, GeminiTtsConfig, OPENAI_TTS_API_BASE, OPENAI_TTS_PCM_RATE_HZ, OpenAiCompatTts,
+    OpenAiCompatTtsConfig, XaiTts, XaiTtsConfig, build_elevenlabs_stream_url,
+    build_gemini_tts_request_json, build_gemini_tts_stream_url, build_openai_tts_request_json,
+    build_xai_tts_request_json, normalize_audio_speech_url, normalize_xai_tts_url,
+    parse_pcm_sample_rate_from_mime, validate_elevenlabs_voice_id, validate_gemini_tts_voice,
+    validate_tts_identifier,
 };
 pub use turn::{TurnDecision, TurnDetector, VadSilenceConfig, VadSilenceTurnDetector};
 pub use vision::{

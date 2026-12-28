@@ -825,6 +825,28 @@ mod tests {
         assert!(!rendered.contains(dg_secret));
         assert!(!rendered.contains(gem_secret));
 
+        // Groq STT + Gemini TTS readiness (shared Gemini key from env, Groq missing -> set)
+        let groq_gem_cfg = PersistedCascadedConfig {
+            stt_provider: "groq".to_owned(),
+            stt_model: Some("whisper-large-v3-turbo".to_owned()),
+            llm_provider: "gemini".to_owned(),
+            llm_model: Some("gemini-4-neon".to_owned()),
+            tts_provider: "gemini".to_owned(),
+            tts_model: Some("gemini-3.8-flash-tts".to_owned()),
+            tts_voice: Some("Kore".to_owned()),
+            ..PersistedCascadedConfig::default()
+        };
+        let gg_status = build_cascaded_doctor_status(VoiceBackend::Cascaded, &groq_gem_cfg, &store);
+        assert_eq!(gg_status.listen.auth_source, "missing");
+        assert!(!gg_status.listen.ready);
+        assert_eq!(gg_status.speak.auth_source, "env");
+        assert!(gg_status.speak.ready);
+
+        set_key(&store.keys_path, ProviderKeyId::Groq, "gsk-doc-secret").expect("set groq");
+        let gg_ready = build_cascaded_doctor_status(VoiceBackend::Cascaded, &groq_gem_cfg, &store);
+        assert_eq!(gg_ready.listen.auth_source, "file");
+        assert!(gg_ready.listen.ready);
+
         let _ = fs::remove_dir_all(&root);
     }
 }
