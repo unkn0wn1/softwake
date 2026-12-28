@@ -398,7 +398,10 @@ fn handle_hud_moved<R: tauri::Runtime>(window: &tauri::Window<R>, pos: PhysicalP
     if pos.x <= MINIMIZED_COORD_THRESHOLD || pos.y <= MINIMIZED_COORD_THRESHOLD {
         return;
     }
-    if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+    if !window.is_visible().unwrap_or(false)
+        || window.is_minimized().unwrap_or(false)
+        || window.is_maximized().unwrap_or(false)
+    {
         return;
     }
 
@@ -448,21 +451,44 @@ fn handle_hud_moved<R: tauri::Runtime>(window: &tauri::Window<R>, pos: PhysicalP
     }
 }
 
-fn apply_hud_window_constraints<R: tauri::Runtime>(
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HudSizeConstraints {
+    min: Option<(f64, f64)>,
+    max: Option<(f64, f64)>,
+}
+
+fn hud_size_constraints(mode: HudMode, width: f64, height: f64) -> HudSizeConstraints {
+    match mode {
+        HudMode::Mini => HudSizeConstraints {
+            min: Some((width, height)),
+            max: Some((width, height)),
+        },
+        HudMode::Full => HudSizeConstraints {
+            min: Some((HUD_MIN_WIDTH, HUD_MIN_HEIGHT)),
+            max: None,
+        },
+    }
+}
+
+fn apply_hud_window_size_and_constraints<R: tauri::Runtime>(
     window: &tauri::WebviewWindow<R>,
     mode: HudMode,
+    width: f64,
+    height: f64,
 ) {
-    match mode {
-        HudMode::Mini => {
-            let _ = window.unmaximize();
-            let _ = window.set_resizable(false);
-            let _ = window.set_min_size(None::<LogicalSize<f64>>);
-        }
-        HudMode::Full => {
-            let _ = window.set_resizable(true);
-            let _ = window.set_min_size(Some(LogicalSize::new(HUD_MIN_WIDTH, HUD_MIN_HEIGHT)));
-        }
+    if mode == HudMode::Mini {
+        let _ = window.unmaximize();
     }
+    // Keep GTK3 resizable=true so programmatic set_size() is honored on X11 & Wayland;
+    // lock Mini-Bar user resizing via matching min/max size bounds instead.
+    let _ = window.set_resizable(true);
+    let _ = window.set_min_size(None::<LogicalSize<f64>>);
+    let _ = window.set_max_size(None::<LogicalSize<f64>>);
+    let _ = window.set_size(LogicalSize::new(width, height));
+
+    let bounds = hud_size_constraints(mode, width, height);
+    let _ = window.set_min_size(bounds.min.map(|(w, h)| LogicalSize::new(w, h)));
+    let _ = window.set_max_size(bounds.max.map(|(w, h)| LogicalSize::new(w, h)));
 }
 
 fn open_hud<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
@@ -477,7 +503,7 @@ fn open_hud<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let mut builder = WebviewWindowBuilder::new(app, "hud", WebviewUrl::App("hud.html".into()))
         .title("Softwake")
         .inner_size(width, height)
-        .resizable(mode == HudMode::Full)
+        .resizable(true)
         .decorations(false)
         .always_on_top(true)
         .skip_taskbar(true)
@@ -512,8 +538,7 @@ fn open_hud<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     }
 
     let window = builder.build()?;
-    apply_hud_window_constraints(&window, mode);
-    let _ = window.set_size(LogicalSize::new(width, height));
+    apply_hud_window_size_and_constraints(&window, mode, width, height);
     if let Some((x, y)) = initial_pos {
         let _ = window.set_position(LogicalPosition::new(x, y));
     }
@@ -542,23 +567,26 @@ pub(crate) fn apply_hud_mode<R: tauri::Runtime>(
     let (new_w, new_h) =
         resolved_hud_dimensions(new_mode, ConfirmExpansion::Collapsed, saved_full_size);
     let wayland = hud_pos::is_wayland();
+    let was_maximized = window.is_maximized().unwrap_or(false);
 
     let next_pos = if wayland {
         saved_pos
     } else {
-        let current_xy =
-            if window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false) {
-                window
-                    .outer_position()
-                    .ok()
-                    .filter(|p| p.x > MINIMIZED_COORD_THRESHOLD && p.y > MINIMIZED_COORD_THRESHOLD)
-                    .map(|p| {
-                        let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
-                        (f64::from(p.x) / scale, f64::from(p.y) / scale)
-                    })
-            } else {
-                None
-            };
+        let current_xy = if !was_maximized
+            && window.is_visible().unwrap_or(false)
+            && !window.is_minimized().unwrap_or(false)
+        {
+            window
+                .outer_position()
+                .ok()
+                .filter(|p| p.x > MINIMIZED_COORD_THRESHOLD && p.y > MINIMIZED_COORD_THRESHOLD)
+                .map(|p| {
+                    let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+                    (f64::from(p.x) / scale, f64::from(p.y) / scale)
+                })
+        } else {
+            None
+        };
         let (cur_x, cur_y, anchor_h) = current_xy.map_or_else(
             || {
                 let base_h =
@@ -589,8 +617,7 @@ pub(crate) fn apply_hud_mode<R: tauri::Runtime>(
         guard.suppress_move_until = Some(Instant::now() + PROGRAMMATIC_MOVE_GUARD);
     }
 
-    apply_hud_window_constraints(&window, new_mode);
-    let _ = window.set_size(LogicalSize::new(new_w, new_h));
+    apply_hud_window_size_and_constraints(&window, new_mode, new_w, new_h);
     if let Some((nx, ny)) = next_pos.filter(|_| !wayland) {
         let _ = window.set_position(LogicalPosition::new(f64::from(nx), f64::from(ny)));
     }
@@ -676,7 +703,7 @@ pub(crate) fn set_hud_confirm_expanded<R: tauri::Runtime>(
         guard.suppress_move_until = Some(Instant::now() + PROGRAMMATIC_MOVE_GUARD);
     }
 
-    let _ = window.set_size(LogicalSize::new(new_w, new_h));
+    apply_hud_window_size_and_constraints(&window, HudMode::Mini, new_w, new_h);
     if let Some((nx, ny)) = next_pos {
         let _ = window.set_position(LogicalPosition::new(nx, ny));
     }
@@ -724,8 +751,7 @@ pub(crate) fn show_hud_window<R: tauri::Runtime>(
         )
     };
     let (width, height) = resolved_hud_dimensions(mode, confirm_expansion, saved_full_size);
-    apply_hud_window_constraints(&window, mode);
-    let _ = window.set_size(LogicalSize::new(width, height));
+    apply_hud_window_size_and_constraints(&window, mode, width, height);
     if !hud_pos::is_wayland() {
         let (x, y) = match saved_pos {
             Some((sx, sy)) => {
@@ -989,6 +1015,41 @@ mod tests {
         assert_eq!(
             effective_hud_dimensions(HudMode::Full, ConfirmExpansion::Tall),
             (360.0, 460.0)
+        );
+    }
+
+    #[test]
+    fn hud_size_constraints_lock_mini_and_allow_full_resize() {
+        for expansion in [
+            ConfirmExpansion::Collapsed,
+            ConfirmExpansion::Standard,
+            ConfirmExpansion::Tall,
+        ] {
+            let (w, h) = effective_hud_dimensions(HudMode::Mini, expansion);
+            assert_eq!(
+                super::hud_size_constraints(HudMode::Mini, w, h),
+                super::HudSizeConstraints {
+                    min: Some((w, h)),
+                    max: Some((w, h)),
+                },
+                "Mini-Bar ({expansion:?}) must lock min == max == target"
+            );
+        }
+        assert_eq!(
+            super::hud_size_constraints(HudMode::Full, 360.0, 460.0),
+            super::HudSizeConstraints {
+                min: Some((340.0, 360.0)),
+                max: None,
+            },
+            "Full HUD must enforce 340x360 min and unbounded max"
+        );
+        assert_eq!(
+            super::hud_size_constraints(HudMode::Full, 640.0, 720.0),
+            super::HudSizeConstraints {
+                min: Some((340.0, 360.0)),
+                max: None,
+            },
+            "Custom Full HUD size still keeps 340x360 min and unbounded max"
         );
     }
 

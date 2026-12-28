@@ -1140,7 +1140,6 @@ function createToolPillRecord(callId, toolName, state) {
   metaEl.className = "tp-meta";
 
   const chev = createSvgElement("svg");
-  chev.className = "tp-chev";
   chev.setAttribute("class", "tp-chev");
   chev.setAttribute("width", "10");
   chev.setAttribute("height", "10");

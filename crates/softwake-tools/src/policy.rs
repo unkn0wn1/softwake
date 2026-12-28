@@ -668,7 +668,29 @@ fn is_key_prefix_token_byte(b: u8) -> bool {
 }
 
 fn is_secret_key_name(key: &str) -> bool {
+    const BENIGN_EXACT: &[&str] = &[
+        "max_tokens",
+        "max-tokens",
+        "max_output_tokens",
+        "max-output-tokens",
+        "max_completion_tokens",
+        "max-completion-tokens",
+        "output_tokens",
+        "output-tokens",
+        "input_tokens",
+        "input-tokens",
+        "prompt_tokens",
+        "prompt-tokens",
+        "total_tokens",
+        "total-tokens",
+        "token_count",
+        "token-count",
+        "cancel_token",
+        "cancel-token",
+    ];
     const SUFFIXES: &[&str] = &[
+        "_token",
+        "-token",
         "api_key",
         "api-key",
         "access_token",
@@ -677,11 +699,26 @@ fn is_secret_key_name(key: &str) -> bool {
         "auth-token",
         "private_key",
         "private-key",
+        "secret_key",
+        "secret-key",
         "secret",
         "password",
+        "passwd",
     ];
     let lower = key.to_ascii_lowercase();
-    SUFFIXES.iter().any(|suffix| lower.ends_with(suffix))
+    let trimmed = lower.trim_start_matches('-');
+    if trimmed.is_empty()
+        || BENIGN_EXACT.contains(&trimmed)
+        || trimmed.ends_with("_tokens")
+        || trimmed.ends_with("-tokens")
+        || trimmed.ends_with("_token_count")
+        || trimmed.ends_with("-token-count")
+        || trimmed.ends_with("_cancel_token")
+        || trimmed.ends_with("-cancel-token")
+    {
+        return false;
+    }
+    trimmed == "token" || SUFFIXES.iter().any(|suffix| trimmed.ends_with(suffix))
 }
 
 fn scrub_pem_private_keys(input: &str) -> String {
@@ -732,20 +769,25 @@ fn scrub_header_secrets(input: &str) -> String {
             Some(("x-goog-api-key:".len(), false))
         } else if rest_lower.starts_with("xi-api-key:") {
             Some(("xi-api-key:".len(), false))
+        } else if rest_lower.starts_with("x-api-key:") {
+            Some(("x-api-key:".len(), false))
         } else {
             None
         };
 
-        if let Some((hdr_len, expect_bearer)) = matched_header {
+        if let Some((hdr_len, expect_auth_scheme)) = matched_header {
             let mut pos = i + hdr_len;
             while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
                 pos += 1;
             }
-            let valid = if expect_bearer {
-                if lower[pos..].starts_with("bearer") {
-                    let after_bearer = pos + "bearer".len();
-                    if after_bearer < bytes.len() && matches!(bytes[after_bearer], b' ' | b'\t') {
-                        pos = after_bearer;
+            let valid = if expect_auth_scheme {
+                let scheme_len = ["bearer", "token", "basic"]
+                    .iter()
+                    .find_map(|scheme| lower[pos..].starts_with(scheme).then_some(scheme.len()));
+                if let Some(len) = scheme_len {
+                    let after_scheme = pos + len;
+                    if after_scheme < bytes.len() && matches!(bytes[after_scheme], b' ' | b'\t') {
+                        pos = after_scheme;
                         while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
                             pos += 1;
                         }
@@ -784,6 +826,7 @@ fn scrub_prefixed_tokens(input: &str) -> String {
     const PREFIXES: &[(&str, usize)] = &[
         ("github_pat_", 8),
         ("sk-", 8),
+        ("sk_", 8),
         ("xai-", 8),
         ("AIza", 12),
         ("gsk_", 8),
@@ -911,10 +954,23 @@ fn try_scrub_env_secret_assignment(
         return None;
     }
     let val_start = key_end + 1;
+    let mut scan_start = val_start;
     if val_start < bytes.len() && input[val_start..].starts_with(REDACTED_MARKER) {
-        let end = val_start + REDACTED_MARKER.len();
-        out.push_str(&input[i..end]);
-        return Some(end);
+        let after_marker = val_start + REDACTED_MARKER.len();
+        let is_standalone = after_marker >= bytes.len()
+            || bytes[after_marker].is_ascii_whitespace()
+            || matches!(
+                bytes[after_marker],
+                b';' | b',' | b')' | b']' | b'}' | b'"' | b'\''
+            );
+        if is_standalone {
+            out.push_str(&input[i..after_marker]);
+            return Some(after_marker);
+        }
+        // A prefix inside the value was already replaced with `[REDACTED]`,
+        // followed by trailing unredacted secret suffix (e.g. `[REDACTED]/tail`).
+        // Continue scanning past the marker so the entire assignment becomes one `[REDACTED]`.
+        scan_start = after_marker;
     }
     if val_start < bytes.len() && matches!(bytes[val_start], b'"' | b'\'') {
         let quote = bytes[val_start];
@@ -942,7 +998,7 @@ fn try_scrub_env_secret_assignment(
         && !bytes[val_start].is_ascii_whitespace()
         && !matches!(bytes[val_start], b';' | b',' | b')' | b']' | b'}')
     {
-        let mut val_end = val_start;
+        let mut val_end = scan_start;
         while val_end < bytes.len()
             && !bytes[val_end].is_ascii_whitespace()
             && !matches!(
@@ -1564,6 +1620,67 @@ mod tests {
         assert!(scrubbed.contains("Authorization: Bearer [REDACTED]"));
         assert!(scrubbed.contains("MY_SECRET=[REDACTED]"));
         assert!(scrubbed.contains("DB_PASSWORD=\"[REDACTED]\""));
+
+        // Repros from adversarial review: bare TOKEN, GH_TOKEN, SECRET_KEY, PASSWD,
+        // partial-prefix suffix (`OPENAI_API_KEY=sk-12345678/remaining_secret`),
+        // x-api-key, Authorization: Token/Basic, sk_ prefix, and benign token counts preserved.
+        let extra_sample = concat!(
+            "export TOKEN=baretok9988 && GH_TOKEN=gho_xyz98765 && SECRET_KEY=topsecretkey99 && ",
+            "MY_PASSWD=hunter99 && OPENAI_API_KEY=sk-12345678/remaining_secret ",
+            "-H 'x-api-key: raw_anthropic_key_77' ",
+            "-H 'Authorization: Token 0123456789abcdef0123456789abcdef01234567' ",
+            "-H 'Authorization: Basic dXNlcjpzZWNyZXQ=' ",
+            "eleven=sk_live_elevenlabs9988 ",
+            "max_tokens=4096 output_tokens=1024 input_tokens=512 prompt_tokens=200 ",
+            "token_count=42 cancel_token=false"
+        );
+        let scrubbed_extra = super::scrub_tool_text(extra_sample, &[]);
+        for forbidden in [
+            "baretok9988",
+            "gho_xyz98765",
+            "topsecretkey99",
+            "hunter99",
+            "sk-12345678",
+            "remaining_secret",
+            "raw_anthropic_key_77",
+            "0123456789abcdef0123456789abcdef01234567",
+            "dXNlcjpzZWNyZXQ=",
+            "sk_live_elevenlabs9988",
+        ] {
+            assert!(
+                !scrubbed_extra.contains(forbidden),
+                "leaked `{forbidden}` in:\n{scrubbed_extra}"
+            );
+        }
+        assert!(
+            scrubbed_extra.contains("OPENAI_API_KEY=[REDACTED] "),
+            "{scrubbed_extra}"
+        );
+        assert!(
+            scrubbed_extra.contains("Authorization: Token [REDACTED]"),
+            "{scrubbed_extra}"
+        );
+        assert!(
+            scrubbed_extra.contains("Authorization: Basic [REDACTED]"),
+            "{scrubbed_extra}"
+        );
+        assert!(
+            scrubbed_extra.contains("x-api-key: [REDACTED]"),
+            "{scrubbed_extra}"
+        );
+        for benign in [
+            "max_tokens=4096",
+            "output_tokens=1024",
+            "input_tokens=512",
+            "prompt_tokens=200",
+            "token_count=42",
+            "cancel_token=false",
+        ] {
+            assert!(
+                scrubbed_extra.contains(benign),
+                "benign `{benign}` must NOT be redacted in:\n{scrubbed_extra}"
+            );
+        }
     }
 
     #[test]

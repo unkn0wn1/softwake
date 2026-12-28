@@ -1039,7 +1039,14 @@ where
                         on_event(TurnEvent::TurnCancelled);
                         return Ok(TurnOutcome::Cancelled);
                     }
-                    Err(_err) => {
+                    Err(err) => {
+                        let is_worker_panic = matches!(
+                            &err,
+                            VoiceError::Llm(msg) if msg.starts_with("pipelined LLM streaming worker")
+                        );
+                        if !matches!(err, VoiceError::Llm(_)) || is_worker_panic {
+                            return Err(err);
+                        }
                         if cancel.is_cancelled() || audio_out.current_generation() != generation {
                             if speaking_started {
                                 let prefix = interrupted_spoken_prefix(
@@ -2543,5 +2550,123 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, TurnEvent::TurnCancelled))
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn max_tool_steps_synthesis_propagates_tts_error_and_producer_panic_without_swallowing() {
+        use crate::llm::{ChatMessage, LlmBackend, LlmStepOutput, ToolChoice};
+        use crate::traits::VoiceError;
+        use crate::tts::TtsEngine;
+
+        struct PanicOnSynthLlm {
+            step: usize,
+        }
+        impl LlmBackend for PanicOnSynthLlm {
+            fn stream_chat(
+                &mut self,
+                _messages: &[ChatMessage],
+                _cancel: &CancelToken,
+                _on_delta: &mut dyn FnMut(&str),
+            ) -> Result<String, VoiceError> {
+                unreachable!()
+            }
+            fn stream_chat_with_tool_choice(
+                &mut self,
+                _messages: &[ChatMessage],
+                _tools: &[ToolDefinition],
+                _tool_choice: ToolChoice,
+                _cancel: &CancelToken,
+                _on_delta: &mut dyn FnMut(&str),
+            ) -> Result<LlmStepOutput, VoiceError> {
+                let idx = self.step;
+                self.step += 1;
+                if idx == 0 {
+                    Ok(LlmStepOutput {
+                        content: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "call_1".to_owned(),
+                            name: "orca_status".to_owned(),
+                            arguments: "{}".to_owned(),
+                        }],
+                    })
+                } else {
+                    panic!("simulated synthesis worker panic");
+                }
+            }
+        }
+        struct FailingTts;
+        impl TtsEngine for FailingTts {
+            fn synthesize_16khz(
+                &mut self,
+                _text: &str,
+                _cancel: &CancelToken,
+                _on_chunk: &mut dyn FnMut(&[f32]) -> Result<(), VoiceError>,
+            ) -> Result<(), VoiceError> {
+                Err(VoiceError::Tts("audio device unavailable".to_owned()))
+            }
+        }
+
+        // 1. Producer panic during max_tool_steps synthesis must propagate Err(VoiceError::Llm), not TurnCancelled.
+        let mut panic_engine = LocalConversationEngine::new(
+            MockStt::with_fixed("Check panic"),
+            PanicOnSynthLlm { step: 0 },
+            MockTts::new(1, 160),
+        )
+        .with_tool_dispatcher(Box::new(MockToolDispatcher {
+            defs: sample_tool_defs(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            cancel_after_first: false,
+        }))
+        .with_max_tool_steps(1);
+        let mut sink = MockAudioSink::new();
+        let panic_err = panic_engine
+            .run_turn(
+                &[0.1; 800],
+                "sys",
+                &CancelToken::new(),
+                &mut sink,
+                &mut |_| {},
+            )
+            .expect_err("synthesis producer panic must propagate as Err");
+        assert!(
+            matches!(panic_err, VoiceError::Llm(ref m) if m.contains("panicked")),
+            "got {panic_err:?}"
+        );
+
+        // 2. TTS error during max_tool_steps synthesis must propagate Err(VoiceError::Tts), not TurnCancelled.
+        let llm_ok = MockLlm::from_steps(vec![
+            MockLlmStep::tool_calls(
+                Vec::<String>::new(),
+                vec![ToolCall {
+                    id: "call_1".to_owned(),
+                    name: "orca_status".to_owned(),
+                    arguments: "{}".to_owned(),
+                }],
+            ),
+            MockLlmStep::text(["Everything looks clean."]),
+        ]);
+        let mut tts_err_engine = LocalConversationEngine::new(
+            MockStt::with_fixed("Check tts error"),
+            llm_ok,
+            FailingTts,
+        )
+        .with_tool_dispatcher(Box::new(MockToolDispatcher {
+            defs: sample_tool_defs(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            cancel_after_first: false,
+        }))
+        .with_max_tool_steps(1);
+        let mut sink2 = MockAudioSink::new();
+        let tts_err = tts_err_engine
+            .run_turn(
+                &[0.1; 800],
+                "sys",
+                &CancelToken::new(),
+                &mut sink2,
+                &mut |_| {},
+            )
+            .expect_err("synthesis TTS error must propagate as Err");
+        assert!(matches!(tts_err, VoiceError::Tts(_)), "got {tts_err:?}");
     }
 }

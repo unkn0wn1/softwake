@@ -60,9 +60,19 @@ pub(crate) fn gemini_thinking_config(model: &str) -> Option<Value> {
     if version_token.is_empty() {
         return None;
     }
+    let suffix = &rest[version_token.len()..];
+    if !suffix.is_empty() && !suffix.starts_with('-') {
+        return None;
+    }
     let mut parts = version_token.split('.');
     let major: u32 = parts.next()?.parse().ok()?;
-    let minor: Option<u32> = parts.next().and_then(|s| s.parse().ok());
+    let minor: Option<u32> = match parts.next() {
+        Some(s) => Some(s.parse().ok()?),
+        None => None,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
 
     if major >= 3 {
         Some(json!({ "thinkingLevel": "low" }))
@@ -1258,6 +1268,10 @@ mod tests {
         assert_eq!(gemini_thinking_config("gemini-2.0-flash"), None);
         assert_eq!(gemini_thinking_config("gemini-1.5-pro"), None);
         assert_eq!(gemini_thinking_config("custom-model"), None);
+        assert_eq!(gemini_thinking_config("gemini-3foo"), None);
+        assert_eq!(gemini_thinking_config("gemini-2.5bar"), None);
+        assert_eq!(gemini_thinking_config("gemini-2.5.1-flash"), None);
+        assert_eq!(gemini_thinking_config("gemini-2."), None);
     }
 
     #[test]
