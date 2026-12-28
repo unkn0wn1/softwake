@@ -205,6 +205,7 @@ impl Pcm16StreamDecoder {
         cancel: &CancelToken,
         on_chunk: &mut dyn FnMut(&[f32]) -> Result<(), VoiceError>,
     ) -> Result<(), VoiceError> {
+        cancel.check()?;
         // Any stray trailing odd byte at EOF cannot form a full s16le sample.
         self.carry = None;
         self.drain_full_chunks(cancel, on_chunk)?;
@@ -1461,6 +1462,7 @@ impl TtsEngine for GeminiTts {
             }
         }
 
+        cancel.check()?;
         if let Some((_, mut dec)) = decoder {
             dec.finish(cancel, on_chunk)?;
         }

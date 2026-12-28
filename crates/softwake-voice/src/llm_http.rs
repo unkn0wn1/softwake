@@ -1255,7 +1255,10 @@ impl CancellableHttpStream {
                         )));
                     }
                 }
-                Err(RecvTimeoutError::Disconnected) => return Ok(None),
+                Err(RecvTimeoutError::Disconnected) => {
+                    cancel.check()?;
+                    return Ok(None);
+                }
             }
         }
     }
@@ -1723,7 +1726,10 @@ pub(crate) fn read_line_cancellable_for<R: BufRead>(
     loop {
         cancel.check()?;
         match reader.read_line(line) {
-            Ok(0) => return Ok(!line.is_empty()),
+            Ok(0) => {
+                cancel.check()?;
+                return Ok(!line.is_empty());
+            }
             Ok(_) => {
                 *last_activity = Instant::now();
                 return Ok(true);
