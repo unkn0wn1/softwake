@@ -19,15 +19,18 @@ use softwake_voice::{
     ANTHROPIC_API_BASE, AnthropicLlmClient, AnthropicLlmConfig, AudioSink, BearerResolver,
     CancelToken, ConversationEngineConfig, DEEPGRAM_API_BASE, DEFAULT_ANTHROPIC_MODEL,
     DEFAULT_DEEPGRAM_STT_MODEL, DEFAULT_ELEVENLABS_MODEL, DEFAULT_ELEVENLABS_VOICE_ID,
-    DEFAULT_GEMINI_LLM_MODEL, DEFAULT_OPENAI_STT_MODEL, DEFAULT_OPENAI_TTS_MODEL,
-    DEFAULT_OPENAI_TTS_VOICE, DeepgramStt, DeepgramSttConfig, ELEVENLABS_API_BASE, ElevenLabsTts,
-    ElevenLabsTtsConfig, EnvLookup, GEMINI_API_BASE, GeminiLlmClient, GeminiLlmConfig,
-    OPENAI_STT_API_BASE, OPENAI_TTS_API_BASE, OpenAiCompatLlmClient, OpenAiCompatLlmConfig,
-    OpenAiCompatStt, OpenAiCompatSttConfig, OpenAiCompatTts, OpenAiCompatTtsConfig, ProviderKeyId,
+    DEFAULT_GEMINI_LLM_MODEL, DEFAULT_GEMINI_STT_MODEL, DEFAULT_GEMINI_TTS_MODEL,
+    DEFAULT_GEMINI_TTS_VOICE, DEFAULT_GROQ_STT_MODEL, DEFAULT_OPENAI_STT_MODEL,
+    DEFAULT_OPENAI_TTS_MODEL, DEFAULT_OPENAI_TTS_VOICE, DEFAULT_XAI_STT_MODEL,
+    DEFAULT_XAI_TTS_VOICE, DeepgramStt, DeepgramSttConfig, ELEVENLABS_API_BASE, ElevenLabsTts,
+    ElevenLabsTtsConfig, EnvLookup, GEMINI_API_BASE, GROQ_STT_API_BASE, GeminiLlmClient,
+    GeminiLlmConfig, GeminiStt, GeminiSttConfig, GeminiTts, GeminiTtsConfig, OPENAI_STT_API_BASE,
+    OPENAI_TTS_API_BASE, OpenAiCompatLlmClient, OpenAiCompatLlmConfig, OpenAiCompatStt,
+    OpenAiCompatSttConfig, OpenAiCompatTts, OpenAiCompatTtsConfig, ProviderKeyId,
     ProviderKeySource, ProviderKeyStatus, SttEngine, ToolTurnDispatcher, TtsEngine, TurnEvent,
-    TurnOutcome, UreqXaiTransport, VoiceError, XAI_API_BASE, XAI_S2S_DEFAULT_VOICE,
-    all_provider_key_statuses, bearer_resolver_with_hooks, provider_key_status, provider_keys_path,
-    system_env_lookup, xai_auth_path,
+    TurnOutcome, UreqXaiTransport, VoiceError, XAI_API_BASE, XaiStt, XaiSttConfig, XaiTts,
+    XaiTtsConfig, all_provider_key_statuses, bearer_resolver_with_hooks, provider_key_status,
+    provider_keys_path, system_env_lookup, xai_auth_path,
 };
 
 use crate::config::PersistedCascadedConfig;
@@ -49,12 +52,6 @@ pub const DEFAULT_OPENAI_LLM_MODEL: &str = "gpt-4o-mini";
 
 /// Default `OpenRouter` chat model used when `llm_provider == "openrouter"` and `llm_model` is unset.
 pub const DEFAULT_OPENROUTER_LLM_MODEL: &str = "openai/gpt-4o-mini";
-
-/// Default xAI STT model used when `stt_provider == "xai"` and `stt_model` is unset.
-pub const DEFAULT_XAI_STT_MODEL: &str = "whisper-1";
-
-/// Default xAI TTS model used when `tts_provider == "xai"` and `tts_model` is unset.
-pub const DEFAULT_XAI_TTS_MODEL: &str = "tts-1";
 
 /// Paths and environment lookup hook backing `provider-keys.json` and `xai-auth.json`.
 ///
@@ -120,7 +117,7 @@ impl ProviderKeyStoreConfig {
         })
     }
 
-    /// Inspect read-only statuses for all 7 supported providers (zero network I/O).
+    /// Inspect read-only statuses for all 8 supported providers (zero network I/O).
     #[must_use]
     pub fn all_statuses(&self) -> Vec<ProviderKeyStatus> {
         all_provider_key_statuses(&self.keys_path, &self.xai_auth_path, |var| {
@@ -128,7 +125,7 @@ impl ProviderKeyStoreConfig {
         })
     }
 
-    /// Convert all 7 provider statuses to wire [`ProviderKeyStatusDto`]s (zero secrets).
+    /// Convert all 8 provider statuses to wire [`ProviderKeyStatusDto`]s (zero secrets).
     #[must_use]
     pub fn all_status_dtos(&self) -> Vec<ProviderKeyStatusDto> {
         self.all_statuses()
@@ -183,6 +180,8 @@ pub fn required_stt_provider_key(stt_provider: &str) -> Option<ProviderKeyId> {
     match stt_provider.trim().to_ascii_lowercase().as_str() {
         "openai" => Some(ProviderKeyId::OpenAi),
         "xai" => Some(ProviderKeyId::Xai),
+        "gemini" => Some(ProviderKeyId::Gemini),
+        "groq" => Some(ProviderKeyId::Groq),
         "deepgram" => Some(ProviderKeyId::Deepgram),
         _ => None,
     }
@@ -207,6 +206,7 @@ pub fn required_tts_provider_key(tts_provider: &str) -> Option<ProviderKeyId> {
     match tts_provider.trim().to_ascii_lowercase().as_str() {
         "openai" => Some(ProviderKeyId::OpenAi),
         "xai" => Some(ProviderKeyId::Xai),
+        "gemini" => Some(ProviderKeyId::Gemini),
         "elevenlabs" => Some(ProviderKeyId::ElevenLabs),
         _ => None,
     }
@@ -219,6 +219,7 @@ const fn provider_article_and_name(provider: ProviderKeyId) -> (&'static str, &'
         ProviderKeyId::Gemini => ("a", "Gemini"),
         ProviderKeyId::OpenRouter => ("an", "OpenRouter"),
         ProviderKeyId::Xai => ("an", "xAI"),
+        ProviderKeyId::Groq => ("a", "Groq"),
         ProviderKeyId::Deepgram => ("a", "Deepgram"),
         ProviderKeyId::ElevenLabs => ("an", "ElevenLabs"),
     }
@@ -523,9 +524,31 @@ impl SwappableConversationEngine {
             "xai" => {
                 let base = cfg.stt_base_url.as_deref().unwrap_or(XAI_API_BASE);
                 let model = cfg.stt_model.as_deref().unwrap_or(DEFAULT_XAI_STT_MODEL);
-                let mut stt_cfg = OpenAiCompatSttConfig::for_endpoint(base)
+                let mut stt_cfg = XaiSttConfig::for_endpoint(base)
                     .with_model(model)
                     .with_bearer_resolver(self.key_store.bearer_resolver(ProviderKeyId::Xai));
+                if let Some(lang) = cfg.stt_language.as_deref() {
+                    stt_cfg = stt_cfg.with_language(lang);
+                }
+                Ok(BoxStt(Box::new(XaiStt::new(stt_cfg))))
+            }
+            "gemini" => {
+                let base = cfg.stt_base_url.as_deref().unwrap_or(GEMINI_API_BASE);
+                let model = cfg.stt_model.as_deref().unwrap_or(DEFAULT_GEMINI_STT_MODEL);
+                let mut stt_cfg = GeminiSttConfig::for_base(base)
+                    .with_model(model)
+                    .with_bearer_resolver(self.key_store.bearer_resolver(ProviderKeyId::Gemini));
+                if let Some(lang) = cfg.stt_language.as_deref() {
+                    stt_cfg = stt_cfg.with_language(lang);
+                }
+                Ok(BoxStt(Box::new(GeminiStt::new(stt_cfg))))
+            }
+            "groq" => {
+                let base = cfg.stt_base_url.as_deref().unwrap_or(GROQ_STT_API_BASE);
+                let model = cfg.stt_model.as_deref().unwrap_or(DEFAULT_GROQ_STT_MODEL);
+                let mut stt_cfg = OpenAiCompatSttConfig::for_endpoint(base)
+                    .with_model(model)
+                    .with_bearer_resolver(self.key_store.bearer_resolver(ProviderKeyId::Groq));
                 if let Some(lang) = cfg.stt_language.as_deref() {
                     stt_cfg = stt_cfg.with_language(lang);
                 }
@@ -646,13 +669,21 @@ impl SwappableConversationEngine {
             }
             "xai" => {
                 let base = cfg.tts_base_url.as_deref().unwrap_or(XAI_API_BASE);
-                let model = cfg.tts_model.as_deref().unwrap_or(DEFAULT_XAI_TTS_MODEL);
-                let voice = cfg.tts_voice.as_deref().unwrap_or(XAI_S2S_DEFAULT_VOICE);
-                let tts_cfg = OpenAiCompatTtsConfig::for_endpoint(base)
-                    .with_model(model)
-                    .with_voice(voice)
+                let voice = cfg.tts_voice.as_deref().unwrap_or(DEFAULT_XAI_TTS_VOICE);
+                let tts_cfg = XaiTtsConfig::for_endpoint(base)
+                    .with_voice_id(voice)
                     .with_bearer_resolver(self.key_store.bearer_resolver(ProviderKeyId::Xai));
-                Ok(BoxTts(Box::new(OpenAiCompatTts::new(tts_cfg))))
+                Ok(BoxTts(Box::new(XaiTts::new(tts_cfg))))
+            }
+            "gemini" => {
+                let base = cfg.tts_base_url.as_deref().unwrap_or(GEMINI_API_BASE);
+                let model = cfg.tts_model.as_deref().unwrap_or(DEFAULT_GEMINI_TTS_MODEL);
+                let voice = cfg.tts_voice.as_deref().unwrap_or(DEFAULT_GEMINI_TTS_VOICE);
+                let tts_cfg = GeminiTtsConfig::for_base(base)
+                    .with_model(model)
+                    .with_voice_name(voice)
+                    .with_bearer_resolver(self.key_store.bearer_resolver(ProviderKeyId::Gemini));
+                Ok(BoxTts(Box::new(GeminiTts::new(tts_cfg))))
             }
             "elevenlabs" => {
                 let base = cfg.tts_base_url.as_deref().unwrap_or(ELEVENLABS_API_BASE);
@@ -946,6 +977,30 @@ mod tests {
         // Save ElevenLabs -> all three stages pass!
         set_key(&store.keys_path, ProviderKeyId::ElevenLabs, "el-key-1").expect("set el");
         validate_cascaded_credentials(&cloud_fast, &store).expect("all keys configured");
+
+        // Groq STT + Gemini TTS: Groq fails until GROQ_API_KEY is configured; Gemini reuses shared key!
+        let groq_gemini = PersistedCascadedConfig {
+            stt_provider: "groq".to_owned(),
+            llm_provider: "gemini".to_owned(),
+            tts_provider: "gemini".to_owned(),
+            ..hybrid.clone()
+        };
+        let groq_err =
+            validate_cascaded_credentials(&groq_gemini, &store).expect_err("missing groq");
+        assert!(groq_err.contains("Listen"), "{groq_err}");
+        assert!(groq_err.contains("Groq"), "{groq_err}");
+        set_key(&store.keys_path, ProviderKeyId::Groq, "gsk-key-1").expect("set groq");
+        validate_cascaded_credentials(&groq_gemini, &store)
+            .expect("groq + shared gemini key passes");
+
+        // Gemini STT + Gemini LLM + Gemini TTS all reuse single Gemini key.
+        let all_gemini = PersistedCascadedConfig {
+            stt_provider: "gemini".to_owned(),
+            llm_provider: "gemini".to_owned(),
+            tts_provider: "gemini".to_owned(),
+            ..hybrid.clone()
+        };
+        validate_cascaded_credentials(&all_gemini, &store).expect("all-gemini passes");
 
         // All-local cascaded + custom-openai require zero cloud keys.
         let all_local = PersistedCascadedConfig {

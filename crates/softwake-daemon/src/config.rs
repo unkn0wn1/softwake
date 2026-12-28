@@ -28,7 +28,7 @@ use softwake_voice::{
     DEFAULT_GEMINI_VISION_MODEL, DEFAULT_MAX_TOOL_STEPS, DEFAULT_XAI_VISION_MODEL, MAX_TOOL_STEPS,
     MIN_TOOL_STEPS, has_gemini_credentials, is_gemini_model_id, is_xai_model_id,
     validate_deepgram_param, validate_elevenlabs_voice_id, validate_gemini_model_id,
-    validate_openai_stt_field,
+    validate_gemini_tts_voice, validate_openai_stt_field, validate_tts_identifier,
 };
 use softwake_wake::{
     DEFAULT_HIBERNATE_PHRASES, DEFAULT_SLEEP_PHRASES, DEFAULT_WAKE_PHRASES, DefaultPhrases,
@@ -127,6 +127,8 @@ pub const CASCADED_STT_PROVIDERS: &[&str] = &[
     "local-moonshine",
     "openai",
     "xai",
+    "gemini",
+    "groq",
     "deepgram",
     "custom-openai",
 ];
@@ -147,6 +149,7 @@ pub const CASCADED_TTS_PROVIDERS: &[&str] = &[
     "local-kokoro",
     "openai",
     "xai",
+    "gemini",
     "elevenlabs",
     "custom-openai",
 ];
@@ -1050,8 +1053,12 @@ pub fn validate_cascaded(cfg: &PersistedCascadedConfig) -> Result<(), String> {
     if let Some(model) = cfg.stt_model.as_deref() {
         validate_no_control_chars("stt_model", model)?;
         match stt.as_str() {
-            "openai" | "xai" | "custom-openai" => {
+            "openai" | "xai" | "groq" | "custom-openai" => {
                 validate_openai_stt_field("model", model).map_err(|err| err.to_string())?;
+            }
+            "gemini" => {
+                validate_gemini_model_id(model)
+                    .map_err(|err| format!("cascaded stt_model invalid: {err}"))?;
             }
             "deepgram" => {
                 validate_deepgram_param("model", model.trim()).map_err(|err| err.to_string())?;
@@ -1062,7 +1069,7 @@ pub fn validate_cascaded(cfg: &PersistedCascadedConfig) -> Result<(), String> {
     if let Some(lang) = cfg.stt_language.as_deref() {
         validate_no_control_chars("stt_language", lang)?;
         match stt.as_str() {
-            "openai" | "xai" | "custom-openai" => {
+            "openai" | "xai" | "groq" | "custom-openai" => {
                 validate_openai_stt_field("language", lang).map_err(|err| err.to_string())?;
             }
             "deepgram" => {
@@ -1084,12 +1091,27 @@ pub fn validate_cascaded(cfg: &PersistedCascadedConfig) -> Result<(), String> {
     // Validate TTS fields.
     if let Some(model) = cfg.tts_model.as_deref() {
         validate_no_control_chars("tts_model", model)?;
+        if tts == "gemini" {
+            validate_gemini_model_id(model)
+                .map_err(|err| format!("cascaded tts_model invalid: {err}"))?;
+        }
     }
     if let Some(voice) = cfg.tts_voice.as_deref() {
         validate_no_control_chars("tts_voice", voice)?;
-        if tts == "elevenlabs" {
-            validate_elevenlabs_voice_id(voice)
-                .map_err(|err| format!("cascaded tts_voice invalid: {err}"))?;
+        match tts.as_str() {
+            "elevenlabs" => {
+                validate_elevenlabs_voice_id(voice)
+                    .map_err(|err| format!("cascaded tts_voice invalid: {err}"))?;
+            }
+            "gemini" => {
+                validate_gemini_tts_voice(voice)
+                    .map_err(|err| format!("cascaded tts_voice invalid: {err}"))?;
+            }
+            "xai" => {
+                validate_tts_identifier("xAI TTS voice_id", voice)
+                    .map_err(|err| format!("cascaded tts_voice invalid: {err}"))?;
+            }
+            _ => {}
         }
     }
 
@@ -1940,6 +1962,28 @@ mod tests {
     fn validate_cascaded_rejects_unknown_providers_bad_urls_traversal_and_ctrl_chars() {
         let base = PersistedCascadedConfig::default();
 
+        // Valid Gemini STT/TTS and Groq STT accepted.
+        validate_cascaded(&PersistedCascadedConfig {
+            stt_provider: "groq".to_owned(),
+            stt_model: Some("whisper-large-v3-turbo".to_owned()),
+            llm_provider: "gemini".to_owned(),
+            llm_model: Some("gemini-4-neon".to_owned()),
+            tts_provider: "gemini".to_owned(),
+            tts_model: Some("gemini-3.8-flash-tts".to_owned()),
+            tts_voice: Some("Kore".to_owned()),
+            ..base.clone()
+        })
+        .expect("valid groq + gemini cascaded");
+        validate_cascaded(&PersistedCascadedConfig {
+            stt_provider: "gemini".to_owned(),
+            stt_model: Some("gemini-4-neon".to_owned()),
+            llm_provider: "xai".to_owned(),
+            tts_provider: "xai".to_owned(),
+            tts_voice: Some("eve".to_owned()),
+            ..base.clone()
+        })
+        .expect("valid gemini stt + xai tts");
+
         // Valid custom-openai and local-llama URLs accepted.
         validate_cascaded(&PersistedCascadedConfig {
             stt_provider: "custom-openai".to_owned(),
@@ -2008,7 +2052,12 @@ mod tests {
                 tts_base_url: Some("https://user:pass@tts.example.com?foo=1".to_owned()),
                 ..base.clone()
             },
-            // Gemini path traversal / query injection
+            // Gemini path traversal / query injection across STT, LLM, and TTS
+            PersistedCascadedConfig {
+                stt_provider: "gemini".to_owned(),
+                stt_model: Some("../evil:generateContent".to_owned()),
+                ..base.clone()
+            },
             PersistedCascadedConfig {
                 llm_provider: "gemini".to_owned(),
                 llm_model: Some("../other:generate".to_owned()),
@@ -2017,6 +2066,21 @@ mod tests {
             PersistedCascadedConfig {
                 llm_provider: "gemini".to_owned(),
                 llm_model: Some("gemini-4-neon?key=leak".to_owned()),
+                ..base.clone()
+            },
+            PersistedCascadedConfig {
+                tts_provider: "gemini".to_owned(),
+                tts_model: Some("gemini-3.8-flash-tts?key=leak".to_owned()),
+                ..base.clone()
+            },
+            PersistedCascadedConfig {
+                tts_provider: "gemini".to_owned(),
+                tts_voice: Some("Kore\nInjected".to_owned()),
+                ..base.clone()
+            },
+            PersistedCascadedConfig {
+                stt_provider: "groq".to_owned(),
+                stt_model: Some("whisper-large-v3-turbo\r\nBad".to_owned()),
                 ..base.clone()
             },
             // ElevenLabs bad voice ID (traversal / slash / control char)
