@@ -20,9 +20,10 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::llm::BearerResolver;
+use crate::llm_gemini::gemini_thinking_config;
 use crate::llm_http::{
     HttpErrorKind, collect_secrets, debug_redacted_headers, post_stream_cancellable,
     redact_secrets, resolve_credential,
@@ -51,6 +52,9 @@ pub const DEFAULT_XAI_STT_MODEL: &str = "grok-voice-transcribe-2.0";
 
 /// Default Google Gemini speech-to-text model identifier.
 pub const DEFAULT_GEMINI_STT_MODEL: &str = "gemini-4-neon";
+
+/// Default `maxOutputTokens` for Google Gemini multimodal audio transcription.
+pub const DEFAULT_GEMINI_STT_MAX_OUTPUT_TOKENS: u32 = 4096;
 
 /// Default Deepgram API base URL.
 pub const DEEPGRAM_API_BASE: &str = "https://api.deepgram.com";
@@ -1078,7 +1082,11 @@ pub fn build_gemini_stt_url(api_base: &str, model: &str) -> Result<String, Voice
 
 /// Build the JSON request payload for Google Gemini multimodal audio transcription.
 #[must_use]
-pub fn build_gemini_stt_request_json(wav_bytes: &[u8], language: Option<&str>) -> Value {
+pub fn build_gemini_stt_request_json(
+    model: &str,
+    wav_bytes: &[u8],
+    language: Option<&str>,
+) -> Value {
     let mut instruction = String::from(
         "Transcribe the spoken audio accurately. Return only the verbatim transcript text with no extra commentary.",
     );
@@ -1086,6 +1094,15 @@ pub fn build_gemini_stt_request_json(wav_bytes: &[u8], language: Option<&str>) -
         let _ = write!(instruction, " Spoken language hint: {lang}.");
     }
     let encoded_wav = BASE64_STANDARD.encode(wav_bytes);
+    let mut gen_cfg = Map::new();
+    gen_cfg.insert(
+        "maxOutputTokens".to_owned(),
+        Value::from(DEFAULT_GEMINI_STT_MAX_OUTPUT_TOKENS),
+    );
+    if let Some(thinking_cfg) = gemini_thinking_config(model) {
+        gen_cfg.insert("thinkingConfig".to_owned(), thinking_cfg);
+    }
+
     json!({
         "contents": [
             {
@@ -1100,18 +1117,24 @@ pub fn build_gemini_stt_request_json(wav_bytes: &[u8], language: Option<&str>) -
                     }
                 ]
             }
-        ]
+        ],
+        "generationConfig": Value::Object(gen_cfg)
     })
 }
 
 /// Parse a Google Gemini `:generateContent` transcription JSON response.
 ///
 /// Skips any part with `part.thought == true`, joins all non-thought `part.text`
-/// entries, and trims whitespace. Empty/silent candidates return `Ok(String::new())`.
+/// entries, and trims whitespace. Normal empty/silent candidates (`finishReason` is
+/// `None` or `"STOP"`, no `blockReason`, zero `thought` parts skipped) return
+/// `Ok(String::new())`; blocked, thought-exhausted, or abnormally terminated
+/// responses return `Err(VoiceError::Stt(...))` with diagnostics.
 ///
 /// # Errors
 ///
-/// Returns [`VoiceError::Stt`] if the response is invalid JSON or contains an API `error` object.
+/// Returns [`VoiceError::Stt`] if the response is invalid JSON, contains an API
+/// `error` object, has `promptFeedback.blockReason`, or yields empty visible text
+/// due to skipped thought parts or an abnormal `finishReason`.
 pub fn parse_gemini_stt_response(body: &[u8]) -> Result<String, VoiceError> {
     let payload: Value = serde_json::from_slice(body)
         .map_err(|err| VoiceError::Stt(format!("Gemini STT returned invalid JSON: {err}")))?;
@@ -1122,27 +1145,66 @@ pub fn parse_gemini_stt_response(body: &[u8]) -> Result<String, VoiceError> {
             .unwrap_or("unknown Gemini STT error");
         return Err(VoiceError::Stt(format!("Gemini STT error: {msg}")));
     }
-    let Some(parts) = payload
+
+    let block_reason = payload
+        .get("promptFeedback")
+        .and_then(|pf| pf.get("blockReason"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let first_candidate = payload
         .get("candidates")
         .and_then(Value::as_array)
-        .and_then(|cands| cands.first())
+        .and_then(|cands| cands.first());
+
+    let finish_reason = first_candidate
+        .and_then(|cand| cand.get("finishReason"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let parts = first_candidate
         .and_then(|cand| cand.get("content"))
         .and_then(|content| content.get("parts"))
-        .and_then(Value::as_array)
-    else {
-        return Ok(String::new());
-    };
+        .and_then(Value::as_array);
 
     let mut transcript = String::new();
-    for part in parts {
-        if part.get("thought").and_then(Value::as_bool) == Some(true) {
-            continue;
-        }
-        if let Some(text) = part.get("text").and_then(Value::as_str) {
-            transcript.push_str(text);
+    let mut thought_parts_skipped = 0usize;
+    if let Some(parts) = parts {
+        for part in parts {
+            if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                thought_parts_skipped += 1;
+                continue;
+            }
+            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                transcript.push_str(text);
+            }
         }
     }
-    Ok(transcript.trim().to_owned())
+
+    let trimmed = transcript.trim().to_owned();
+    let abnormal_finish = finish_reason.is_some_and(|reason| !reason.eq_ignore_ascii_case("STOP"));
+    if block_reason.is_some()
+        || (trimmed.is_empty() && (thought_parts_skipped > 0 || abnormal_finish))
+    {
+        let mut diag = Vec::new();
+        if let Some(reason) = finish_reason {
+            diag.push(format!("finishReason={reason}"));
+        }
+        if let Some(block) = block_reason {
+            diag.push(format!("blockReason={block}"));
+        }
+        if thought_parts_skipped > 0 {
+            diag.push(format!("thought_parts_skipped={thought_parts_skipped}"));
+        }
+        return Err(VoiceError::Stt(format!(
+            "Gemini STT returned no usable transcript ({})",
+            diag.join(", ")
+        )));
+    }
+
+    Ok(trimmed)
 }
 
 /// Configuration for [`GeminiStt`] targeting Google Gemini `:generateContent`.
@@ -1308,8 +1370,12 @@ impl SttEngine for GeminiStt {
             &self.config.extra_headers,
         );
 
-        let body_json =
-            build_gemini_stt_request_json(&wav_bytes, self.config.language.as_deref()).to_string();
+        let body_json = build_gemini_stt_request_json(
+            &self.config.model,
+            &wav_bytes,
+            self.config.language.as_deref(),
+        )
+        .to_string();
 
         let mut headers = Vec::with_capacity(3 + self.config.extra_headers.len());
         headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
@@ -2078,6 +2144,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn gemini_stt_sends_x_goog_api_key_inline_wav_and_filters_thought_parts() {
         assert_eq!(
             build_gemini_stt_url("https://generativelanguage.googleapis.com", "gemini-4-neon")
@@ -2112,10 +2179,21 @@ mod tests {
         );
         assert_eq!(
             parse_gemini_stt_response(
-                br#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"just thinking"}]}}]}"#
+                br#"{"candidates":[{"finishReason":"STOP","content":{"parts":[]}}]}"#
             )
-            .expect("thought-only"),
+            .expect("normal silent stop"),
             ""
+        );
+        // Thought-only exhaustion must surface a diagnostic Stt error.
+        let thought_err = parse_gemini_stt_response(
+            br#"{"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"thought":true,"text":"just thinking"}]}}]}"#,
+        )
+        .expect_err("thought-only must fail with diagnostics");
+        let thought_msg = thought_err.to_string();
+        assert!(thought_msg.contains("MAX_TOKENS"), "{thought_msg}");
+        assert!(
+            thought_msg.contains("thought_parts_skipped=1"),
+            "{thought_msg}"
         );
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -2187,6 +2265,39 @@ mod tests {
         let wav = BASE64_STANDARD.decode(wav_b64).expect("valid base64 wav");
         assert!(wav.starts_with(b"RIFF"));
         assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(
+            body["generationConfig"]["maxOutputTokens"],
+            super::DEFAULT_GEMINI_STT_MAX_OUTPUT_TOKENS
+        );
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"],
+            serde_json::json!({ "thinkingLevel": "low" })
+        );
+
+        // Verify thinkingConfig family selection & diagnostic errors for Gemini STT.
+        let v25_req = super::build_gemini_stt_request_json("gemini-2.5-flash", b"RIFF", None);
+        assert_eq!(v25_req["generationConfig"]["maxOutputTokens"], 4096);
+        assert_eq!(
+            v25_req["generationConfig"]["thinkingConfig"],
+            serde_json::json!({ "thinkingBudget": 0 })
+        );
+        let v20_req = super::build_gemini_stt_request_json("gemini-2.0-flash", b"RIFF", None);
+        assert!(v20_req["generationConfig"].get("thinkingConfig").is_none());
+
+        let blocked_err = parse_gemini_stt_response(
+            br#"{"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"},"candidates":[]}"#,
+        )
+        .expect_err("blockReason must fail");
+        assert!(
+            blocked_err.to_string().contains("PROHIBITED_CONTENT"),
+            "{blocked_err}"
+        );
+
+        let safety_err = parse_gemini_stt_response(
+            br#"{"candidates":[{"finishReason":"SAFETY","content":{"parts":[]}}]}"#,
+        )
+        .expect_err("abnormal finishReason with empty text must fail");
+        assert!(safety_err.to_string().contains("SAFETY"), "{safety_err}");
     }
 
     #[test]

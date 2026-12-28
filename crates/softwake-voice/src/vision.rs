@@ -22,10 +22,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use softwake_tools::{ToolError, VisionAnalyzer, sanitize_preview};
 
 use crate::llm::normalize_chat_completions_url;
+use crate::llm_gemini::gemini_thinking_config;
 use crate::provider_keys::{ProviderKeyId, load_saved_key, provider_keys_path};
 use crate::xai_oauth::{
     UreqXaiTransport, XAI_API_BASE, XaiTransport, now_unix_ms, resolve_valid_bearer,
@@ -44,8 +45,14 @@ pub const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com";
 /// Environment variable storing the Google Gemini API key.
 pub const GEMINI_API_KEY_ENV: &str = "GEMINI_API_KEY";
 
-/// Default maximum completion tokens for a concise screen-analysis reply.
+/// Default maximum completion tokens for a concise screen-analysis reply
+/// on OpenAI-compatible / xAI / local endpoints.
 pub const DEFAULT_VISION_MAX_TOKENS: u32 = 512;
+
+/// Default maximum output tokens for native Google Gemini vision requests
+/// (headroom so thinking models like `gemini-4-neon` do not exhaust the budget
+/// before emitting visible answer text).
+pub const DEFAULT_GEMINI_VISION_MAX_TOKENS: u32 = 4096;
 
 /// Bounded TCP connect timeout for vision HTTP requests.
 pub const VISION_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -305,6 +312,8 @@ pub struct GeminiVisionConfig {
     /// Whether to inspect `provider-keys.json` and `GEMINI_API_KEY` from the host environment
     /// when `provider_keys_path` / `env_api_key` are `None`.
     pub read_env_api_key: bool,
+    /// Default `maxOutputTokens` for Gemini vision requests (default: `4096`).
+    pub max_output_tokens: u32,
 }
 
 impl Default for GeminiVisionConfig {
@@ -315,6 +324,7 @@ impl Default for GeminiVisionConfig {
             provider_keys_path: None,
             env_api_key: None,
             read_env_api_key: true,
+            max_output_tokens: DEFAULT_GEMINI_VISION_MAX_TOKENS,
         }
     }
 }
@@ -331,6 +341,7 @@ impl fmt::Debug for GeminiVisionConfig {
                 &self.env_api_key.as_ref().map(|_| "<redacted>"),
             )
             .field("read_env_api_key", &self.read_env_api_key)
+            .field("max_output_tokens", &self.max_output_tokens)
             .finish()
     }
 }
@@ -568,11 +579,18 @@ pub fn build_vision_request_json(
 /// Build a native Google Gemini `generateContent` JSON request body.
 #[must_use]
 pub fn build_gemini_vision_request_json(
+    model: &str,
     question: &str,
     image_b64: &str,
     mime: &str,
     max_tokens: u32,
 ) -> String {
+    let mut gen_cfg = Map::new();
+    gen_cfg.insert("maxOutputTokens".to_owned(), Value::from(max_tokens.max(1)));
+    if let Some(thinking_cfg) = gemini_thinking_config(model) {
+        gen_cfg.insert("thinkingConfig".to_owned(), thinking_cfg);
+    }
+
     json!({
         "contents": [
             {
@@ -588,9 +606,7 @@ pub fn build_gemini_vision_request_json(
                 ]
             }
         ],
-        "generationConfig": {
-            "maxOutputTokens": max_tokens
-        }
+        "generationConfig": Value::Object(gen_cfg)
     })
     .to_string()
 }
@@ -648,40 +664,89 @@ pub fn parse_vision_response_text(body: &str) -> Result<String, ToolError> {
 ///
 /// # Errors
 ///
-/// Returns [`ToolError::ExecutionFailed`] if the JSON is malformed or contains no
-/// non-thought text parts.
+/// Returns [`ToolError::ExecutionFailed`] if the JSON is malformed, contains a top-level
+/// API `error` object, or contains no non-thought text parts (including diagnostic details
+/// for `finishReason`, `blockReason`, and `thought_parts_skipped`).
 pub fn parse_gemini_vision_response_text(body: &str) -> Result<String, ToolError> {
+    parse_gemini_vision_response_text_with_secret(body, None)
+}
+
+fn parse_gemini_vision_response_text_with_secret(
+    body: &str,
+    secret: Option<&str>,
+) -> Result<String, ToolError> {
     let value: Value = serde_json::from_str(body).map_err(|err| {
         ToolError::ExecutionFailed(format!(
             "Gemini vision endpoint returned invalid JSON: {err}"
         ))
     })?;
 
-    let parts = value
+    if let Some(err_val) = value.get("error") {
+        let raw_msg = err_val
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| err_val.as_str())
+            .unwrap_or("unknown Gemini vision error");
+        let safe_msg = sanitize_preview(&redact_secret(raw_msg, secret), 200);
+        return Err(ToolError::ExecutionFailed(format!(
+            "Gemini vision endpoint returned error: {safe_msg}"
+        )));
+    }
+
+    let block_reason = value
+        .get("promptFeedback")
+        .and_then(|pf| pf.get("blockReason"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let first_candidate = value
         .get("candidates")
         .and_then(Value::as_array)
-        .and_then(|candidates| candidates.first())
+        .and_then(|candidates| candidates.first());
+
+    let finish_reason = first_candidate
+        .and_then(|candidate| candidate.get("finishReason"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let parts = first_candidate
         .and_then(|candidate| candidate.get("content"))
         .and_then(|content| content.get("parts"))
         .and_then(Value::as_array);
 
-    let text = parts
-        .map(|items| {
-            items
-                .iter()
-                .filter(|part| part.get("thought").and_then(Value::as_bool) != Some(true))
-                .filter_map(|part| part.get("text").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|segment| !segment.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
+    let mut thought_parts_skipped = 0usize;
+    let mut segments = Vec::new();
+    if let Some(items) = parts {
+        for part in items {
+            if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                thought_parts_skipped += 1;
+                continue;
+            }
+            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    segments.push(trimmed);
+                }
+            }
+        }
+    }
+    let text = segments.join("\n");
 
     if text.is_empty() {
-        return Err(ToolError::ExecutionFailed(
-            "Gemini vision endpoint returned an empty response".to_owned(),
-        ));
+        let mut diag = Vec::new();
+        if let Some(reason) = finish_reason {
+            diag.push(format!("finishReason={reason}"));
+        }
+        if let Some(block) = block_reason {
+            diag.push(format!("blockReason={block}"));
+        }
+        diag.push(format!("thought_parts_skipped={thought_parts_skipped}"));
+        let safe_diag = redact_secret(&diag.join(", "), secret);
+        return Err(ToolError::ExecutionFailed(format!(
+            "Gemini vision endpoint returned an empty response ({safe_diag})"
+        )));
     }
     Ok(text)
 }
@@ -712,6 +777,7 @@ struct ResolvedVisionTarget {
     protocol: VisionWireProtocol,
     url: String,
     model: String,
+    default_max_tokens: u32,
     auth: OwnedVisionAuth,
 }
 
@@ -719,7 +785,7 @@ struct ResolvedVisionTarget {
 /// local OpenAI-compatible multimodal endpoints, and smart automatic routing.
 pub struct OpenAiVisionClient {
     config: VisionBackendConfig,
-    max_tokens: u32,
+    max_tokens_override: Option<u32>,
     http_transport: Arc<dyn VisionHttpTransport>,
     oauth_transport: Arc<dyn XaiTransport + Send + Sync>,
 }
@@ -729,7 +795,7 @@ impl fmt::Debug for OpenAiVisionClient {
         formatter
             .debug_struct("OpenAiVisionClient")
             .field("config", &self.config)
-            .field("max_tokens", &self.max_tokens)
+            .field("max_tokens_override", &self.max_tokens_override)
             .finish_non_exhaustive()
     }
 }
@@ -740,7 +806,7 @@ impl OpenAiVisionClient {
     pub fn new(config: VisionBackendConfig) -> Self {
         Self {
             config,
-            max_tokens: DEFAULT_VISION_MAX_TOKENS,
+            max_tokens_override: None,
             http_transport: Arc::new(UreqVisionTransport::new()),
             oauth_transport: Arc::new(UreqXaiTransport::new()),
         }
@@ -755,7 +821,7 @@ impl OpenAiVisionClient {
     ) -> Self {
         Self {
             config,
-            max_tokens: DEFAULT_VISION_MAX_TOKENS,
+            max_tokens_override: None,
             http_transport,
             oauth_transport: Arc::new(UreqXaiTransport::new()),
         }
@@ -770,16 +836,17 @@ impl OpenAiVisionClient {
     ) -> Self {
         Self {
             config,
-            max_tokens: DEFAULT_VISION_MAX_TOKENS,
+            max_tokens_override: None,
             http_transport,
             oauth_transport,
         }
     }
 
-    /// Override `max_tokens` sent in vision completion requests (default `512`).
+    /// Override `max_tokens` sent in vision completion requests
+    /// (defaults to `512` for OpenAI/xAI/local and `4096` for Gemini).
     #[must_use]
     pub const fn with_max_tokens(mut self, max_tokens: u32) -> Self {
-        self.max_tokens = max_tokens;
+        self.max_tokens_override = Some(max_tokens);
         self
     }
 
@@ -847,6 +914,7 @@ impl OpenAiVisionClient {
             protocol: VisionWireProtocol::OpenAi,
             url: xai.endpoint_url(),
             model: model.to_owned(),
+            default_max_tokens: DEFAULT_VISION_MAX_TOKENS,
             auth: OwnedVisionAuth::Bearer(bearer),
         })
     }
@@ -873,6 +941,7 @@ impl OpenAiVisionClient {
             protocol: VisionWireProtocol::Gemini,
             url,
             model: model.to_owned(),
+            default_max_tokens: gemini.max_output_tokens.max(1),
             auth: OwnedVisionAuth::GoogApiKey(api_key),
         })
     }
@@ -890,6 +959,7 @@ impl OpenAiVisionClient {
             protocol: VisionWireProtocol::OpenAi,
             url: local.endpoint_url(),
             model: local.model.clone(),
+            default_max_tokens: DEFAULT_VISION_MAX_TOKENS,
             auth,
         }
     }
@@ -917,13 +987,24 @@ impl VisionAnalyzer for OpenAiVisionClient {
         }
 
         let target = self.resolve_target()?;
+        let effective_max_tokens = self
+            .max_tokens_override
+            .unwrap_or(target.default_max_tokens);
         let body = match target.protocol {
-            VisionWireProtocol::OpenAi => {
-                build_vision_request_json(&target.model, question, image_b64, mime, self.max_tokens)
-            }
-            VisionWireProtocol::Gemini => {
-                build_gemini_vision_request_json(question, image_b64, mime, self.max_tokens)
-            }
+            VisionWireProtocol::OpenAi => build_vision_request_json(
+                &target.model,
+                question,
+                image_b64,
+                mime,
+                effective_max_tokens,
+            ),
+            VisionWireProtocol::Gemini => build_gemini_vision_request_json(
+                &target.model,
+                question,
+                image_b64,
+                mime,
+                effective_max_tokens,
+            ),
         };
         let auth_header = target.auth.as_header();
         let resp = self
@@ -943,7 +1024,10 @@ impl VisionAnalyzer for OpenAiVisionClient {
 
         match target.protocol {
             VisionWireProtocol::OpenAi => parse_vision_response_text(&resp.body),
-            VisionWireProtocol::Gemini => parse_gemini_vision_response_text(&resp.body),
+            VisionWireProtocol::Gemini => parse_gemini_vision_response_text_with_secret(
+                &resp.body,
+                auth_header.secret_value(),
+            ),
         }
     }
 }
@@ -1255,7 +1339,11 @@ mod tests {
         );
         assert_eq!(
             payload["generationConfig"]["maxOutputTokens"],
-            DEFAULT_VISION_MAX_TOKENS
+            super::DEFAULT_GEMINI_VISION_MAX_TOKENS
+        );
+        assert_eq!(
+            payload["generationConfig"]["thinkingConfig"],
+            json!({ "thinkingLevel": "low" })
         );
     }
 
@@ -1807,6 +1895,90 @@ mod tests {
         let err = parse_vision_response_text(r#"{"choices":[{"message":{"content":"   "}}]}"#)
             .expect_err("empty content must error");
         assert!(matches!(err, ToolError::ExecutionFailed(_)));
+    }
+
+    #[test]
+    fn gemini_vision_thinking_config_and_diagnostic_empty_and_error_parsing() {
+        use super::{
+            DEFAULT_GEMINI_VISION_MAX_TOKENS, build_gemini_vision_request_json,
+            parse_gemini_vision_response_text_with_secret,
+        };
+
+        assert_eq!(DEFAULT_GEMINI_VISION_MAX_TOKENS, 4096);
+        assert_eq!(
+            GeminiVisionConfig::default().max_output_tokens,
+            DEFAULT_GEMINI_VISION_MAX_TOKENS
+        );
+
+        let req_v4: Value = serde_json::from_str(&build_gemini_vision_request_json(
+            "gemini-4-neon",
+            "What is shown?",
+            "AQID",
+            "image/jpeg",
+            4096,
+        ))
+        .expect("v4 json");
+        assert_eq!(req_v4["generationConfig"]["maxOutputTokens"], 4096);
+        assert_eq!(
+            req_v4["generationConfig"]["thinkingConfig"],
+            json!({ "thinkingLevel": "low" })
+        );
+
+        let req_v25_flash: Value = serde_json::from_str(&build_gemini_vision_request_json(
+            "gemini-2.5-flash",
+            "What is shown?",
+            "AQID",
+            "image/jpeg",
+            4096,
+        ))
+        .expect("v25 flash json");
+        assert_eq!(
+            req_v25_flash["generationConfig"]["thinkingConfig"],
+            json!({ "thinkingBudget": 0 })
+        );
+
+        let req_v20: Value = serde_json::from_str(&build_gemini_vision_request_json(
+            "gemini-2.0-flash",
+            "What is shown?",
+            "AQID",
+            "image/jpeg",
+            4096,
+        ))
+        .expect("v20 json");
+        assert!(req_v20["generationConfig"].get("thinkingConfig").is_none());
+
+        // Top-level error object checked first and secret-redacted.
+        let err_top = parse_gemini_vision_response_text_with_secret(
+            r#"{"error":{"message":"Quota exceeded for key AIza-vision-secret-99"}}"#,
+            Some("AIza-vision-secret-99"),
+        )
+        .expect_err("top-level error");
+        let msg_top = err_top.to_string();
+        assert!(msg_top.contains("Quota exceeded"), "{msg_top}");
+        assert!(!msg_top.contains("AIza-vision-secret-99"), "{msg_top}");
+        assert!(msg_top.contains("<redacted>"), "{msg_top}");
+
+        // Diagnostic empty response includes finishReason, blockReason, and thought_parts_skipped.
+        let err_diag = parse_gemini_vision_response_text(
+            &json!({
+                "promptFeedback": { "blockReason": "SAFETY" },
+                "candidates": [{
+                    "finishReason": "MAX_TOKENS",
+                    "content": {
+                        "parts": [
+                            { "thought": true, "text": "thinking 1" },
+                            { "thought": true, "text": "thinking 2" }
+                        ]
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .expect_err("thought-only empty must return diagnostics");
+        let msg_diag = err_diag.to_string();
+        assert!(msg_diag.contains("finishReason=MAX_TOKENS"), "{msg_diag}");
+        assert!(msg_diag.contains("blockReason=SAFETY"), "{msg_diag}");
+        assert!(msg_diag.contains("thought_parts_skipped=2"), "{msg_diag}");
     }
 
     #[cfg(not(feature = "https"))]

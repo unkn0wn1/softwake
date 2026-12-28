@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 
 use crate::llm::{
-    BearerResolver, ChatMessage, ChatRole, LlmBackend, LlmStepOutput, ToolCall, ToolDefinition,
+    BearerResolver, ChatMessage, ChatRole, LlmBackend, LlmStepOutput, ToolCall, ToolChoice,
+    ToolDefinition,
 };
 use crate::llm_http::{
     collect_secrets, debug_redacted_headers, post_sse_cancellable, read_line_cancellable,
@@ -31,7 +32,7 @@ pub const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-4-5";
 
 /// Default `max_tokens` (required by Anthropic Messages API).
-pub const DEFAULT_ANTHROPIC_MAX_TOKENS: u32 = 1024;
+pub const DEFAULT_ANTHROPIC_MAX_TOKENS: u32 = 2048;
 
 /// Normalize a base URL or full endpoint into `<base>/v1/messages`.
 #[must_use]
@@ -56,7 +57,7 @@ pub struct AnthropicLlmConfig {
     pub model: String,
     /// Optional sampling temperature (omitted when `None`).
     pub temperature: Option<f32>,
-    /// Required maximum output token cap (default: `1024`, clamped to `>= 1`).
+    /// Required maximum output token cap (default: `2048`, clamped to `>= 1`).
     pub max_tokens: u32,
     /// Optional static Anthropic API key (`x-api-key`, redacted in `Debug`).
     pub api_key: Option<String>,
@@ -190,6 +191,18 @@ pub fn build_anthropic_request_json(
     messages: &[ChatMessage],
     tools: &[ToolDefinition],
 ) -> Value {
+    build_anthropic_request_json_with_tool_choice(config, messages, tools, ToolChoice::Auto)
+}
+
+/// Build an Anthropic `/v1/messages` JSON request payload with explicit
+/// [`ToolChoice`] control.
+#[must_use]
+pub fn build_anthropic_request_json_with_tool_choice(
+    config: &AnthropicLlmConfig,
+    messages: &[ChatMessage],
+    tools: &[ToolDefinition],
+    tool_choice: ToolChoice,
+) -> Value {
     let mut system_parts = Vec::new();
     let mut wire_messages: Vec<Value> = Vec::new();
 
@@ -273,6 +286,9 @@ pub fn build_anthropic_request_json(
             })
             .collect();
         payload.insert("tools".to_owned(), Value::Array(wire_tools));
+        if matches!(tool_choice, ToolChoice::None) {
+            payload.insert("tool_choice".to_owned(), json!({ "type": "none" }));
+        }
     }
 
     Value::Object(payload)
@@ -560,9 +576,25 @@ impl LlmBackend for AnthropicLlmClient {
         cancel: &CancelToken,
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<LlmStepOutput, VoiceError> {
+        self.stream_chat_with_tool_choice(messages, tools, ToolChoice::Auto, cancel, on_delta)
+    }
+
+    fn stream_chat_with_tool_choice(
+        &mut self,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        tool_choice: ToolChoice,
+        cancel: &CancelToken,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<LlmStepOutput, VoiceError> {
         cancel.check()?;
 
-        let payload = build_anthropic_request_json(&self.config, messages, tools);
+        let payload = build_anthropic_request_json_with_tool_choice(
+            &self.config,
+            messages,
+            tools,
+            tool_choice,
+        );
         let body = serde_json::to_string(&payload)?;
 
         let api_key = resolve_credential(
@@ -711,7 +743,7 @@ mod tests {
         let payload = build_anthropic_request_json(&cfg, &messages, &tools);
         assert_eq!(payload["system"], "You are Softwake.\n\nBe concise.");
         assert_eq!(payload["stream"], true);
-        assert_eq!(payload["max_tokens"], 1024);
+        assert_eq!(payload["max_tokens"], 2048);
         assert!(payload.get("temperature").is_none());
         assert_eq!(payload["tools"][0]["name"], "orca_status");
         assert_eq!(payload["tools"][0]["input_schema"]["type"], "object");
@@ -997,5 +1029,46 @@ mod tests {
         let msg = err.to_string();
         assert!(!msg.contains("sk-ant-bad"), "{msg}");
         assert!(msg.contains("<redacted>"), "{msg}");
+    }
+
+    #[test]
+    fn anthropic_request_tool_choice_none_keeps_tools_and_sets_none_type() {
+        use super::{DEFAULT_ANTHROPIC_MAX_TOKENS, build_anthropic_request_json_with_tool_choice};
+        use crate::llm::ToolChoice;
+
+        assert_eq!(DEFAULT_ANTHROPIC_MAX_TOKENS, 2048);
+        let cfg = AnthropicLlmConfig::for_endpoint("http://127.0.0.1:8080");
+        let msgs = vec![
+            ChatMessage::user("check status"),
+            ChatMessage::assistant_tool_calls(
+                "",
+                &[ToolCall {
+                    id: "toolu_1".to_owned(),
+                    name: "orca_status".to_owned(),
+                    arguments: "{}".to_owned(),
+                }],
+            ),
+            ChatMessage::tool_result("toolu_1", "orca_status", "ok"),
+        ];
+        let tools = vec![ToolDefinition {
+            name: "orca_status".to_owned(),
+            description: "Inspect status".to_owned(),
+            parameters: json!({"type": "object", "properties": {}}),
+        }];
+
+        let auto_payload =
+            build_anthropic_request_json_with_tool_choice(&cfg, &msgs, &tools, ToolChoice::Auto);
+        assert!(auto_payload.get("tools").is_some());
+        assert!(auto_payload.get("tool_choice").is_none());
+
+        let none_payload =
+            build_anthropic_request_json_with_tool_choice(&cfg, &msgs, &tools, ToolChoice::None);
+        assert_eq!(none_payload["tools"][0]["name"], "orca_status");
+        assert_eq!(none_payload["tool_choice"], json!({ "type": "none" }));
+
+        let empty_tools_payload =
+            build_anthropic_request_json_with_tool_choice(&cfg, &msgs, &[], ToolChoice::None);
+        assert!(empty_tools_payload.get("tools").is_none());
+        assert!(empty_tools_payload.get("tool_choice").is_none());
     }
 }

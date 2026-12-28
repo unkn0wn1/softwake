@@ -93,6 +93,9 @@ pub struct ToolOutput {
     pub content: String,
     /// Concise human-readable summary suitable for logs or UI display.
     pub summary: String,
+    /// Optional process exit code (populated for `run_shell`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
 }
 
 impl ToolOutput {
@@ -103,6 +106,7 @@ impl ToolOutput {
             ok: true,
             content: content.into(),
             summary: summary.into(),
+            exit_code: None,
         }
     }
 
@@ -113,7 +117,15 @@ impl ToolOutput {
             ok: false,
             content: content.into(),
             summary: summary.into(),
+            exit_code: None,
         }
+    }
+
+    /// Attach a process exit code to this [`ToolOutput`].
+    #[must_use]
+    pub const fn with_exit_code(mut self, exit_code: i32) -> Self {
+        self.exit_code = Some(exit_code);
+        self
     }
 }
 
@@ -516,6 +528,11 @@ impl ToolPolicy {
             out.push_str("- Shell (`run_shell`): `run_shell` is disabled.\n");
         }
 
+        out.push_str("\n# Multi-Step Tool Progress\n\n");
+        out.push_str(
+            "When running multiple tool calls in a row, emit a brief 1-sentence plain-English progress update before or between tool calls so the user hears what you are checking as you go, and always give a concise spoken wrap-up when done.\n",
+        );
+
         out
     }
 }
@@ -629,6 +646,610 @@ pub fn sanitize_preview(input: &str, max_chars: usize) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+/// Maximum UTF-8 byte length for single-line tool `command_preview` strings over IPC.
+pub const TOOL_PREVIEW_MAX_BYTES: usize = 160;
+
+/// Maximum UTF-8 byte length for scrubbed `args_detail` strings over IPC (`4 KiB`).
+pub const TOOL_ARGS_DETAIL_MAX_BYTES: usize = 4 * 1024;
+
+/// Maximum UTF-8 byte length for scrubbed `output_detail` strings over IPC (`16 KiB`).
+pub const TOOL_OUTPUT_DETAIL_MAX_BYTES: usize = 16 * 1024;
+
+const REDACTED_MARKER: &str = "[REDACTED]";
+
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'=')
+}
+
+fn is_key_prefix_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+}
+
+fn is_secret_key_name(key: &str) -> bool {
+    const BENIGN_EXACT: &[&str] = &[
+        "max_tokens",
+        "max-tokens",
+        "max_output_tokens",
+        "max-output-tokens",
+        "max_completion_tokens",
+        "max-completion-tokens",
+        "output_tokens",
+        "output-tokens",
+        "input_tokens",
+        "input-tokens",
+        "prompt_tokens",
+        "prompt-tokens",
+        "total_tokens",
+        "total-tokens",
+        "token_count",
+        "token-count",
+        "cancel_token",
+        "cancel-token",
+    ];
+    const SUFFIXES: &[&str] = &[
+        "_token",
+        "-token",
+        "api_key",
+        "api-key",
+        "access_token",
+        "access-token",
+        "auth_token",
+        "auth-token",
+        "private_key",
+        "private-key",
+        "secret_key",
+        "secret-key",
+        "secret",
+        "password",
+        "passwd",
+    ];
+    let lower = key.to_ascii_lowercase();
+    let trimmed = lower.trim_start_matches('-');
+    if trimmed.is_empty()
+        || BENIGN_EXACT.contains(&trimmed)
+        || trimmed.ends_with("_tokens")
+        || trimmed.ends_with("-tokens")
+        || trimmed.ends_with("_token_count")
+        || trimmed.ends_with("-token-count")
+        || trimmed.ends_with("_cancel_token")
+        || trimmed.ends_with("-cancel-token")
+    {
+        return false;
+    }
+    trimmed == "token" || SUFFIXES.iter().any(|suffix| trimmed.ends_with(suffix))
+}
+
+fn scrub_pem_private_keys(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+
+    while let Some(rel_begin) = lower[cursor..].find("-----begin ") {
+        let begin_idx = cursor + rel_begin;
+        let after_begin = begin_idx + "-----begin ".len();
+        let line_end_rel = lower[after_begin..]
+            .find('\n')
+            .unwrap_or(lower.len() - after_begin);
+        let header_line = &lower[after_begin..after_begin + line_end_rel];
+        if header_line.contains("private key-----") {
+            out.push_str(&input[cursor..begin_idx]);
+            out.push_str(REDACTED_MARKER);
+            let search_from = after_begin + line_end_rel;
+            if let Some(rel_end) = lower[search_from..].find("-----end ") {
+                let end_start = search_from + rel_end + "-----end ".len();
+                if let Some(marker_end_rel) = lower[end_start..].find("private key-----") {
+                    cursor = end_start + marker_end_rel + "private key-----".len();
+                    continue;
+                }
+            }
+            // Truncated PEM block without a closing footer: redact through end.
+            return out;
+        }
+        out.push_str(&input[cursor..after_begin]);
+        cursor = after_begin;
+    }
+
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn scrub_header_secrets(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let rest_lower = &lower[i..];
+        let matched_header: Option<(usize, bool)> = if rest_lower.starts_with("authorization:") {
+            Some(("authorization:".len(), true))
+        } else if rest_lower.starts_with("x-goog-api-key:") {
+            Some(("x-goog-api-key:".len(), false))
+        } else if rest_lower.starts_with("xi-api-key:") {
+            Some(("xi-api-key:".len(), false))
+        } else if rest_lower.starts_with("x-api-key:") {
+            Some(("x-api-key:".len(), false))
+        } else {
+            None
+        };
+
+        if let Some((hdr_len, expect_auth_scheme)) = matched_header {
+            let mut pos = i + hdr_len;
+            while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+                pos += 1;
+            }
+            let valid = if expect_auth_scheme {
+                let scheme_len = ["bearer", "token", "basic"]
+                    .iter()
+                    .find_map(|scheme| lower[pos..].starts_with(scheme).then_some(scheme.len()));
+                if let Some(len) = scheme_len {
+                    let after_scheme = pos + len;
+                    if after_scheme < bytes.len() && matches!(bytes[after_scheme], b' ' | b'\t') {
+                        pos = after_scheme;
+                        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+                            pos += 1;
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+
+            if valid && pos < bytes.len() && is_token_byte(bytes[pos]) {
+                let mut end = pos;
+                while end < bytes.len() && is_token_byte(bytes[end]) {
+                    end += 1;
+                }
+                out.push_str(&input[i..pos]);
+                out.push_str(REDACTED_MARKER);
+                i = end;
+                continue;
+            }
+        }
+
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn scrub_prefixed_tokens(input: &str) -> String {
+    const PREFIXES: &[(&str, usize)] = &[
+        ("github_pat_", 8),
+        ("sk-", 8),
+        ("sk_", 8),
+        ("xai-", 8),
+        ("AIza", 12),
+        ("gsk_", 8),
+        ("ghp_", 8),
+    ];
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        let mut matched_end = None;
+        if !prev_is_ident {
+            let rest = &input[i..];
+            for &(prefix, min_rest) in PREFIXES {
+                if rest.starts_with(prefix) {
+                    let mut end = i + prefix.len();
+                    while end < bytes.len() && is_key_prefix_token_byte(bytes[end]) {
+                        end += 1;
+                    }
+                    if end - (i + prefix.len()) >= min_rest {
+                        matched_end = Some(end);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(end) = matched_end {
+            out.push_str(REDACTED_MARKER);
+            i = end;
+        } else {
+            let ch = input[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    out
+}
+
+fn try_scrub_json_secret_pair(
+    input: &str,
+    bytes: &[u8],
+    i: usize,
+    out: &mut String,
+) -> Option<usize> {
+    if bytes[i] != b'"' {
+        return None;
+    }
+    let key_start = i + 1;
+    let mut key_end = key_start;
+    while key_end < bytes.len()
+        && (bytes[key_end].is_ascii_alphanumeric() || matches!(bytes[key_end], b'_' | b'-'))
+    {
+        key_end += 1;
+    }
+    if key_end == key_start
+        || key_end >= bytes.len()
+        || bytes[key_end] != b'"'
+        || !is_secret_key_name(&input[key_start..key_end])
+    {
+        return None;
+    }
+    let mut p = key_end + 1;
+    while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
+        p += 1;
+    }
+    if p >= bytes.len() || bytes[p] != b':' {
+        return None;
+    }
+    p += 1;
+    while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
+        p += 1;
+    }
+    if p >= bytes.len() || bytes[p] != b'"' {
+        return None;
+    }
+    let val_start = p + 1;
+    let mut val_end = val_start;
+    while val_end < bytes.len() {
+        if bytes[val_end] == b'\\' && val_end + 1 < bytes.len() {
+            val_end += 2;
+            continue;
+        }
+        if bytes[val_end] == b'"' || bytes[val_end] == b'\n' {
+            break;
+        }
+        val_end += 1;
+    }
+    if val_end == val_start {
+        return None;
+    }
+    out.push_str(&input[i..val_start]);
+    out.push_str(REDACTED_MARKER);
+    if val_end < bytes.len() && bytes[val_end] == b'"' {
+        out.push('"');
+        Some(val_end + 1)
+    } else {
+        Some(val_end)
+    }
+}
+
+fn try_scrub_env_secret_assignment(
+    input: &str,
+    bytes: &[u8],
+    i: usize,
+    out: &mut String,
+) -> Option<usize> {
+    if !(bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-')) {
+        return None;
+    }
+    let prev_is_ident =
+        i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'-'));
+    if prev_is_ident {
+        return None;
+    }
+    let mut key_end = i;
+    while key_end < bytes.len()
+        && (bytes[key_end].is_ascii_alphanumeric() || matches!(bytes[key_end], b'_' | b'-'))
+    {
+        key_end += 1;
+    }
+    if key_end >= bytes.len() || bytes[key_end] != b'=' || !is_secret_key_name(&input[i..key_end]) {
+        return None;
+    }
+    let val_start = key_end + 1;
+    let mut scan_start = val_start;
+    if val_start < bytes.len() && input[val_start..].starts_with(REDACTED_MARKER) {
+        let after_marker = val_start + REDACTED_MARKER.len();
+        let is_standalone = after_marker >= bytes.len()
+            || bytes[after_marker].is_ascii_whitespace()
+            || matches!(
+                bytes[after_marker],
+                b';' | b',' | b')' | b']' | b'}' | b'"' | b'\''
+            );
+        if is_standalone {
+            out.push_str(&input[i..after_marker]);
+            return Some(after_marker);
+        }
+        // A prefix inside the value was already replaced with `[REDACTED]`,
+        // followed by trailing unredacted secret suffix (e.g. `[REDACTED]/tail`).
+        // Continue scanning past the marker so the entire assignment becomes one `[REDACTED]`.
+        scan_start = after_marker;
+    }
+    if val_start < bytes.len() && matches!(bytes[val_start], b'"' | b'\'') {
+        let quote = bytes[val_start];
+        let inner_start = val_start + 1;
+        let mut inner_end = inner_start;
+        while inner_end < bytes.len() {
+            if bytes[inner_end] == b'\\' && inner_end + 1 < bytes.len() {
+                inner_end += 2;
+                continue;
+            }
+            if bytes[inner_end] == quote || bytes[inner_end] == b'\n' {
+                break;
+            }
+            inner_end += 1;
+        }
+        out.push_str(&input[i..inner_start]);
+        out.push_str(REDACTED_MARKER);
+        if inner_end < bytes.len() && bytes[inner_end] == quote {
+            out.push(quote as char);
+            Some(inner_end + 1)
+        } else {
+            Some(inner_end)
+        }
+    } else if val_start < bytes.len()
+        && !bytes[val_start].is_ascii_whitespace()
+        && !matches!(bytes[val_start], b';' | b',' | b')' | b']' | b'}')
+    {
+        let mut val_end = scan_start;
+        while val_end < bytes.len()
+            && !bytes[val_end].is_ascii_whitespace()
+            && !matches!(
+                bytes[val_end],
+                b';' | b',' | b')' | b']' | b'}' | b'"' | b'\''
+            )
+        {
+            val_end += 1;
+        }
+        out.push_str(&input[i..val_start]);
+        out.push_str(REDACTED_MARKER);
+        Some(val_end)
+    } else {
+        None
+    }
+}
+
+fn scrub_key_value_assignments(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if let Some(next_i) = try_scrub_json_secret_pair(input, bytes, i, &mut out) {
+            i = next_i;
+            continue;
+        }
+        if let Some(next_i) = try_scrub_env_secret_assignment(input, bytes, i, &mut out) {
+            i = next_i;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Scrub known runtime secret values and common credential/API-key/PEM patterns
+/// from tool arguments, command previews, and tool outputs before sending over IPC.
+#[must_use]
+pub fn scrub_tool_text(input: &str, extra_secrets: &[&str]) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let mut scrubbed = input.to_owned();
+    for secret in extra_secrets {
+        let trimmed = secret.trim();
+        if !trimmed.is_empty() {
+            scrubbed = scrubbed.replace(trimmed, REDACTED_MARKER);
+        }
+    }
+    scrubbed = scrub_pem_private_keys(&scrubbed);
+    scrubbed = scrub_header_secrets(&scrubbed);
+    scrubbed = scrub_prefixed_tokens(&scrubbed);
+    scrubbed = scrub_key_value_assignments(&scrubbed);
+    scrubbed
+}
+
+/// Collapse whitespace and control characters into a single line strictly bounded
+/// to at most `max_bytes` UTF-8 bytes. Returns `None` if empty after collapsing.
+#[must_use]
+pub fn collapse_preview_utf8(input: &str, max_bytes: usize) -> Option<String> {
+    if max_bytes == 0 {
+        return None;
+    }
+    let mut collapsed = String::new();
+    let mut prev_space = true;
+    for ch in input.chars() {
+        let mapped = if ch.is_control() || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if mapped == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        collapsed.push(mapped);
+    }
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= max_bytes {
+        return Some(trimmed.to_owned());
+    }
+    let ellipsis = "...";
+    if max_bytes <= ellipsis.len() {
+        let mut end = max_bytes;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        let slice = trimmed[..end].trim_end();
+        return (!slice.is_empty()).then(|| slice.to_owned());
+    }
+    let mut end = max_bytes - ellipsis.len();
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = trimmed[..end].trim_end();
+    Some(format!("{prefix}{ellipsis}"))
+}
+
+fn extract_non_shell_raw_preview(
+    tool_name: &str,
+    parsed: Option<&serde_json::Value>,
+) -> Option<String> {
+    match tool_name {
+        "open_url" => parsed
+            .and_then(|v| v.get("url"))
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned),
+        "launch_app" => parsed
+            .and_then(|v| v.get("app"))
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned),
+        "capture_screen" => {
+            let prompt = parsed
+                .and_then(|v| v.get("question").or_else(|| v.get("prompt")))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            Some(prompt.unwrap_or("Screen capture").to_owned())
+        }
+        "media_control" => parsed
+            .and_then(|v| v.get("action"))
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned),
+        "clipboard_write" => parsed
+            .and_then(|v| v.get("text"))
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned),
+        ORCA_SEND_MESSAGE_TOOL_NAME => {
+            let to = parsed
+                .and_then(|v| v.get("to"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let topic = parsed
+                .and_then(|v| v.get("subject").or_else(|| v.get("body")))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (to, topic) {
+                (Some(recipient), Some(msg)) => Some(format!("{recipient}: {msg}")),
+                (Some(recipient), None) => Some(recipient.to_owned()),
+                (None, Some(msg)) => Some(msg.to_owned()),
+                (None, None) => None,
+            }
+        }
+        _ => parsed
+            .and_then(serde_json::Value::as_object)
+            .and_then(|map| {
+                map.values()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .find(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            }),
+    }
+}
+
+/// Build scrubbed, UTF-8-bounded `(command_preview, args_detail)` strings for
+/// `DaemonEvent::ToolExecutionStarted`.
+#[must_use]
+pub fn format_tool_start_details(
+    tool_name: &str,
+    arguments_json: &str,
+    extra_secrets: &[&str],
+) -> (Option<String>, Option<String>) {
+    let parsed = serde_json::from_str::<serde_json::Value>(arguments_json).ok();
+
+    if tool_name == SHELL_TOOL_NAME {
+        let cmd = parsed
+            .as_ref()
+            .and_then(|v| v.get("command"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let cwd = parsed
+            .as_ref()
+            .and_then(|v| v.get("cwd"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let scrubbed_cmd = scrub_tool_text(cmd, extra_secrets);
+        let first_line = scrubbed_cmd
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
+        let preview = collapse_preview_utf8(first_line, TOOL_PREVIEW_MAX_BYTES);
+
+        let detail = if scrubbed_cmd.is_empty() {
+            None
+        } else {
+            let full = match cwd {
+                Some(dir) => {
+                    let scrubbed_dir = scrub_tool_text(dir, extra_secrets);
+                    format!("{scrubbed_cmd}\n(cwd: {scrubbed_dir})")
+                }
+                None => scrubbed_cmd,
+            };
+            Some(truncate_utf8(&full, TOOL_ARGS_DETAIL_MAX_BYTES))
+        };
+        return (preview, detail);
+    }
+
+    let command_preview =
+        extract_non_shell_raw_preview(tool_name, parsed.as_ref()).and_then(|raw| {
+            let scrubbed = scrub_tool_text(&raw, extra_secrets);
+            collapse_preview_utf8(&scrubbed, TOOL_PREVIEW_MAX_BYTES)
+        });
+
+    let args_detail = match parsed {
+        Some(serde_json::Value::Object(map)) if map.is_empty() => None,
+        Some(val) => serde_json::to_string_pretty(&val).ok().map(|pretty| {
+            let scrubbed = scrub_tool_text(&pretty, extra_secrets);
+            truncate_utf8(&scrubbed, TOOL_ARGS_DETAIL_MAX_BYTES)
+        }),
+        None => {
+            let trimmed = arguments_json.trim();
+            if trimmed.is_empty() || trimmed == "{}" {
+                None
+            } else {
+                let scrubbed = scrub_tool_text(trimmed, extra_secrets);
+                Some(truncate_utf8(&scrubbed, TOOL_ARGS_DETAIL_MAX_BYTES))
+            }
+        }
+    };
+
+    (command_preview, args_detail)
+}
+
+/// Scrub and cap a tool's raw output or error text to `<= 16 KiB` UTF-8 safe
+/// for `DaemonEvent::ToolExecutionFinished.output_detail`.
+#[must_use]
+pub fn format_tool_output_detail(raw_output: &str, extra_secrets: &[&str]) -> Option<String> {
+    let trimmed = raw_output.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let scrubbed = scrub_tool_text(trimmed, extra_secrets);
+    Some(truncate_utf8(&scrubbed, TOOL_OUTPUT_DETAIL_MAX_BYTES))
 }
 
 #[cfg(test)]
@@ -951,6 +1572,158 @@ mod tests {
         assert!(
             tainted_prompt.contains("the daemon will automatically prompt the user to confirm")
         );
+        assert!(tainted_prompt.contains("# Multi-Step Tool Progress"));
+        assert!(tainted_prompt.contains("progress update"));
+    }
+
+    #[test]
+    fn scrub_tool_text_redacts_all_secret_patterns_and_preserves_normal_commands() {
+        let sample = concat!(
+            "curl -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secretpayload' ",
+            "-H 'x-goog-api-key: AIzaSyD1234567890abcdef' ",
+            "-H 'xi-api-key: xi_live_9876543210' ",
+            "OPENAI_API_KEY=sk-proj-1234567890abcdef ",
+            "XAI_KEY=xai-1234567890abcdef ",
+            "GROQ=gsk_1234567890abcdef ",
+            "GH=ghp_1234567890abcdef ",
+            "PAT=github_pat_1234567890abcdef ",
+            "MY_SECRET=topsecretvalue ",
+            "DB_PASSWORD=\"hunter2\" ",
+            "AUTH_TOKEN='tok_998877' ",
+            "CUSTOM=runtime_secret_xyz\n",
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecret\n-----END RSA PRIVATE KEY-----\n",
+            "git status --short"
+        );
+        let scrubbed = super::scrub_tool_text(sample, &["runtime_secret_xyz"]);
+        for forbidden in [
+            "eyJhbGciOiJIUzI1NiJ9",
+            "AIzaSyD1234567890abcdef",
+            "xi_live_9876543210",
+            "sk-proj-1234567890abcdef",
+            "xai-1234567890abcdef",
+            "gsk_1234567890abcdef",
+            "ghp_1234567890abcdef",
+            "github_pat_1234567890abcdef",
+            "topsecretvalue",
+            "hunter2",
+            "tok_998877",
+            "runtime_secret_xyz",
+            "MIIEowIBAAKCAQEAsecret",
+        ] {
+            assert!(
+                !scrubbed.contains(forbidden),
+                "leaked secret `{forbidden}` in:\n{scrubbed}"
+            );
+        }
+        assert!(scrubbed.contains("[REDACTED]"));
+        assert!(scrubbed.contains("git status --short"));
+        assert!(scrubbed.contains("Authorization: Bearer [REDACTED]"));
+        assert!(scrubbed.contains("MY_SECRET=[REDACTED]"));
+        assert!(scrubbed.contains("DB_PASSWORD=\"[REDACTED]\""));
+
+        // Repros from adversarial review: bare TOKEN, GH_TOKEN, SECRET_KEY, PASSWD,
+        // partial-prefix suffix (`OPENAI_API_KEY=sk-12345678/remaining_secret`),
+        // x-api-key, Authorization: Token/Basic, sk_ prefix, and benign token counts preserved.
+        let extra_sample = concat!(
+            "export TOKEN=baretok9988 && GH_TOKEN=gho_xyz98765 && SECRET_KEY=topsecretkey99 && ",
+            "MY_PASSWD=hunter99 && OPENAI_API_KEY=sk-12345678/remaining_secret ",
+            "-H 'x-api-key: raw_anthropic_key_77' ",
+            "-H 'Authorization: Token 0123456789abcdef0123456789abcdef01234567' ",
+            "-H 'Authorization: Basic dXNlcjpzZWNyZXQ=' ",
+            "eleven=sk_live_elevenlabs9988 ",
+            "max_tokens=4096 output_tokens=1024 input_tokens=512 prompt_tokens=200 ",
+            "token_count=42 cancel_token=false"
+        );
+        let scrubbed_extra = super::scrub_tool_text(extra_sample, &[]);
+        for forbidden in [
+            "baretok9988",
+            "gho_xyz98765",
+            "topsecretkey99",
+            "hunter99",
+            "sk-12345678",
+            "remaining_secret",
+            "raw_anthropic_key_77",
+            "0123456789abcdef0123456789abcdef01234567",
+            "dXNlcjpzZWNyZXQ=",
+            "sk_live_elevenlabs9988",
+        ] {
+            assert!(
+                !scrubbed_extra.contains(forbidden),
+                "leaked `{forbidden}` in:\n{scrubbed_extra}"
+            );
+        }
+        assert!(
+            scrubbed_extra.contains("OPENAI_API_KEY=[REDACTED] "),
+            "{scrubbed_extra}"
+        );
+        assert!(
+            scrubbed_extra.contains("Authorization: Token [REDACTED]"),
+            "{scrubbed_extra}"
+        );
+        assert!(
+            scrubbed_extra.contains("Authorization: Basic [REDACTED]"),
+            "{scrubbed_extra}"
+        );
+        assert!(
+            scrubbed_extra.contains("x-api-key: [REDACTED]"),
+            "{scrubbed_extra}"
+        );
+        for benign in [
+            "max_tokens=4096",
+            "output_tokens=1024",
+            "input_tokens=512",
+            "prompt_tokens=200",
+            "token_count=42",
+            "cancel_token=false",
+        ] {
+            assert!(
+                scrubbed_extra.contains(benign),
+                "benign `{benign}` must NOT be redacted in:\n{scrubbed_extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_tool_details_handles_previews_utf8_caps_and_scrubbing() {
+        let (preview, detail) = super::format_tool_start_details(
+            "run_shell",
+            r#"{"command":"OPENAI_API_KEY=sk-1234567890abcdef echo hi\nsecond line","cwd":"/tmp/work"}"#,
+            &[],
+        );
+        let preview = preview.expect("shell preview");
+        assert!(!preview.contains("sk-1234567890abcdef"));
+        assert!(preview.contains("OPENAI_API_KEY=[REDACTED] echo hi"));
+        assert!(!preview.contains('\n'));
+        let detail = detail.expect("shell detail");
+        assert!(detail.contains("second line"));
+        assert!(detail.contains("(cwd: /tmp/work)"));
+        assert!(!detail.contains("sk-1234567890abcdef"));
+
+        // Multi-byte UTF-8 preview must strictly stay <= 160 bytes.
+        let long_utf8 = format!(
+            r#"{{"url":"https://example.com/{}"}}"#,
+            "🚀日本語".repeat(40)
+        );
+        let (url_preview, url_detail) =
+            super::format_tool_start_details("open_url", &long_utf8, &[]);
+        let url_preview = url_preview.expect("url preview");
+        assert!(
+            url_preview.len() <= super::TOOL_PREVIEW_MAX_BYTES,
+            "preview exceeded 160 bytes: {}",
+            url_preview.len()
+        );
+        assert!(url_detail.expect("url detail").len() <= super::TOOL_ARGS_DETAIL_MAX_BYTES);
+
+        // capture_screen defaults preview to "Screen capture" when no prompt/question is supplied.
+        let (cap_preview, _) = super::format_tool_start_details("capture_screen", "{}", &[]);
+        assert_eq!(cap_preview.as_deref(), Some("Screen capture"));
+
+        // Output detail caps to <= 16 KiB UTF-8 safe and scrubs secrets.
+        let big_out = format!("AIzaSy1234567890abcdef {}", "é".repeat(12_000));
+        let out_detail = super::format_tool_output_detail(&big_out, &[]).expect("output detail");
+        assert!(!out_detail.contains("AIzaSy1234567890abcdef"));
+        assert!(out_detail.contains("[REDACTED]"));
+        assert!(out_detail.len() <= super::TOOL_OUTPUT_DETAIL_MAX_BYTES);
     }
 
     #[test]

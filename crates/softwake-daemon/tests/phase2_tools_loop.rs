@@ -873,7 +873,8 @@ fn xai_s2s_tier1_auto_dedup_and_tier2_ui_spoken_and_typed_confirmations() {
                 DaemonEvent::ToolExecutionStarted {
                     call_id,
                     tool_name,
-                    tier: ToolTierWire::ReadOnly
+                    tier: ToolTierWire::ReadOnly,
+                    ..
                 } if call_id == "call-t1" && tool_name == "test_read"
             )
         },
@@ -2867,7 +2868,10 @@ fn live_s2s_session_update_syncs_policy_always_allow_taint_empty_tools_and_zero_
     ctl.set_tools_settings(sleep_tools)
         .expect("set_tools_settings in sleep");
     assert_eq!(s2s_state.connect_calls.load(Ordering::SeqCst), 0);
-    assert!(s2s_state.sent_json_frames().is_empty());
+    assert!(
+        s2s_state.sent_json_frames().is_empty(),
+        "no frames should be sent while asleep"
+    );
 
     // 2. Wake -> initial session.update includes authoritative `# Live Tool Execution Policy`.
     ctl.call(Command::WakeFromUi).expect("wake");

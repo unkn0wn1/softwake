@@ -42,11 +42,11 @@ impl HudMode {
     }
 }
 
-/// Persisted HUD placement and mode.
+/// Persisted HUD placement, mode, and optional custom Full HUD size.
 ///
 /// Deserializes legacy `{"x": 100, "y": 200}` and `{"x": 100.0, "y": 200.0}`
 /// payloads seamlessly, defaulting `mode` to [`HudMode::Mini`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct HudPosition {
     /// Logical X coordinate (optional; ignored on Linux Wayland).
     #[serde(
@@ -65,6 +65,12 @@ pub struct HudPosition {
     /// Active HUD presentation mode (`mini` or `full`).
     #[serde(default)]
     pub mode: HudMode,
+    /// Optional persisted logical width for `HudMode::Full`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_width: Option<f64>,
+    /// Optional persisted logical height for `HudMode::Full`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_height: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -231,6 +237,8 @@ mod tests {
             x: Some(420),
             y: Some(880),
             mode: HudMode::Full,
+            full_width: Some(520.0),
+            full_height: Some(640.0),
         };
         save_to(&path, &saved).expect("save");
         assert!(!dir.join("hud-position.json.tmp").exists());

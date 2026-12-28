@@ -936,6 +936,12 @@ pub enum DaemonEvent {
         tool_name: String,
         /// Effective execution safety tier.
         tier: ToolTierWire,
+        /// Optional single-line scrubbed command or primary argument preview (`<= 160` bytes).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_preview: Option<String>,
+        /// Optional scrubbed full command or formatted arguments detail (`<= 4 KiB`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        args_detail: Option<String>,
     },
     /// A guarded tool invocation completed.
     ToolExecutionFinished {
@@ -947,6 +953,15 @@ pub enum DaemonEvent {
         ok: bool,
         /// Concise human-readable result summary.
         summary: String,
+        /// Optional scrubbed bounded output detail (`<= 16 KiB`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_detail: Option<String>,
+        /// Optional process exit code (populated for `run_shell`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        /// Optional wall-clock execution duration in milliseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
     },
     /// Unmistakable UI flash indicator for single-frame on-demand screen capture.
     ScreenCaptureIndicator {
@@ -1439,12 +1454,17 @@ mod tests {
                 call_id: "call-1".to_owned(),
                 tool_name: "open_url".to_owned(),
                 tier: ToolTierWire::ConfirmRequired,
+                command_preview: Some("https://example.com".to_owned()),
+                args_detail: Some("{\n  \"url\": \"https://example.com\"\n}".to_owned()),
             },
             DaemonEvent::ToolExecutionFinished {
                 call_id: "call-1".to_owned(),
                 tool_name: "open_url".to_owned(),
                 ok: true,
                 summary: "Opened URL".to_owned(),
+                output_detail: Some("Opened https://example.com".to_owned()),
+                exit_code: None,
+                duration_ms: Some(42),
             },
             DaemonEvent::ScreenCaptureIndicator {
                 active: true,
@@ -1762,5 +1782,53 @@ mod tests {
         assert_round_trip(&st);
         let encoded_st = serde_json::to_string(&st).expect("encode status");
         assert!(!encoded_st.contains(secret));
+    }
+
+    #[test]
+    fn legacy_tool_execution_events_decode_without_new_detail_fields() {
+        assert_eq!(PROTOCOL_VERSION, 1);
+
+        let legacy_started = r#"{"type":"event","body":{"event":"tool_execution_started","call_id":"call-9","tool_name":"run_shell","tier":"confirm_required"}}"#;
+        let decoded_started: ServerMessage =
+            serde_json::from_str(legacy_started).expect("decode legacy started");
+        assert_eq!(
+            decoded_started,
+            ServerMessage::Event {
+                body: DaemonEvent::ToolExecutionStarted {
+                    call_id: "call-9".to_owned(),
+                    tool_name: "run_shell".to_owned(),
+                    tier: ToolTierWire::ConfirmRequired,
+                    command_preview: None,
+                    args_detail: None,
+                },
+            }
+        );
+
+        let legacy_finished = r#"{"type":"event","body":{"event":"tool_execution_finished","call_id":"call-9","tool_name":"run_shell","ok":true,"summary":"Shell command exited with code 0"}}"#;
+        let decoded_finished: ServerMessage =
+            serde_json::from_str(legacy_finished).expect("decode legacy finished");
+        assert_eq!(
+            decoded_finished,
+            ServerMessage::Event {
+                body: DaemonEvent::ToolExecutionFinished {
+                    call_id: "call-9".to_owned(),
+                    tool_name: "run_shell".to_owned(),
+                    ok: true,
+                    summary: "Shell command exited with code 0".to_owned(),
+                    output_detail: None,
+                    exit_code: None,
+                    duration_ms: None,
+                },
+            }
+        );
+
+        // Optional None fields must be omitted on serialization for clean backward compatibility.
+        let encoded_started = serde_json::to_string(&decoded_started).expect("encode");
+        assert!(!encoded_started.contains("command_preview"));
+        assert!(!encoded_started.contains("args_detail"));
+        let encoded_finished = serde_json::to_string(&decoded_finished).expect("encode");
+        assert!(!encoded_finished.contains("output_detail"));
+        assert!(!encoded_finished.contains("exit_code"));
+        assert!(!encoded_finished.contains("duration_ms"));
     }
 }

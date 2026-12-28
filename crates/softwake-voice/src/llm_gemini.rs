@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 
 use crate::llm::{
-    BearerResolver, ChatMessage, ChatRole, LlmBackend, LlmStepOutput, ToolCall, ToolDefinition,
+    BearerResolver, ChatMessage, ChatRole, LlmBackend, LlmStepOutput, ToolCall, ToolChoice,
+    ToolDefinition,
 };
 use crate::llm_http::{
     collect_secrets, debug_redacted_headers, post_sse_cancellable, read_line_cancellable,
@@ -30,7 +31,61 @@ use crate::vision::{GEMINI_API_BASE, validate_gemini_model_id};
 pub const DEFAULT_GEMINI_LLM_MODEL: &str = "gemini-4-neon";
 
 /// Default maximum output tokens requested from Gemini.
-pub const DEFAULT_GEMINI_MAX_OUTPUT_TOKENS: u32 = 1024;
+pub const DEFAULT_GEMINI_MAX_OUTPUT_TOKENS: u32 = 8192;
+
+/// Return the model-family-appropriate Gemini `generationConfig.thinkingConfig`
+/// object, or `None` when `thinkingConfig` must be omitted to avoid HTTP 400.
+///
+/// Rules:
+/// - Strips optional `models/` prefix and lowercases.
+/// - Never applied to `-tts` models.
+/// - Gemini 3 / Gemini 4+ (`gemini-<major>` with `major >= 3`, e.g. `gemini-4-neon`,
+///   `gemini-3-flash-preview`): `{ "thinkingLevel": "low" }` (never `"minimal"` or
+///   `thinkingBudget`).
+/// - Gemini 2.5 (`gemini-2.5-*`): `{ "thinkingBudget": 0 }` for Flash variants,
+///   `{ "thinkingBudget": 128 }` for Pro / other 2.5 variants (never `thinkingLevel`).
+/// - Older (`gemini-2.0-*`, `gemini-1.5-*`) or unknown model names: `None`.
+#[must_use]
+pub(crate) fn gemini_thinking_config(model: &str) -> Option<Value> {
+    let normalized = model.trim().to_ascii_lowercase();
+    let name = normalized.strip_prefix("models/").unwrap_or(&normalized);
+    if name.contains("-tts") {
+        return None;
+    }
+    let rest = name.strip_prefix("gemini-")?;
+    let version_token: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    if version_token.is_empty() {
+        return None;
+    }
+    let suffix = &rest[version_token.len()..];
+    if !suffix.is_empty() && !suffix.starts_with('-') {
+        return None;
+    }
+    let mut parts = version_token.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: Option<u32> = match parts.next() {
+        Some(s) => Some(s.parse().ok()?),
+        None => None,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+
+    if major >= 3 {
+        Some(json!({ "thinkingLevel": "low" }))
+    } else if major == 2 && minor == Some(5) {
+        if name.contains("flash") {
+            Some(json!({ "thinkingBudget": 0 }))
+        } else {
+            Some(json!({ "thinkingBudget": 128 }))
+        }
+    } else {
+        None
+    }
+}
 
 /// Build the validated Gemini `streamGenerateContent?alt=sse` endpoint URL.
 ///
@@ -63,7 +118,7 @@ pub struct GeminiLlmConfig {
     pub model: String,
     /// Optional sampling temperature (omitted from `generationConfig` when `None`).
     pub temperature: Option<f32>,
-    /// Optional `maxOutputTokens` cap (default: `Some(1024)`).
+    /// Optional `maxOutputTokens` cap (default: `Some(8192)`).
     pub max_output_tokens: Option<u32>,
     /// Optional static Gemini API key sent ONLY via `x-goog-api-key` (redacted in `Debug`).
     pub api_key: Option<String>,
@@ -190,7 +245,19 @@ pub fn build_gemini_request_json(
     messages: &[ChatMessage],
     tools: &[ToolDefinition],
 ) -> Value {
-    build_gemini_request_json_with_meta(config, messages, tools, &HashMap::new())
+    build_gemini_request_json_with_tool_choice(config, messages, tools, ToolChoice::Auto)
+}
+
+/// Build a native Gemini `streamGenerateContent` JSON request payload with
+/// explicit [`ToolChoice`] control.
+#[must_use]
+pub fn build_gemini_request_json_with_tool_choice(
+    config: &GeminiLlmConfig,
+    messages: &[ChatMessage],
+    tools: &[ToolDefinition],
+    tool_choice: ToolChoice,
+) -> Value {
+    build_gemini_request_json_with_meta(config, messages, tools, tool_choice, &HashMap::new())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -198,6 +265,7 @@ fn build_gemini_request_json_with_meta(
     config: &GeminiLlmConfig,
     messages: &[ChatMessage],
     tools: &[ToolDefinition],
+    tool_choice: ToolChoice,
     call_meta: &HashMap<String, GeminiCallMeta>,
 ) -> Value {
     let mut system_parts = Vec::new();
@@ -312,6 +380,16 @@ fn build_gemini_request_json_with_meta(
             "tools".to_owned(),
             json!([{ "functionDeclarations": declarations }]),
         );
+        if matches!(tool_choice, ToolChoice::None) {
+            payload.insert(
+                "toolConfig".to_owned(),
+                json!({
+                    "functionCallingConfig": {
+                        "mode": "NONE"
+                    }
+                }),
+            );
+        }
     }
 
     let mut gen_cfg = Map::new();
@@ -320,6 +398,9 @@ fn build_gemini_request_json_with_meta(
     }
     if let Some(max_out) = config.max_output_tokens {
         gen_cfg.insert("maxOutputTokens".to_owned(), Value::from(max_out.max(1)));
+    }
+    if let Some(thinking_cfg) = gemini_thinking_config(&config.model) {
+        gen_cfg.insert("thinkingConfig".to_owned(), thinking_cfg);
     }
     if !gen_cfg.is_empty() {
         payload.insert("generationConfig".to_owned(), Value::Object(gen_cfg));
@@ -345,6 +426,9 @@ fn parse_gemini_sse_stream_with_timeout<R: BufRead>(
     let mut last_activity = Instant::now();
     let mut turn_thought_signature: Option<String> = None;
     let mut any_call_has_direct_signature = false;
+    let mut last_finish_reason: Option<String> = None;
+    let mut block_reason: Option<String> = None;
+    let mut thought_parts_skipped: usize = 0;
 
     loop {
         cancel.check()?;
@@ -389,10 +473,31 @@ fn parse_gemini_sse_stream_with_timeout<R: BufRead>(
             return Err(VoiceError::Llm(format!("Gemini stream error: {safe_msg}")));
         }
 
-        let parts = value
+        if let Some(reason) = value
+            .get("promptFeedback")
+            .and_then(|pf| pf.get("blockReason"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            block_reason = Some(reason.to_owned());
+        }
+
+        let first_candidate = value
             .get("candidates")
             .and_then(Value::as_array)
-            .and_then(|cands| cands.first())
+            .and_then(|cands| cands.first());
+
+        if let Some(reason) = first_candidate
+            .and_then(|cand| cand.get("finishReason"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            last_finish_reason = Some(reason.to_owned());
+        }
+
+        let parts = first_candidate
             .and_then(|cand| cand.get("content"))
             .and_then(|content| content.get("parts"))
             .and_then(Value::as_array);
@@ -412,6 +517,7 @@ fn parse_gemini_sse_stream_with_timeout<R: BufRead>(
 
                 // CRITICAL: Never emit Gemini thinking/reasoning text to speech!
                 if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                    thought_parts_skipped += 1;
                     continue;
                 }
 
@@ -482,6 +588,29 @@ fn parse_gemini_sse_stream_with_timeout<R: BufRead>(
     }
 
     cancel.check()?;
+    let abnormal_finish = last_finish_reason
+        .as_deref()
+        .is_some_and(|reason| !reason.eq_ignore_ascii_case("STOP"));
+    if full_reply.trim().is_empty()
+        && tool_calls.is_empty()
+        && (block_reason.is_some() || thought_parts_skipped > 0 || abnormal_finish)
+    {
+        let mut diag = Vec::new();
+        if let Some(reason) = &last_finish_reason {
+            diag.push(format!("finishReason={reason}"));
+        }
+        if let Some(block) = &block_reason {
+            diag.push(format!("blockReason={block}"));
+        }
+        if thought_parts_skipped > 0 {
+            diag.push(format!("thought_parts_skipped={thought_parts_skipped}"));
+        }
+        let safe_diag = redact_secrets(&diag.join(", "), secrets);
+        return Err(VoiceError::Llm(format!(
+            "Gemini returned an empty response ({safe_diag})"
+        )));
+    }
+
     Ok(LlmStepOutput {
         content: full_reply,
         tool_calls,
@@ -542,11 +671,27 @@ impl LlmBackend for GeminiLlmClient {
         cancel: &CancelToken,
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<LlmStepOutput, VoiceError> {
+        self.stream_chat_with_tool_choice(messages, tools, ToolChoice::Auto, cancel, on_delta)
+    }
+
+    fn stream_chat_with_tool_choice(
+        &mut self,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        tool_choice: ToolChoice,
+        cancel: &CancelToken,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<LlmStepOutput, VoiceError> {
         cancel.check()?;
 
         let url = build_gemini_stream_url(&self.config.api_base, &self.config.model)?;
-        let payload =
-            build_gemini_request_json_with_meta(&self.config, messages, tools, &self.call_meta);
+        let payload = build_gemini_request_json_with_meta(
+            &self.config,
+            messages,
+            tools,
+            tool_choice,
+            &self.call_meta,
+        );
         let body = serde_json::to_string(&payload)?;
 
         let api_key = resolve_credential(
@@ -1017,7 +1162,7 @@ mod tests {
         .expect("parse thought-part signature");
 
         assert!(deltas1.is_empty(), "thought text must never be emitted");
-        assert!(out1.content.is_empty());
+        assert_eq!(out1.content, "");
         assert_eq!(out1.tool_calls.len(), 1);
         assert_eq!(
             meta1
@@ -1066,7 +1211,7 @@ mod tests {
             .stream_chat_with_tools(&[ChatMessage::user("status")], &[], &cancel, &mut |_| {})
             .expect("step 1");
         assert_eq!(step1.tool_calls.len(), 1);
-        assert!(step1.content.is_empty());
+        assert_eq!(step1.content, "");
 
         let call = &step1.tool_calls[0];
         let history = vec![
@@ -1087,5 +1232,125 @@ mod tests {
             parsed1["contents"][1]["parts"][0]["thoughtSignature"],
             "sig_trailing_empty_text"
         );
+    }
+
+    #[test]
+    fn gemini_thinking_config_matches_model_families_and_skips_tts_and_legacy() {
+        use super::{DEFAULT_GEMINI_MAX_OUTPUT_TOKENS, gemini_thinking_config};
+
+        assert_eq!(DEFAULT_GEMINI_MAX_OUTPUT_TOKENS, 8192);
+        assert_eq!(
+            gemini_thinking_config("gemini-4-neon"),
+            Some(json!({ "thinkingLevel": "low" }))
+        );
+        assert_eq!(
+            gemini_thinking_config("models/Gemini-4-Neon"),
+            Some(json!({ "thinkingLevel": "low" }))
+        );
+        assert_eq!(
+            gemini_thinking_config("gemini-3-flash-preview"),
+            Some(json!({ "thinkingLevel": "low" }))
+        );
+        assert_eq!(
+            gemini_thinking_config("gemini-2.5-flash"),
+            Some(json!({ "thinkingBudget": 0 }))
+        );
+        assert_eq!(
+            gemini_thinking_config("gemini-2.5-flash-lite"),
+            Some(json!({ "thinkingBudget": 0 }))
+        );
+        assert_eq!(
+            gemini_thinking_config("gemini-2.5-pro"),
+            Some(json!({ "thinkingBudget": 128 }))
+        );
+        assert_eq!(gemini_thinking_config("gemini-2.5-flash-preview-tts"), None);
+        assert_eq!(gemini_thinking_config("gemini-3-tts"), None);
+        assert_eq!(gemini_thinking_config("gemini-2.0-flash"), None);
+        assert_eq!(gemini_thinking_config("gemini-1.5-pro"), None);
+        assert_eq!(gemini_thinking_config("custom-model"), None);
+        assert_eq!(gemini_thinking_config("gemini-3foo"), None);
+        assert_eq!(gemini_thinking_config("gemini-2.5bar"), None);
+        assert_eq!(gemini_thinking_config("gemini-2.5.1-flash"), None);
+        assert_eq!(gemini_thinking_config("gemini-2."), None);
+    }
+
+    #[test]
+    fn gemini_request_emits_thinking_config_and_tool_choice_none_mode() {
+        use super::build_gemini_request_json_with_tool_choice;
+        use crate::llm::ToolChoice;
+
+        let cfg = GeminiLlmConfig::for_base("http://127.0.0.1:8080", "gemini-4-neon");
+        let tools = vec![ToolDefinition {
+            name: "orca_status".to_owned(),
+            description: "Inspect status".to_owned(),
+            parameters: json!({"type": "object", "properties": {}}),
+        }];
+        let msgs = vec![ChatMessage::user("hi")];
+
+        let auto_payload =
+            build_gemini_request_json_with_tool_choice(&cfg, &msgs, &tools, ToolChoice::Auto);
+        assert_eq!(auto_payload["generationConfig"]["maxOutputTokens"], 8192);
+        assert_eq!(
+            auto_payload["generationConfig"]["thinkingConfig"],
+            json!({ "thinkingLevel": "low" })
+        );
+        assert!(auto_payload.get("toolConfig").is_none());
+
+        let none_payload =
+            build_gemini_request_json_with_tool_choice(&cfg, &msgs, &tools, ToolChoice::None);
+        assert_eq!(
+            none_payload["tools"][0]["functionDeclarations"][0]["name"],
+            "orca_status"
+        );
+        assert_eq!(
+            none_payload["toolConfig"]["functionCallingConfig"]["mode"],
+            "NONE"
+        );
+
+        // Older 2.0 model omits thinkingConfig completely.
+        let legacy_cfg = GeminiLlmConfig::for_base("http://127.0.0.1:8080", "gemini-2.0-flash");
+        let legacy_payload = build_gemini_request_json(&legacy_cfg, &msgs, &[]);
+        assert!(
+            legacy_payload["generationConfig"]
+                .get("thinkingConfig")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn gemini_sse_reports_diagnostics_on_max_tokens_thought_only_and_block_reason() {
+        let cancel = CancelToken::new();
+        let mut meta = HashMap::new();
+
+        // 1. Thought-only MAX_TOKENS exhaustion must error with diagnostics.
+        let sse_max = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"Long reasoning...\"}]},\"finishReason\":\"MAX_TOKENS\"}]}\n\n";
+        let err_max = parse_gemini_sse_stream_with_timeout(
+            sse_max.as_bytes(),
+            1,
+            &mut meta,
+            &cancel,
+            Duration::from_secs(5),
+            &["AIza-secret"],
+            &mut |_| {},
+        )
+        .expect_err("thought-only MAX_TOKENS must fail");
+        let msg_max = err_max.to_string();
+        assert!(msg_max.contains("MAX_TOKENS"), "{msg_max}");
+        assert!(msg_max.contains("thought_parts_skipped=1"), "{msg_max}");
+
+        // 2. promptFeedback.blockReason with empty response must error with blockReason.
+        let sse_block = "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n";
+        let err_block = parse_gemini_sse_stream_with_timeout(
+            sse_block.as_bytes(),
+            2,
+            &mut meta,
+            &cancel,
+            Duration::from_secs(5),
+            &[],
+            &mut |_| {},
+        )
+        .expect_err("blocked response must fail");
+        let msg_block = err_block.to_string();
+        assert!(msg_block.contains("blockReason=SAFETY"), "{msg_block}");
     }
 }

@@ -14,8 +14,8 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use tauri::{
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, WebviewUrl,
-    WebviewWindowBuilder, WindowEvent,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize,
+    WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 
 pub(crate) use hud_pos::HudMode;
@@ -28,6 +28,8 @@ const MINI_CONFIRM_HEIGHT: f64 = 156.0;
 const MINI_CONFIRM_TALL_HEIGHT: f64 = 228.0;
 const HUD_WIDTH: f64 = 360.0;
 const HUD_HEIGHT: f64 = 460.0;
+const HUD_MIN_WIDTH: f64 = 340.0;
+const HUD_MIN_HEIGHT: f64 = 360.0;
 const MOVE_SAVE_DEBOUNCE: Duration = Duration::from_millis(200);
 const PROGRAMMATIC_MOVE_GUARD: Duration = Duration::from_millis(300);
 const MINIMIZED_COORD_THRESHOLD: i32 = -10_000;
@@ -64,9 +66,18 @@ struct HudRuntimeState {
     mode: HudMode,
     confirm_expansion: ConfirmExpansion,
     position: Option<(i32, i32)>,
+    full_size: Option<(f64, f64)>,
     visible: bool,
     suppress_move_until: Option<Instant>,
     last_move_save: Option<Instant>,
+}
+
+fn sanitize_full_size(width: Option<f64>, height: Option<f64>) -> Option<(f64, f64)> {
+    let (w, h) = width.zip(height)?;
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    Some((w.max(HUD_MIN_WIDTH), h.max(HUD_MIN_HEIGHT)))
 }
 
 fn hud_state() -> &'static Mutex<HudRuntimeState> {
@@ -77,6 +88,7 @@ fn hud_state() -> &'static Mutex<HudRuntimeState> {
             mode: loaded.mode,
             confirm_expansion: ConfirmExpansion::Collapsed,
             position: loaded.x.zip(loaded.y),
+            full_size: sanitize_full_size(loaded.full_width, loaded.full_height),
             visible: true,
             suppress_move_until: None,
             last_move_save: None,
@@ -90,6 +102,22 @@ const fn effective_hud_dimensions(mode: HudMode, confirm: ConfirmExpansion) -> (
         (HudMode::Mini, ConfirmExpansion::Standard) => (MINI_WIDTH, MINI_CONFIRM_HEIGHT),
         (HudMode::Mini, ConfirmExpansion::Tall) => (MINI_WIDTH, MINI_CONFIRM_TALL_HEIGHT),
         (HudMode::Full, _) => (HUD_WIDTH, HUD_HEIGHT),
+    }
+}
+
+fn resolved_hud_dimensions(
+    mode: HudMode,
+    confirm: ConfirmExpansion,
+    full_size: Option<(f64, f64)>,
+) -> (f64, f64) {
+    match mode {
+        HudMode::Mini => effective_hud_dimensions(HudMode::Mini, confirm),
+        HudMode::Full => match full_size {
+            Some((w, h)) if w.is_finite() && h.is_finite() => {
+                (w.max(HUD_MIN_WIDTH), h.max(HUD_MIN_HEIGHT))
+            }
+            _ => (HUD_WIDTH, HUD_HEIGHT),
+        },
     }
 }
 
@@ -174,6 +202,9 @@ pub fn run() {
                 }
                 WindowEvent::Moved(pos) => {
                     handle_hud_moved(window, *pos);
+                }
+                WindowEvent::Resized(size) => {
+                    handle_hud_resized(window, *size);
                 }
                 _ => {}
             },
@@ -287,23 +318,77 @@ pub(crate) fn assert_hud_on_top_if_visible<R: tauri::Runtime>(app: &AppHandle<R>
     }
 }
 
-fn persist_state(mode: HudMode, position: Option<(i32, i32)>) {
+fn persist_state(mode: HudMode, position: Option<(i32, i32)>, full_size: Option<(f64, f64)>) {
     let (x, y) = match position {
         Some((px, py)) => (Some(px), Some(py)),
         None => (None, None),
     };
-    let payload = HudPosition { x, y, mode };
+    let (full_width, full_height) = match full_size {
+        Some((w, h)) => (Some(w), Some(h)),
+        None => (None, None),
+    };
+    let payload = HudPosition {
+        x,
+        y,
+        mode,
+        full_width,
+        full_height,
+    };
     if let Err(err) = hud_pos::save(&payload) {
         eprintln!("softwake-ui: unable to persist hud-position.json: {err}");
     }
 }
 
 fn flush_persisted_hud_state() {
-    let (mode, position) = {
+    let (mode, position, full_size) = {
         let guard = hud_state().lock().unwrap_or_else(PoisonError::into_inner);
-        (guard.mode, guard.position)
+        (guard.mode, guard.position, guard.full_size)
     };
-    persist_state(mode, position);
+    persist_state(mode, position, full_size);
+}
+
+fn handle_hud_resized<R: tauri::Runtime>(window: &tauri::Window<R>, size: PhysicalSize<u32>) {
+    if size.width == 0 || size.height == 0 {
+        return;
+    }
+    if !window.is_visible().unwrap_or(false)
+        || window.is_minimized().unwrap_or(false)
+        || window.is_maximized().unwrap_or(false)
+    {
+        return;
+    }
+
+    let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+    let lw = (f64::from(size.width) / scale).round().max(HUD_MIN_WIDTH);
+    let lh = (f64::from(size.height) / scale).round().max(HUD_MIN_HEIGHT);
+
+    let now = Instant::now();
+    let to_save = {
+        let mut guard = hud_state().lock().unwrap_or_else(PoisonError::into_inner);
+        if !guard.visible || guard.mode != HudMode::Full {
+            return;
+        }
+        if guard.suppress_move_until.is_some_and(|until| now < until) {
+            return;
+        }
+        if guard.full_size == Some((lw, lh)) {
+            return;
+        }
+        guard.full_size = Some((lw, lh));
+        let should_save = guard
+            .last_move_save
+            .is_none_or(|last| now.duration_since(last) >= MOVE_SAVE_DEBOUNCE);
+        if should_save {
+            guard.last_move_save = Some(now);
+            Some((guard.mode, guard.position, guard.full_size))
+        } else {
+            None
+        }
+    };
+
+    if let Some((mode, position, full_size)) = to_save {
+        persist_state(mode, position, full_size);
+    }
 }
 
 fn handle_hud_moved<R: tauri::Runtime>(window: &tauri::Window<R>, pos: PhysicalPosition<i32>) {
@@ -313,7 +398,10 @@ fn handle_hud_moved<R: tauri::Runtime>(window: &tauri::Window<R>, pos: PhysicalP
     if pos.x <= MINIMIZED_COORD_THRESHOLD || pos.y <= MINIMIZED_COORD_THRESHOLD {
         return;
     }
-    if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+    if !window.is_visible().unwrap_or(false)
+        || window.is_minimized().unwrap_or(false)
+        || window.is_maximized().unwrap_or(false)
+    {
         return;
     }
 
@@ -352,23 +440,64 @@ fn handle_hud_moved<R: tauri::Runtime>(window: &tauri::Window<R>, pos: PhysicalP
             .is_none_or(|last| now.duration_since(last) >= MOVE_SAVE_DEBOUNCE);
         if should_save {
             guard.last_move_save = Some(now);
-            Some((guard.mode, guard.position))
+            Some((guard.mode, guard.position, guard.full_size))
         } else {
             None
         }
     };
 
-    if let Some((mode, position)) = to_save {
-        persist_state(mode, position);
+    if let Some((mode, position, full_size)) = to_save {
+        persist_state(mode, position, full_size);
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HudSizeConstraints {
+    min: Option<(f64, f64)>,
+    max: Option<(f64, f64)>,
+}
+
+fn hud_size_constraints(mode: HudMode, width: f64, height: f64) -> HudSizeConstraints {
+    match mode {
+        HudMode::Mini => HudSizeConstraints {
+            min: Some((width, height)),
+            max: Some((width, height)),
+        },
+        HudMode::Full => HudSizeConstraints {
+            min: Some((HUD_MIN_WIDTH, HUD_MIN_HEIGHT)),
+            max: None,
+        },
+    }
+}
+
+fn apply_hud_window_size_and_constraints<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    mode: HudMode,
+    width: f64,
+    height: f64,
+) {
+    if mode == HudMode::Mini {
+        let _ = window.unmaximize();
+    }
+    // Keep GTK3 resizable=true so programmatic set_size() is honored on X11 & Wayland;
+    // lock Mini-Bar user resizing via matching min/max size bounds instead.
+    let _ = window.set_resizable(true);
+    let _ = window.set_min_size(None::<LogicalSize<f64>>);
+    let _ = window.set_max_size(None::<LogicalSize<f64>>);
+    let _ = window.set_size(LogicalSize::new(width, height));
+
+    let bounds = hud_size_constraints(mode, width, height);
+    let _ = window.set_min_size(bounds.min.map(|(w, h)| LogicalSize::new(w, h)));
+    let _ = window.set_max_size(bounds.max.map(|(w, h)| LogicalSize::new(w, h)));
+}
+
 fn open_hud<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
-    let (mode, saved_pos) = {
+    let (mode, saved_pos, saved_full_size) = {
         let guard = hud_state().lock().unwrap_or_else(PoisonError::into_inner);
-        (guard.mode, guard.position)
+        (guard.mode, guard.position, guard.full_size)
     };
-    let (width, height) = effective_hud_dimensions(mode, ConfirmExpansion::Collapsed);
+    let (width, height) =
+        resolved_hud_dimensions(mode, ConfirmExpansion::Collapsed, saved_full_size);
     let wayland = hud_pos::is_wayland();
 
     let mut builder = WebviewWindowBuilder::new(app, "hud", WebviewUrl::App("hud.html".into()))
@@ -381,6 +510,10 @@ fn open_hud<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         .transparent(true)
         .visible(true)
         .focused(false);
+
+    if mode == HudMode::Full {
+        builder = builder.min_inner_size(HUD_MIN_WIDTH, HUD_MIN_HEIGHT);
+    }
 
     let initial_pos = if wayland {
         None
@@ -405,7 +538,7 @@ fn open_hud<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     }
 
     let window = builder.build()?;
-    let _ = window.set_size(LogicalSize::new(width, height));
+    apply_hud_window_size_and_constraints(&window, mode, width, height);
     if let Some((x, y)) = initial_pos {
         let _ = window.set_position(LogicalPosition::new(x, y));
     }
@@ -421,33 +554,44 @@ pub(crate) fn apply_hud_mode<R: tauri::Runtime>(
     let window = app
         .get_webview_window("hud")
         .ok_or_else(|| "HUD window is not available".to_owned())?;
-    let (old_mode, was_expansion, saved_pos) = {
+    let (old_mode, was_expansion, saved_pos, saved_full_size) = {
         let guard = hud_state().lock().unwrap_or_else(PoisonError::into_inner);
-        (guard.mode, guard.confirm_expansion, guard.position)
+        (
+            guard.mode,
+            guard.confirm_expansion,
+            guard.position,
+            guard.full_size,
+        )
     };
-    let (old_w, old_h) = effective_hud_dimensions(old_mode, was_expansion);
-    let (new_w, new_h) = effective_hud_dimensions(new_mode, ConfirmExpansion::Collapsed);
+    let (old_w, old_h) = resolved_hud_dimensions(old_mode, was_expansion, saved_full_size);
+    let (new_w, new_h) =
+        resolved_hud_dimensions(new_mode, ConfirmExpansion::Collapsed, saved_full_size);
     let wayland = hud_pos::is_wayland();
+    let was_maximized = window.is_maximized().unwrap_or(false);
 
     let next_pos = if wayland {
         saved_pos
     } else {
-        let current_xy =
-            if window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false) {
-                window
-                    .outer_position()
-                    .ok()
-                    .filter(|p| p.x > MINIMIZED_COORD_THRESHOLD && p.y > MINIMIZED_COORD_THRESHOLD)
-                    .map(|p| {
-                        let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
-                        (f64::from(p.x) / scale, f64::from(p.y) / scale)
-                    })
-            } else {
-                None
-            };
+        let current_xy = if !was_maximized
+            && window.is_visible().unwrap_or(false)
+            && !window.is_minimized().unwrap_or(false)
+        {
+            window
+                .outer_position()
+                .ok()
+                .filter(|p| p.x > MINIMIZED_COORD_THRESHOLD && p.y > MINIMIZED_COORD_THRESHOLD)
+                .map(|p| {
+                    let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+                    (f64::from(p.x) / scale, f64::from(p.y) / scale)
+                })
+        } else {
+            None
+        };
         let (cur_x, cur_y, anchor_h) = current_xy.map_or_else(
             || {
-                let base_h = effective_hud_dimensions(old_mode, ConfirmExpansion::Collapsed).1;
+                let base_h =
+                    resolved_hud_dimensions(old_mode, ConfirmExpansion::Collapsed, saved_full_size)
+                        .1;
                 let (x, y) = saved_pos.map_or_else(
                     || default_hud_position(app, old_w, base_h),
                     |(sx, sy)| (f64::from(sx), f64::from(sy)),
@@ -473,7 +617,7 @@ pub(crate) fn apply_hud_mode<R: tauri::Runtime>(
         guard.suppress_move_until = Some(Instant::now() + PROGRAMMATIC_MOVE_GUARD);
     }
 
-    let _ = window.set_size(LogicalSize::new(new_w, new_h));
+    apply_hud_window_size_and_constraints(&window, new_mode, new_w, new_h);
     if let Some((nx, ny)) = next_pos.filter(|_| !wayland) {
         let _ = window.set_position(LogicalPosition::new(f64::from(nx), f64::from(ny)));
     }
@@ -481,7 +625,7 @@ pub(crate) fn apply_hud_mode<R: tauri::Runtime>(
     let _ = window.unminimize();
     let _ = window.show();
 
-    persist_state(new_mode, next_pos);
+    persist_state(new_mode, next_pos, saved_full_size);
     let _ = app.emit("softwake://hud-mode", new_mode.as_str());
     Ok(new_mode)
 }
@@ -559,7 +703,7 @@ pub(crate) fn set_hud_confirm_expanded<R: tauri::Runtime>(
         guard.suppress_move_until = Some(Instant::now() + PROGRAMMATIC_MOVE_GUARD);
     }
 
-    let _ = window.set_size(LogicalSize::new(new_w, new_h));
+    apply_hud_window_size_and_constraints(&window, HudMode::Mini, new_w, new_h);
     if let Some((nx, ny)) = next_pos {
         let _ = window.set_position(LogicalPosition::new(nx, ny));
     }
@@ -571,12 +715,12 @@ pub(crate) fn hide_hud_window<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(
     let window = app
         .get_webview_window("hud")
         .ok_or_else(|| "HUD window is not available".to_owned())?;
-    let (mode, position) = {
+    let (mode, position, full_size) = {
         let mut guard = hud_state().lock().unwrap_or_else(PoisonError::into_inner);
         guard.visible = false;
-        (guard.mode, guard.position)
+        (guard.mode, guard.position, guard.full_size)
     };
-    persist_state(mode, position);
+    persist_state(mode, position, full_size);
     window.hide().map_err(|err| err.to_string())?;
     let _ = app.emit("softwake://hud-visibility", false);
     Ok(())
@@ -595,14 +739,19 @@ pub(crate) fn show_hud_window<R: tauri::Runtime>(
     let window = app
         .get_webview_window("hud")
         .ok_or_else(|| "HUD window is not available".to_owned())?;
-    let (mode, confirm_expansion, saved_pos) = {
+    let (mode, confirm_expansion, saved_pos, saved_full_size) = {
         let mut guard = hud_state().lock().unwrap_or_else(PoisonError::into_inner);
         guard.visible = true;
         guard.suppress_move_until = Some(Instant::now() + PROGRAMMATIC_MOVE_GUARD);
-        (guard.mode, guard.confirm_expansion, guard.position)
+        (
+            guard.mode,
+            guard.confirm_expansion,
+            guard.position,
+            guard.full_size,
+        )
     };
-    let (width, height) = effective_hud_dimensions(mode, confirm_expansion);
-    let _ = window.set_size(LogicalSize::new(width, height));
+    let (width, height) = resolved_hud_dimensions(mode, confirm_expansion, saved_full_size);
+    apply_hud_window_size_and_constraints(&window, mode, width, height);
     if !hud_pos::is_wayland() {
         let (x, y) = match saved_pos {
             Some((sx, sy)) => {
@@ -827,6 +976,18 @@ mod tests {
             capability.contains("\"hud\""),
             "capability missing hud window"
         );
+        for window_perm in [
+            "core:window:allow-start-dragging",
+            "core:window:allow-start-resize-dragging",
+            "core:window:allow-toggle-maximize",
+            "core:window:allow-unmaximize",
+            "core:window:allow-is-maximized",
+        ] {
+            assert!(
+                capability.contains(window_perm),
+                "capabilities/default.json missing {window_perm}"
+            );
+        }
     }
 
     #[test]
@@ -854,6 +1015,41 @@ mod tests {
         assert_eq!(
             effective_hud_dimensions(HudMode::Full, ConfirmExpansion::Tall),
             (360.0, 460.0)
+        );
+    }
+
+    #[test]
+    fn hud_size_constraints_lock_mini_and_allow_full_resize() {
+        for expansion in [
+            ConfirmExpansion::Collapsed,
+            ConfirmExpansion::Standard,
+            ConfirmExpansion::Tall,
+        ] {
+            let (w, h) = effective_hud_dimensions(HudMode::Mini, expansion);
+            assert_eq!(
+                super::hud_size_constraints(HudMode::Mini, w, h),
+                super::HudSizeConstraints {
+                    min: Some((w, h)),
+                    max: Some((w, h)),
+                },
+                "Mini-Bar ({expansion:?}) must lock min == max == target"
+            );
+        }
+        assert_eq!(
+            super::hud_size_constraints(HudMode::Full, 360.0, 460.0),
+            super::HudSizeConstraints {
+                min: Some((340.0, 360.0)),
+                max: None,
+            },
+            "Full HUD must enforce 340x360 min and unbounded max"
+        );
+        assert_eq!(
+            super::hud_size_constraints(HudMode::Full, 640.0, 720.0),
+            super::HudSizeConstraints {
+                min: Some((340.0, 360.0)),
+                max: None,
+            },
+            "Custom Full HUD size still keeps 340x360 min and unbounded max"
         );
     }
 
@@ -1566,6 +1762,406 @@ const flushMicrotasks = async () => {
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => panic!("failed to spawn node for Controls UI test: {err}"),
+        }
+    }
+
+    const HUD_PILLS_NARRATION_WINDOW_HARNESS: &str = r#"
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const htmlPath = process.argv[1];
+const jsPath = process.argv[2];
+const html = fs.readFileSync(htmlPath, "utf8");
+const js = fs.readFileSync(jsPath, "utf8");
+
+// Verify header button order: #hud-controls -> #hud-minimize -> #hud-maximize -> #hud-hide
+const idxControls = html.indexOf('id="hud-controls"');
+const idxMinimize = html.indexOf('id="hud-minimize"');
+const idxMaximize = html.indexOf('id="hud-maximize"');
+const idxHide = html.indexOf('id="hud-hide"');
+assert.ok(
+  idxControls > 0 && idxControls < idxMinimize && idxMinimize < idxMaximize && idxMaximize < idxHide,
+  "header actions order must be controls -> minimize -> maximize -> hide",
+);
+assert.ok(html.includes('id="hud-resize-grip"'), "missing #hud-resize-grip");
+assert.ok(html.includes('id="hud-new-activity"'), "missing #hud-new-activity");
+assert.ok(html.includes('id="hud-tool-live"'), "missing #hud-tool-live");
+
+const elements = new Map();
+const copiedTexts = [];
+const timers = [];
+
+function makeEl(tagOrId) {
+  const classes = new Set();
+  const attrs = new Map();
+  const listeners = new Map();
+  let innerHtmlWrites = 0;
+  let innerHtmlVal = "";
+  const el = {
+    id: tagOrId,
+    tagName: String(tagOrId).toUpperCase(),
+    hidden: false,
+    disabled: false,
+    textContent: "",
+    title: "",
+    value: "",
+    placeholder: "",
+    type: "",
+    scrollTop: 0,
+    scrollHeight: 0,
+    clientHeight: 0,
+    offsetWidth: 0,
+    children: [],
+    parentElement: null,
+    style: {},
+    dataset: {},
+    scrolledIntoView: false,
+    get innerHTML() { return innerHtmlVal; },
+    set innerHTML(v) { innerHtmlWrites += 1; innerHtmlVal = String(v); },
+    get _innerHtmlWrites() { return innerHtmlWrites; },
+    get className() { return Array.from(classes).join(" "); },
+    set className(v) {
+      classes.clear();
+      String(v || "").split(/\s+/).filter(Boolean).forEach((c) => classes.add(c));
+    },
+    classList: {
+      add(...xs) { xs.forEach((x) => classes.add(x)); },
+      remove(...xs) { xs.forEach((x) => classes.delete(x)); },
+      toggle(x, force) {
+        if (force === undefined) {
+          if (classes.has(x)) classes.delete(x); else classes.add(x);
+        } else if (force) { classes.add(x); } else { classes.delete(x); }
+      },
+      contains(x) { return classes.has(x); },
+    },
+    setAttribute(k, v) {
+      attrs.set(k, String(v));
+      if (k === "class") el.className = v;
+      if (k === "id") el.id = String(v);
+    },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    dispatch(type, eventObj = {}) {
+      const fns = listeners.get(type) || [];
+      for (const fn of fns) fn(eventObj);
+    },
+    appendChild(child) {
+      child.parentElement = this;
+      this.children.push(child);
+      return child;
+    },
+    removeChild(child) {
+      const i = this.children.indexOf(child);
+      if (i >= 0) {
+        this.children.splice(i, 1);
+        child.parentElement = null;
+      }
+      return child;
+    },
+    scrollIntoView() { this.scrolledIntoView = true; },
+    focus() {},
+    closest(selector) {
+      const want = selector.split(",").map((s) => s.trim().toUpperCase());
+      let cur = this;
+      while (cur) {
+        if (want.includes(cur.tagName)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    },
+  };
+  return el;
+}
+
+let mockMaximized = false;
+let toggleMaximizeCalls = 0;
+const resizeDragDirs = [];
+const mockWindow = {
+  async toggleMaximize() {
+    toggleMaximizeCalls += 1;
+    mockMaximized = !mockMaximized;
+  },
+  async isMaximized() {
+    return mockMaximized;
+  },
+  async startResizeDragging(dir) {
+    resizeDragDirs.push(dir);
+  },
+};
+
+const windowListeners = new Map();
+const context = vm.createContext({
+  window: {
+    __TAURI__: {
+      core: null,
+      event: null,
+      window: { getCurrentWindow: () => mockWindow },
+    },
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, []);
+      windowListeners.get(type).push(fn);
+    },
+  },
+  navigator: {
+    clipboard: {
+      async writeText(t) { copiedTexts.push(t); },
+    },
+  },
+  document: {
+    body: { dataset: {} },
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, makeEl(id));
+      return elements.get(id);
+    },
+    createElement(tag) { return makeEl(tag); },
+    createElementNS(_ns, tag) { return makeEl(tag); },
+  },
+  requestAnimationFrame(fn) { fn(); },
+  setTimeout(fn, ms) {
+    const id = timers.length + 1;
+    timers.push({ id, fn, ms, cleared: false, kind: "timeout" });
+    return id;
+  },
+  clearTimeout(id) {
+    const t = timers.find((x) => x.id === id);
+    if (t) t.cleared = true;
+  },
+  setInterval(fn, ms) {
+    const id = timers.length + 1;
+    timers.push({ id, fn, ms, cleared: false, kind: "interval" });
+    return id;
+  },
+  clearInterval(id) {
+    const t = timers.find((x) => x.id === id);
+    if (t) t.cleared = true;
+  },
+  Date,
+  Math,
+  Set,
+  Map,
+  Array,
+  String,
+  Number,
+  Boolean,
+  Object,
+  Promise,
+  console,
+});
+
+vm.runInContext(js, context);
+
+function flushMicrotasks() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+function findByClass(node, cls) {
+  if (node.classList && node.classList.contains(cls)) return node;
+  for (const child of node.children || []) {
+    const found = findByClass(child, cls);
+    if (found) return found;
+  }
+  return null;
+}
+
+function findAllByClass(node, cls, out = []) {
+  if (node.classList && node.classList.contains(cls)) out.push(node);
+  for (const child of node.children || []) findAllByClass(child, cls, out);
+  return out;
+}
+
+(async () => {
+  const feed = elements.get("hud-feed");
+  const newChip = elements.get("hud-new-activity");
+  const toolLive = elements.get("hud-tool-live");
+  const fullHud = elements.get("full-hud");
+  const btnMax = elements.get("hud-maximize");
+  const header = elements.get("hud-header");
+  const grip = elements.get("hud-resize-grip");
+
+  context.setMode("full");
+
+  // 1. Interim narration bubble separation + single in-place tool pill update + XSS safety
+  context.handleDaemonEvent({ event: "assistant_delta", text: "Checking repo status." });
+  assert.strictEqual(feed.children.length, 1);
+  const preToolBubble = feed.children[0];
+  assert.strictEqual(preToolBubble.textContent, "Checking repo status.");
+
+  const xssPayload = "<img src=x onerror=alert(1)>";
+  context.handleDaemonEvent({
+    event: "tool_execution_started",
+    call_id: "call-shell-1",
+    tool_name: "run_shell",
+    tier: "read_only",
+    command_preview: `echo ${xssPayload}`,
+    args_detail: `echo ${xssPayload}\n(cwd: /tmp)`,
+  });
+  assert.strictEqual(feed.children.length, 2, "pill appended below pre-tool bubble");
+  const pill = feed.children[1];
+  assert.strictEqual(pill.dataset.state, "running");
+  assert.strictEqual(pill.dataset.callId, "call-shell-1");
+  const head = findByClass(pill, "tool-pill-head");
+  const drawer = findByClass(pill, "tp-drawer");
+  const preview = findByClass(pill, "tp-preview");
+  const meta = findByClass(pill, "tp-meta");
+  const labels = findAllByClass(pill, "tp-label");
+  const cmdPre = findByClass(pill, "tp-cmd");
+  const outPre = findByClass(pill, "tp-out");
+  assert.strictEqual(head.getAttribute("aria-expanded"), "false");
+  assert.strictEqual(head.getAttribute("aria-controls"), drawer.id);
+  assert.strictEqual(drawer.hidden, true);
+  assert.strictEqual(labels[0].textContent, "Command");
+  assert.strictEqual(preview.hidden, false);
+  assert.strictEqual(preview.textContent, `echo ${xssPayload}`);
+  assert.strictEqual(meta.textContent, "running");
+  assert.strictEqual(toolLive.textContent, "", "tool-live must not announce start or deltas");
+
+  // Finish same call_id updates pill IN-PLACE (still 2 feed children, NOT 3!)
+  context.handleDaemonEvent({
+    event: "tool_execution_finished",
+    call_id: "call-shell-1",
+    tool_name: "run_shell",
+    ok: true,
+    summary: "Shell command exited with code 0",
+    output_detail: `exit_code: 0\nstdout:\n${xssPayload}`,
+    exit_code: 0,
+    duration_ms: 42,
+  });
+  assert.strictEqual(feed.children.length, 2, "tool finish must update existing pill in place");
+  assert.strictEqual(pill.dataset.state, "ok");
+  assert.strictEqual(meta.textContent, "exit 0 · 42ms");
+  assert.strictEqual(outPre.textContent, `exit_code: 0\nstdout:\n${xssPayload}`);
+  assert.strictEqual(outPre.classList.contains("is-empty"), false);
+  assert.ok(toolLive.textContent.includes("run_shell finished"), toolLive.textContent);
+  // Assert zero innerHTML writes on pill or any descendant!
+  function assertNoInnerHtml(node) {
+    assert.strictEqual(node._innerHtmlWrites, 0, "tool pill must never use innerHTML");
+    for (const c of node.children || []) assertNoInnerHtml(c);
+  }
+  assertNoInnerHtml(pill);
+
+  // Expand drawer + copy button + never auto-scroll feed to bottom
+  feed.scrollHeight = 800;
+  feed.clientHeight = 300;
+  feed.scrollTop = 100;
+  feed.dispatch("scroll");
+  head.dispatch("click");
+  assert.strictEqual(drawer.hidden, false);
+  assert.strictEqual(head.getAttribute("aria-expanded"), "true");
+  assert.strictEqual(pill.scrolledIntoView, true);
+  assert.strictEqual(feed.scrollTop, 100, "expanding pill must not jump scrollTop to bottom");
+
+  const copyBtns = findAllByClass(pill, "tp-copy");
+  assert.strictEqual(copyBtns.length, 2);
+  copyBtns[0].dispatch("click");
+  assert.strictEqual(copyBtns[0].textContent, "Copied");
+  assert.strictEqual(copiedTexts[0], `echo ${xssPayload}\n(cwd: /tmp)`);
+
+  // Collapse drawer
+  head.dispatch("click");
+  assert.strictEqual(drawer.hidden, true);
+  assert.strictEqual(head.getAttribute("aria-expanded"), "false");
+
+  // 2. Sticky scroll when unpinned: new assistant delta does NOT yank scrollTop & shows chip
+  context.handleDaemonEvent({ event: "assistant_delta", text: "All green!" });
+  assert.strictEqual(feed.children.length, 3, "post-tool reply renders in a fresh bubble below pill");
+  assert.strictEqual(preToolBubble.textContent, "Checking repo status.", "pre-tool bubble preserved");
+  assert.strictEqual(feed.children[2].textContent, "All green!");
+  assert.strictEqual(feed.scrollTop, 100, "unpinned feed must not yank scrollTop");
+  assert.strictEqual(newChip.hidden, false, "unpinned feed shows New activity chip");
+
+  // Clicking New activity chip re-pins and hides chip
+  newChip.dispatch("click");
+  assert.strictEqual(feed.scrollTop, 800);
+  assert.strictEqual(newChip.hidden, true);
+
+  // turn_completed updates only the post-tool bubble, never overwriting pre-tool bubble
+  context.handleDaemonEvent({ event: "turn_completed", reply: "All green!" });
+  assert.strictEqual(preToolBubble.textContent, "Checking repo status.");
+  assert.strictEqual(feed.children[2].textContent, "All green!");
+
+  // 3. Unseen call_id finish with failure & empty output: creates finished error pill, stays collapsed
+  context.handleDaemonEvent({
+    event: "tool_execution_finished",
+    call_id: "call-unseen-err",
+    tool_name: "orca_status",
+    ok: false,
+    summary: "failed",
+    duration_ms: 1250,
+  });
+  const errPill = feed.children[feed.children.length - 1];
+  assert.strictEqual(errPill.dataset.state, "error");
+  assert.strictEqual(findByClass(errPill, "tp-drawer").hidden, true, "failures never auto-expand");
+  assert.strictEqual(findByClass(errPill, "tp-meta").textContent, "failed · 1.3s");
+  assert.strictEqual(findAllByClass(errPill, "tp-label")[0].textContent, "Arguments");
+  const errOut = findByClass(errPill, "tp-out");
+  assert.strictEqual(errOut.textContent, "(no output)");
+  assert.strictEqual(errOut.classList.contains("is-empty"), true);
+
+  // 4. Maximize / Restore toggle + header double-click + Mini-Bar reset
+  btnMax.dispatch("click");
+  await flushMicrotasks();
+  assert.strictEqual(toggleMaximizeCalls, 1);
+  assert.strictEqual(fullHud.classList.contains("is-maximized"), true);
+  assert.strictEqual(btnMax.getAttribute("aria-pressed"), "true");
+  assert.strictEqual(btnMax.getAttribute("aria-label"), "Restore size");
+
+  // Double-click on header (non-button target) toggles restore
+  header.dispatch("dblclick", { target: makeEl("div") });
+  await flushMicrotasks();
+  assert.strictEqual(toggleMaximizeCalls, 2);
+  assert.strictEqual(fullHud.classList.contains("is-maximized"), false);
+  assert.strictEqual(btnMax.getAttribute("aria-pressed"), "false");
+
+  // Double-click on button inside header does NOT toggle maximize
+  header.dispatch("dblclick", { target: makeEl("button") });
+  await flushMicrotasks();
+  assert.strictEqual(toggleMaximizeCalls, 2);
+
+  // Maximize then switch to mini mode -> clears .is-maximized
+  btnMax.dispatch("click");
+  await flushMicrotasks();
+  assert.strictEqual(fullHud.classList.contains("is-maximized"), true);
+  context.setMode("mini");
+  assert.strictEqual(fullHud.classList.contains("is-maximized"), false);
+
+  // 5. Corner resize grip mousedown -> startResizeDragging("SouthEast")
+  let prevented = false;
+  grip.dispatch("mousedown", { preventDefault() { prevented = true; } });
+  assert.strictEqual(prevented, true);
+  assert.deepStrictEqual(resizeDragDirs, ["SouthEast"]);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+
+    #[test]
+    fn hud_tools_pills_narration_scroll_and_window_controls() {
+        let ui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let html_path = ui_dir.join("hud.html");
+        let js_path = ui_dir.join("hud.js");
+
+        match std::process::Command::new("node")
+            .arg("-e")
+            .arg(HUD_PILLS_NARRATION_WINDOW_HARNESS)
+            .arg(&html_path)
+            .arg(&js_path)
+            .output()
+        {
+            Ok(output) => {
+                assert!(
+                    output.status.success(),
+                    "HUD tool pills / narration / window controls Node test failed:\nstdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => panic!("failed to spawn node for HUD pills test: {err}"),
         }
     }
 }

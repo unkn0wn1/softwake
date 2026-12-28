@@ -15,10 +15,11 @@
 //!   UI approval/denial, typed/spoken confirmation, timeout, barge-in, or `Sleep`.
 
 use std::fmt;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use softwake_tools::{
     CaptureScreenTool, ClipboardBackend, ConfirmNotifier, ConfirmOutcome, ConfirmationHub,
@@ -26,12 +27,13 @@ use softwake_tools::{
     OrcaCommandRunner, OsClipboard, OsLauncher, OsOrcaRunner, OsScreenCapturer, OsShellRunner,
     PendingConfirmInfo, ScreenCaptureConfig, ScreenCapturer, ShellRunner, ShellToolConfig,
     ToolError, ToolHandler, ToolOutput, ToolRegistry, ToolSpec, ToolTier, TurnTaint,
-    VisionAnalyzer, register_clipboard_tools, register_launcher_tools, register_orca_tools,
-    register_shell_tool,
+    VisionAnalyzer, format_tool_output_detail, format_tool_start_details, register_clipboard_tools,
+    register_launcher_tools, register_orca_tools, register_shell_tool,
 };
 use softwake_voice::{
-    CancelToken, GeminiVisionConfig, LocalVisionConfig, OpenAiVisionClient, ToolDefinition,
-    ToolTurnDispatcher, VisionBackendConfig, XaiVisionConfig,
+    CancelToken, GeminiVisionConfig, LocalVisionConfig, OpenAiVisionClient, ProviderKeyId,
+    ToolDefinition, ToolTurnDispatcher, VisionBackendConfig, XaiVisionConfig, load_saved_key,
+    load_xai_tokens, provider_keys_path, xai_auth_path,
 };
 
 use crate::config::{PersistedToolsConfig, PersistedVisionConfig, tool_tier_to_wire};
@@ -60,6 +62,9 @@ pub struct ToolsBackends {
     pub extra_tools: Vec<Arc<dyn ToolHandler>>,
     /// Optional sub-second confirmation timeout override (for fast timeout tests).
     pub confirm_timeout_override: Option<Duration>,
+    /// Additional secret values to scrub from IPC tool events (primarily for deterministic tests;
+    /// redacted in `Debug`).
+    pub extra_secrets: Vec<String>,
 }
 
 impl Default for ToolsBackends {
@@ -73,6 +78,7 @@ impl Default for ToolsBackends {
             vision_analyzer_override: None,
             extra_tools: Vec::new(),
             confirm_timeout_override: None,
+            extra_secrets: Vec::new(),
         }
     }
 }
@@ -87,8 +93,53 @@ impl fmt::Debug for ToolsBackends {
             )
             .field("extra_tools_count", &self.extra_tools.len())
             .field("confirm_timeout_override", &self.confirm_timeout_override)
+            .field("extra_secrets_count", &self.extra_secrets.len())
             .finish_non_exhaustive()
     }
+}
+
+const MIN_RUNTIME_SECRET_LEN: usize = 6;
+
+fn collect_runtime_secrets_from(
+    provider_keys_file: Option<&Path>,
+    xai_auth_file: Option<&Path>,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+    extra: &[String],
+) -> Vec<String> {
+    let mut secrets: Vec<String> = Vec::new();
+    let mut push_secret = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.len() >= MIN_RUNTIME_SECRET_LEN && !secrets.iter().any(|s| s == trimmed) {
+            secrets.push(trimmed.to_owned());
+        }
+    };
+
+    if let Some(path) = provider_keys_file.filter(|p| p.exists()) {
+        for provider in ProviderKeyId::ALL {
+            if let Ok(Some(saved)) = load_saved_key(path, *provider) {
+                push_secret(&saved);
+            }
+        }
+    }
+
+    if let Some(path) = xai_auth_file.filter(|p| p.exists()) {
+        if let Ok(Some(tokens)) = load_xai_tokens(path) {
+            push_secret(&tokens.access_token);
+            push_secret(&tokens.refresh_token);
+        }
+    }
+
+    for provider in ProviderKeyId::ALL {
+        if let Some(val) = env_lookup(provider.env_var()) {
+            push_secret(&val);
+        }
+    }
+
+    for value in extra {
+        push_secret(value);
+    }
+
+    secrets
 }
 
 /// [`ConfirmNotifier`] forwarding Tier 2 confirmation lifecycle events into the
@@ -500,12 +551,19 @@ impl ToolsRuntime {
             )
         });
 
+        let runtime_secrets = self.collect_runtime_secrets();
+        let secret_refs: Vec<&str> = runtime_secrets.iter().map(String::as_str).collect();
+
+        let (command_preview, args_detail) =
+            format_tool_start_details(name, arguments_json, &secret_refs);
         let _ = self
             .supervisor_tx
             .send(SupervisorMsg::ToolExecutionStarted {
                 call_id: call_id.to_owned(),
                 tool_name: name.to_owned(),
                 tier: tool_tier_to_wire(effective_tier),
+                command_preview,
+                args_detail,
             });
 
         let flash_fired = AtomicBool::new(false);
@@ -531,11 +589,27 @@ impl ToolsRuntime {
             .with_screen_capture_hook(&on_screen_capture)
             .with_turn_taint(active_taint);
 
+        let started = Instant::now();
         let result = registry.execute(call_id, name, arguments_json, &ctx);
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-        let (ok, summary) = match &result {
-            Ok(out) => (out.ok, out.summary.clone()),
-            Err(err) => (false, err.to_string()),
+        let (ok, summary, output_detail, exit_code) = match &result {
+            Ok(out) => (
+                out.ok,
+                softwake_tools::scrub_tool_text(&out.summary, &secret_refs),
+                format_tool_output_detail(&out.content, &secret_refs),
+                out.exit_code,
+            ),
+            Err(err) => {
+                let err_text = err.to_string();
+                let scrubbed_summary = softwake_tools::scrub_tool_text(&err_text, &secret_refs);
+                (
+                    false,
+                    scrubbed_summary,
+                    format_tool_output_detail(&err_text, &secret_refs),
+                    None,
+                )
+            }
         };
         let _ = self
             .supervisor_tx
@@ -544,9 +618,23 @@ impl ToolsRuntime {
                 tool_name: name.to_owned(),
                 ok,
                 summary,
+                output_detail,
+                exit_code,
+                duration_ms: Some(duration_ms),
             });
 
         result
+    }
+
+    fn collect_runtime_secrets(&self) -> Vec<String> {
+        let keys_file = provider_keys_path();
+        let xai_file = xai_auth_path();
+        collect_runtime_secrets_from(
+            Some(keys_file.as_path()),
+            Some(xai_file.as_path()),
+            &|name| std::env::var(name).ok(),
+            &self.backends.extra_secrets,
+        )
     }
 
     /// Execute one guarded tool call and convert errors into structured model-facing
@@ -978,6 +1066,292 @@ mod tests {
                 assert_eq!(local.expect("local").model, "qwen2.5-vl");
             }
             other => panic!("expected Auto backend, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_shell_emits_scrubbed_preview_args_output_exit_code_and_duration() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use softwake_tools::{ShellCommandOutput, ShellMode, ShellRunner};
+
+        use crate::supervisor::SupervisorMsg;
+
+        struct FakeShellRunner;
+        impl ShellRunner for FakeShellRunner {
+            fn run(
+                &self,
+                _command: &str,
+                _cwd: Option<&std::path::Path>,
+                _timeout: Duration,
+                _is_awake: &dyn Fn() -> bool,
+                _is_cancelled: &dyn Fn() -> bool,
+            ) -> Result<ShellCommandOutput, ToolError> {
+                Ok(ShellCommandOutput {
+                    exit_code: 7,
+                    stdout: "ok token=sk-live-secret-12345678\n".to_owned(),
+                    stderr: "err Authorization: Bearer supersecrettoken\n".to_owned(),
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                })
+            }
+        }
+
+        let (tx, rx) = mpsc::sync_channel(16);
+        let cfg = PersistedToolsConfig {
+            enabled: true,
+            shell_enabled: true,
+            shell_mode: ShellMode::FullYolo,
+            ..PersistedToolsConfig::default()
+        };
+        let backends = ToolsBackends {
+            shell_runner: Arc::new(FakeShellRunner),
+            ..ToolsBackends::default()
+        };
+        let is_awake = Arc::new(AtomicBool::new(true));
+        let rt = ToolsRuntime::new(cfg, is_awake, tx, backends);
+
+        let out = rt
+            .execute_checked_with_taint(
+                "call-sh-1",
+                "run_shell",
+                r#"{"command":"OPENAI_API_KEY=sk-proj-secret-99999999 echo test","cwd":"/tmp"}"#,
+                &CancelToken::new(),
+                None,
+            )
+            .expect("shell execution returns ToolOutput");
+        assert!(!out.ok);
+        assert_eq!(out.exit_code, Some(7));
+
+        let msgs: Vec<_> = rx.try_iter().collect();
+        let started = msgs
+            .iter()
+            .find(|m| matches!(m, SupervisorMsg::ToolExecutionStarted { .. }))
+            .expect("ToolExecutionStarted");
+        match started {
+            SupervisorMsg::ToolExecutionStarted {
+                call_id,
+                tool_name,
+                command_preview,
+                args_detail,
+                ..
+            } => {
+                assert_eq!(call_id, "call-sh-1");
+                assert_eq!(tool_name, "run_shell");
+                let prev = command_preview.as_deref().expect("preview");
+                assert!(!prev.contains("sk-proj-secret-99999999"), "{prev}");
+                assert!(prev.contains("[REDACTED]"), "{prev}");
+                let detail = args_detail.as_deref().expect("args_detail");
+                assert!(!detail.contains("sk-proj-secret-99999999"), "{detail}");
+                assert!(detail.contains("(cwd: /tmp)"), "{detail}");
+            }
+            _ => unreachable!(),
+        }
+
+        let finished = msgs
+            .iter()
+            .find(|m| matches!(m, SupervisorMsg::ToolExecutionFinished { .. }))
+            .expect("ToolExecutionFinished");
+        match finished {
+            SupervisorMsg::ToolExecutionFinished {
+                call_id,
+                tool_name,
+                ok,
+                output_detail,
+                exit_code,
+                duration_ms,
+                ..
+            } => {
+                assert_eq!(call_id, "call-sh-1");
+                assert_eq!(tool_name, "run_shell");
+                assert!(!ok);
+                assert_eq!(*exit_code, Some(7));
+                assert!(duration_ms.is_some());
+                let detail = output_detail.as_deref().expect("output_detail");
+                assert!(!detail.contains("sk-live-secret-12345678"), "{detail}");
+                assert!(!detail.contains("supersecrettoken"), "{detail}");
+                assert!(detail.contains("[REDACTED]"), "{detail}");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn runtime_secrets_scrubbed_across_preview_args_output_and_summary_including_open_url() {
+        use std::fs;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use softwake_tools::{LauncherBackend, MediaAction, ShellMode, ShellRunner};
+        use softwake_voice::{OAuthTokenSet, ProviderKeyId, save_xai_tokens, set_key};
+
+        use crate::supervisor::SupervisorMsg;
+
+        struct OkLauncher;
+        impl LauncherBackend for OkLauncher {
+            fn open_url(&self, _url: &str) -> Result<(), ToolError> {
+                Ok(())
+            }
+            fn launch_app(&self, _binary: &str, _args: &[String]) -> Result<(), ToolError> {
+                Ok(())
+            }
+            fn media_control(&self, _action: MediaAction) -> Result<String, ToolError> {
+                Ok("ok".to_owned())
+            }
+        }
+        struct EchoShell;
+        impl ShellRunner for EchoShell {
+            fn run(
+                &self,
+                command: &str,
+                _cwd: Option<&std::path::Path>,
+                _timeout: Duration,
+                _is_awake: &dyn Fn() -> bool,
+                _is_cancelled: &dyn Fn() -> bool,
+            ) -> Result<softwake_tools::ShellCommandOutput, ToolError> {
+                Ok(softwake_tools::ShellCommandOutput {
+                    exit_code: 0,
+                    stdout: format!("out={command}\n"),
+                    stderr: String::new(),
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                })
+            }
+        }
+
+        // 1. collect_runtime_secrets_from gathers keys from provider-keys.json, xai-auth.json,
+        //    env vars across ProviderKeyId::ALL, and extra, ignoring < 6 char values & deduplicating.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "softwake-tools-runtime-secrets-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let keys_file = tmp_dir.join("provider-keys.json");
+        let xai_file = tmp_dir.join("xai-auth.json");
+
+        let deepgram_hex = "0123456789abcdef0123456789abcdef01234567";
+        let eleven_key = "sk_elevenlabs_secret_987654321";
+        let xai_bearer = "xai_oauth_bearer_tok_555666777";
+        let env_secret = "custom_env_key_abc123456";
+        set_key(&keys_file, ProviderKeyId::Deepgram, deepgram_hex).expect("save deepgram");
+        set_key(&keys_file, ProviderKeyId::ElevenLabs, eleven_key).expect("save eleven");
+        save_xai_tokens(
+            &xai_file,
+            &OAuthTokenSet {
+                access_token: xai_bearer.to_owned(),
+                refresh_token: "xai_refresh_tok_888999000".to_owned(),
+                expires_at_ms: 9_999_999_999_999,
+                token_type: "Bearer".to_owned(),
+            },
+        )
+        .expect("save xai");
+
+        let collected = super::collect_runtime_secrets_from(
+            Some(keys_file.as_path()),
+            Some(xai_file.as_path()),
+            &|var| {
+                if var == "GROQ_API_KEY" {
+                    Some(env_secret.to_owned())
+                } else if var == "OPENAI_API_KEY" {
+                    Some("short".to_owned())
+                } else {
+                    None
+                }
+            },
+            &[deepgram_hex.to_owned(), "extra_custom_secret_42".to_owned()],
+        );
+        assert!(collected.contains(&deepgram_hex.to_owned()));
+        assert!(collected.contains(&eleven_key.to_owned()));
+        assert!(collected.contains(&xai_bearer.to_owned()));
+        assert!(collected.contains(&"xai_refresh_tok_888999000".to_owned()));
+        assert!(collected.contains(&env_secret.to_owned()));
+        assert!(collected.contains(&"extra_custom_secret_42".to_owned()));
+        assert!(!collected.contains(&"short".to_owned()));
+        assert_eq!(
+            collected
+                .iter()
+                .filter(|s| s.as_str() == deepgram_hex)
+                .count(),
+            1,
+            "duplicates must be removed"
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        // 2. Runtime extra_secrets are redacted across command_preview, args_detail,
+        //    output_detail, AND Ok(out).summary (including open_url query-string URLs).
+        let (tx, rx) = mpsc::sync_channel(32);
+        let cfg = PersistedToolsConfig {
+            enabled: true,
+            allow_all_standard_tools: true,
+            shell_enabled: true,
+            shell_mode: ShellMode::FullYolo,
+            ..PersistedToolsConfig::default()
+        };
+        let backends = ToolsBackends {
+            launcher: Arc::new(OkLauncher),
+            shell_runner: Arc::new(EchoShell),
+            extra_secrets: vec![deepgram_hex.to_owned(), eleven_key.to_owned()],
+            ..ToolsBackends::default()
+        };
+        assert!(!format!("{backends:?}").contains(deepgram_hex));
+        let rt = ToolsRuntime::new(cfg, Arc::new(AtomicBool::new(true)), tx, backends);
+
+        // Test open_url with Deepgram hex key in query string (must scrub preview, args, output, AND summary!).
+        let url_args = format!(r#"{{"url":"https://api.example.com/hook?k={deepgram_hex}"}}"#);
+        rt.execute_checked_with_taint(
+            "call-url-1",
+            "open_url",
+            &url_args,
+            &CancelToken::new(),
+            None,
+        )
+        .expect("open_url ok");
+
+        // Test run_shell echoing an ElevenLabs key (must scrub preview, args, output).
+        let sh_args = format!(r#"{{"command":"echo {eleven_key}"}}"#);
+        rt.execute_checked_with_taint(
+            "call-sh-2",
+            "run_shell",
+            &sh_args,
+            &CancelToken::new(),
+            None,
+        )
+        .expect("run_shell ok");
+
+        let msgs: Vec<_> = rx.try_iter().collect();
+        for msg in &msgs {
+            match msg {
+                SupervisorMsg::ToolExecutionStarted {
+                    command_preview,
+                    args_detail,
+                    ..
+                } => {
+                    for text in [command_preview.as_deref(), args_detail.as_deref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        assert!(!text.contains(deepgram_hex), "leaked deepgram: {text}");
+                        assert!(!text.contains(eleven_key), "leaked eleven: {text}");
+                        assert!(text.contains("[REDACTED]"), "expected redacted: {text}");
+                    }
+                }
+                SupervisorMsg::ToolExecutionFinished {
+                    summary,
+                    output_detail,
+                    ..
+                } => {
+                    assert!(!summary.contains(deepgram_hex), "summary leaked: {summary}");
+                    assert!(!summary.contains(eleven_key), "summary leaked: {summary}");
+                    if let Some(out) = output_detail.as_deref() {
+                        assert!(!out.contains(deepgram_hex), "output leaked: {out}");
+                        assert!(!out.contains(eleven_key), "output leaked: {out}");
+                    }
+                }
+                _ => {}
+            }
         }
     }
 }
