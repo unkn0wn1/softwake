@@ -7,588 +7,821 @@
     <link rel="stylesheet" href="app.css" />
   </head>
   <body>
-    <main class="shell">
-      <header class="header">
-        <h1>Softwake</h1>
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand">Softwake</span>
         <div class="pills">
-          <span id="phase-pill" class="pill pill-idle">idle</span>
           <span id="state-pill" class="pill pill-sleep">sleep</span>
+          <span id="phase-pill" class="pill pill-idle">idle</span>
         </div>
-      </header>
+      </div>
+      <div class="topbar-actions">
+        <button id="btn-wake" class="btn-header btn-primary" type="button">Wake</button>
+        <button id="btn-sleep" class="btn-header btn-primary" type="button" hidden>Sleep</button>
+        <button id="btn-resume" class="btn-header btn-primary" type="button" hidden>Resume</button>
+        <button id="btn-hibernate" class="btn-header" type="button">Hibernate</button>
+        <button id="btn-mute" class="btn-header" type="button" aria-pressed="false">Mute mic</button>
+      </div>
+    </header>
 
-      <section class="card">
-        <div class="row">
-          <span class="label">Backend</span>
-          <span id="backend-value">…</span>
-        </div>
-        <div class="row">
-          <span class="label">Capture</span>
-          <span id="capture-value">…</span>
-        </div>
-        <div class="row">
-          <span class="label">Microphone</span>
-          <span id="mute-value">…</span>
-        </div>
-        <div class="row">
-          <span class="label">Soul pack</span>
-          <span id="soul-value">…</span>
-        </div>
-        <div class="row">
-          <span class="label">Local models</span>
-          <span id="setup-value">…</span>
-        </div>
-        <div class="row">
-          <span class="label">Detail</span>
-          <span id="detail-value">—</span>
-        </div>
-      </section>
+    <p id="error-banner" class="error-banner" role="alert" hidden></p>
 
-      <section class="controls">
-        <button id="btn-wake" type="button">Wake</button>
-        <button id="btn-sleep" type="button">Sleep</button>
-        <button id="btn-hibernate" type="button">Hibernate</button>
-        <button id="btn-resume" type="button">Resume</button>
-        <button id="btn-mute" class="btn-span-2" type="button">Mute Mic</button>
-      </section>
+    <div class="workspace">
+      <nav class="sidebar" aria-label="Settings">
+        <div id="nav-tablist" class="nav-list" role="tablist" aria-orientation="vertical">
+          <button
+            id="nav-tab-status"
+            class="nav-item is-active"
+            type="button"
+            role="tab"
+            aria-selected="true"
+            aria-controls="panel-status"
+            tabindex="0"
+            data-section="status"
+          >
+            <span class="nav-label">Status</span>
+            <span class="nav-meta">
+              <span id="nav-dot-status" class="nav-dot" aria-hidden="true" hidden></span>
+              <span id="nav-dirty-sr-status" class="sr-only"></span>
+            </span>
+          </button>
 
-      <section class="card">
-        <h2 class="section-title">Soul Pack</h2>
-        <div id="soul-dir-value" class="mono-path" title="Resolved soul directory">—</div>
-        <p id="soul-ok" class="inline-ok" hidden></p>
-        <p id="soul-error" class="inline-error" hidden></p>
-        <div class="card-actions">
-          <button id="btn-open-soul-folder" type="button">Open Soul Folder</button>
-          <button id="btn-reload-soul" type="button">Reload Soul</button>
+          <button
+            id="nav-tab-voice"
+            class="nav-item"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-voice"
+            tabindex="-1"
+            data-section="voice"
+          >
+            <span class="nav-label">Voice</span>
+            <span class="nav-meta">
+              <span id="nav-dot-voice" class="nav-dot" aria-hidden="true" hidden></span>
+              <span id="nav-dirty-sr-voice" class="sr-only"></span>
+            </span>
+          </button>
+
+          <button
+            id="nav-tab-listening"
+            class="nav-item"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-listening"
+            tabindex="-1"
+            data-section="listening"
+          >
+            <span class="nav-label">Listening</span>
+            <span class="nav-meta">
+              <span id="nav-dot-listening" class="nav-dot" aria-hidden="true" hidden></span>
+              <span id="nav-dirty-sr-listening" class="sr-only"></span>
+            </span>
+          </button>
+
+          <button
+            id="nav-tab-tools"
+            class="nav-item"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-tools"
+            tabindex="-1"
+            data-section="tools"
+          >
+            <span class="nav-label">Tools</span>
+            <span class="nav-meta">
+              <span id="nav-dot-tools" class="nav-dot" aria-hidden="true" hidden></span>
+              <span id="nav-dirty-sr-tools" class="sr-only"></span>
+            </span>
+          </button>
+
+          <button
+            id="nav-tab-shell"
+            class="nav-item nav-shell"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-shell"
+            tabindex="-1"
+            data-section="shell"
+          >
+            <span class="nav-label">Shell</span>
+            <span class="nav-meta">
+              <span id="nav-shell-yolo-badge" class="nav-yolo-badge" hidden>YOLO</span>
+              <span id="nav-dot-shell" class="nav-dot" aria-hidden="true" hidden></span>
+              <span id="nav-dirty-sr-shell" class="sr-only"></span>
+            </span>
+          </button>
+
+          <hr class="nav-divider" role="presentation" />
+
+          <button
+            id="nav-tab-accounts"
+            class="nav-item"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-accounts"
+            tabindex="-1"
+            data-section="accounts"
+          >
+            <span class="nav-label">Accounts</span>
+            <span class="nav-meta">
+              <span id="nav-dot-accounts" class="nav-dot" aria-hidden="true" hidden></span>
+              <span id="nav-dirty-sr-accounts" class="sr-only"></span>
+            </span>
+          </button>
         </div>
-      </section>
 
-      <section class="card">
-        <h2 class="section-title">HUD View</h2>
-        <div class="segmented">
-          <button id="btn-hud-mini" type="button">Mini-Bar</button>
-          <button id="btn-hud-full" type="button">Full HUD</button>
-          <button id="btn-hud-hide" type="button">Hide to Tray</button>
-        </div>
-      </section>
+        <footer id="build-stamp" class="footer"></footer>
+      </nav>
 
-      <section class="card">
-        <h2 class="section-title">Voice Backend</h2>
-        <div id="backend-field-grid" class="field-grid is-single">
-          <label class="field">
-            <span class="label">Awake engine</span>
-            <select id="backend-select">
-              <option value="local">Local (runs on this computer)</option>
-              <option value="cascaded">Cascaded (choose each part)</option>
-              <option value="xai-s2s">xAI Realtime (grok-voice-latest)</option>
-            </select>
-          </label>
-          <label id="xai-voice-field" class="field" hidden>
-            <span class="label">xAI Voice</span>
-            <select id="xai-voice-select">
-              <option value="eve">eve</option>
-              <option value="ara">ara</option>
-              <option value="rex">rex</option>
-              <option value="sal">sal</option>
-              <option value="leo">leo</option>
-            </select>
-          </label>
-        </div>
-        <p id="backend-desc" class="hint">
-          Private. Nothing leaves this computer. The language model needs a GPU.
-        </p>
+      <div class="pane">
+        <main id="panels-scroll" class="panels-scroll">
+          <!-- 1. Status -->
+          <section
+            id="panel-status"
+            class="panel"
+            role="tabpanel"
+            aria-labelledby="nav-tab-status"
+            data-section="status"
+          >
+            <div class="panel-inner">
+              <header class="panel-header">
+                <h1 id="heading-status" tabindex="-1">Status</h1>
+                <p class="panel-subtitle">What Softwake is doing right now.</p>
+              </header>
 
-        <div id="cascaded-fields" class="field-stack" hidden>
-          <div class="field-stack">
-            <div class="segmented" role="group" aria-label="Cascaded preset">
-              <button id="btn-preset-hybrid" type="button">Hybrid</button>
-              <button id="btn-preset-cloud-fast" type="button">Cloud fast</button>
-              <button id="btn-preset-custom" type="button">Custom</button>
+              <section class="card">
+                <div class="row">
+                  <span class="label">Backend</span>
+                  <span id="backend-value">…</span>
+                </div>
+                <div class="row">
+                  <span class="label">Capture</span>
+                  <span id="capture-value">…</span>
+                </div>
+                <div class="row">
+                  <span class="label">Microphone</span>
+                  <span id="mute-value">…</span>
+                </div>
+                <div class="row">
+                  <span class="label">Soul pack</span>
+                  <span id="soul-value">…</span>
+                </div>
+                <div class="row">
+                  <span class="label">Local models</span>
+                  <span id="setup-value">…</span>
+                </div>
+                <div class="row">
+                  <span class="label">Detail</span>
+                  <span id="detail-value">—</span>
+                </div>
+              </section>
+
+              <section class="card">
+                <h2 class="section-title section-title-plain">HUD view</h2>
+                <div class="segmented">
+                  <button id="btn-hud-mini" type="button">Mini-Bar</button>
+                  <button id="btn-hud-full" type="button">Full HUD</button>
+                  <button id="btn-hud-hide" type="button">Hide to Tray</button>
+                </div>
+              </section>
+
+              <section class="card">
+                <h2 class="section-title section-title-plain">Soul pack</h2>
+                <div id="soul-dir-value" class="mono-path" title="Resolved soul directory">—</div>
+                <p id="soul-ok" class="inline-ok" hidden></p>
+                <p id="soul-error" class="inline-error" hidden></p>
+                <div class="card-actions">
+                  <button id="btn-open-soul-folder" type="button">Open soul folder</button>
+                  <button id="btn-reload-soul" type="button">Reload soul</button>
+                </div>
+              </section>
             </div>
-            <p id="cascaded-preset-hint" class="hint">
-              Recommended. Listens and speaks on this computer, thinks in the cloud. Replies in about a second, and only the language model costs money.
-            </p>
-          </div>
+          </section>
 
-          <div id="cascaded-pipeline" class="field-stack">
-            <div class="subcard">
-              <div class="stage-head">
-                <span class="subcard-title-plain">1  Listen<small>speech to text</small></span>
-                <span id="cascaded-stt-badge" class="badge badge-muted">On this computer</span>
-              </div>
-              <select id="cascaded-stt-provider" aria-label="Listen provider">
-                <option value="local-moonshine">Local (Moonshine)</option>
-                <option value="openai">OpenAI</option>
-                <option value="xai">xAI</option>
-                <option value="deepgram">Deepgram</option>
-                <option value="custom-openai">Custom OpenAI-compatible</option>
-              </select>
-              <div id="cascaded-stt-key-slot" class="field-stack" hidden></div>
-              <div id="cascaded-stt-extra" class="field-stack" hidden>
-                <label class="field">
-                  <span class="label">Model</span>
-                  <input
-                    id="cascaded-stt-model"
-                    type="text"
-                    spellcheck="false"
-                    placeholder="nova-3"
-                  />
-                </label>
-                <div id="cascaded-stt-url-open" class="field-stack" hidden></div>
-                <details id="cascaded-stt-advanced" class="advanced">
-                  <summary>Advanced</summary>
-                  <div id="cascaded-stt-advanced-body" class="field-stack advanced-body">
-                    <label id="cascaded-stt-url-field" class="field">
-                      <span class="label">Base URL</span>
-                      <input
-                        id="cascaded-stt-base-url"
-                        type="text"
-                        spellcheck="false"
-                        placeholder="https://api.deepgram.com/v1"
-                      />
-                    </label>
-                  </div>
-                </details>
-              </div>
-            </div>
+          <!-- 2. Voice -->
+          <section
+            id="panel-voice"
+            class="panel"
+            role="tabpanel"
+            aria-labelledby="nav-tab-voice"
+            data-section="voice"
+            hidden
+          >
+            <div class="panel-inner">
+              <header class="panel-header">
+                <h1 id="heading-voice" tabindex="-1">Voice</h1>
+                <p class="panel-subtitle">How Softwake listens, thinks and speaks while awake.</p>
+              </header>
 
-            <div class="subcard">
-              <div class="stage-head">
-                <span class="subcard-title-plain">2  Think<small>language model</small></span>
-                <span id="cascaded-llm-badge" class="badge badge-warn">Needs a key</span>
-              </div>
-              <select id="cascaded-llm-provider" aria-label="Think provider">
-                <option value="xai">xAI</option>
-                <option value="gemini">Google Gemini</option>
-                <option value="anthropic">Anthropic</option>
-                <option value="openai">OpenAI</option>
-                <option value="openrouter">OpenRouter</option>
-                <option value="custom-openai">Custom OpenAI-compatible</option>
-                <option value="local-llama">Local (llama-server)</option>
-              </select>
-              <div id="cascaded-llm-key-slot" class="field-stack" hidden></div>
-              <div id="cascaded-llm-extra" class="field-stack">
-                <label class="field">
-                  <span class="label">Model</span>
-                  <input
-                    id="cascaded-llm-model"
-                    type="text"
-                    spellcheck="false"
-                    placeholder="grok-3-mini-fast"
-                  />
-                </label>
-                <div id="cascaded-llm-url-open" class="field-stack" hidden></div>
-                <details id="cascaded-llm-advanced" class="advanced">
-                  <summary>Advanced</summary>
-                  <div id="cascaded-llm-advanced-body" class="field-stack advanced-body">
-                    <label id="cascaded-llm-url-field" class="field">
-                      <span class="label">Base URL</span>
-                      <input
-                        id="cascaded-llm-base-url"
-                        type="text"
-                        spellcheck="false"
-                        placeholder="https://api.x.ai/v1"
-                      />
-                    </label>
-                  </div>
-                </details>
-              </div>
-            </div>
-
-            <div class="subcard">
-              <div class="stage-head">
-                <span class="subcard-title-plain">3  Speak<small>text to speech</small></span>
-                <span id="cascaded-tts-badge" class="badge badge-muted">On this computer</span>
-              </div>
-              <select id="cascaded-tts-provider" aria-label="Speak provider">
-                <option value="local-kokoro">Local (Kokoro)</option>
-                <option value="openai">OpenAI</option>
-                <option value="xai">xAI</option>
-                <option value="elevenlabs">ElevenLabs</option>
-                <option value="custom-openai">Custom OpenAI-compatible</option>
-              </select>
-              <div id="cascaded-tts-key-slot" class="field-stack" hidden></div>
-              <div id="cascaded-tts-extra" class="field-stack" hidden>
-                <div class="field-grid tts-voice-model-grid">
+              <section class="card">
+                <div id="backend-field-grid" class="field-grid is-single">
                   <label class="field">
-                    <span class="label">Voice</span>
-                    <input
-                      id="cascaded-tts-voice"
-                      type="text"
-                      spellcheck="false"
-                      placeholder="alloy"
-                    />
+                    <span class="label">Awake engine</span>
+                    <select id="backend-select">
+                      <option value="local">Local (runs on this computer)</option>
+                      <option value="cascaded">Cascaded (choose each part)</option>
+                      <option value="xai-s2s">xAI Realtime (grok-voice-latest)</option>
+                    </select>
+                  </label>
+                  <label id="xai-voice-field" class="field" hidden>
+                    <span class="label">xAI voice</span>
+                    <select id="xai-voice-select">
+                      <option value="eve">eve</option>
+                      <option value="ara">ara</option>
+                      <option value="rex">rex</option>
+                      <option value="sal">sal</option>
+                      <option value="leo">leo</option>
+                    </select>
+                  </label>
+                </div>
+                <p id="backend-desc" class="hint">
+                  Private. Nothing leaves this computer. The language model needs a GPU.
+                </p>
+
+                <div id="cascaded-fields" class="field-stack" hidden>
+                  <div class="field-stack">
+                    <div class="segmented" role="group" aria-label="Cascaded preset">
+                      <button id="btn-preset-hybrid" type="button">Hybrid</button>
+                      <button id="btn-preset-cloud-fast" type="button">Cloud fast</button>
+                      <button id="btn-preset-custom" type="button">Custom</button>
+                    </div>
+                    <p id="cascaded-preset-hint" class="hint">
+                      Recommended. Listens and speaks on this computer, thinks in the cloud. Replies in about a second, and only the language model costs money.
+                    </p>
+                  </div>
+
+                  <div id="cascaded-pipeline" class="field-stack">
+                    <div class="subcard">
+                      <div class="stage-head">
+                        <span class="subcard-title-plain">1  Listen<small>speech to text</small></span>
+                        <span id="cascaded-stt-badge" class="badge badge-muted">On this computer</span>
+                      </div>
+                      <select id="cascaded-stt-provider" aria-label="Listen provider">
+                        <option value="local-moonshine">Local (Moonshine)</option>
+                        <option value="openai">OpenAI</option>
+                        <option value="xai">xAI</option>
+                        <option value="gemini">Google Gemini</option>
+                        <option value="groq">Groq</option>
+                        <option value="deepgram">Deepgram</option>
+                        <option value="custom-openai">Custom OpenAI-compatible</option>
+                      </select>
+                      <div id="cascaded-stt-key-slot" class="field-stack" hidden></div>
+                      <div id="cascaded-stt-extra" class="field-stack" hidden>
+                        <label class="field">
+                          <span class="label">Model</span>
+                          <input
+                            id="cascaded-stt-model"
+                            type="text"
+                            spellcheck="false"
+                            placeholder="nova-3"
+                          />
+                        </label>
+                        <div id="cascaded-stt-url-open" class="field-stack" hidden></div>
+                        <details id="cascaded-stt-advanced" class="advanced">
+                          <summary>Advanced</summary>
+                          <div id="cascaded-stt-advanced-body" class="field-stack advanced-body">
+                            <label id="cascaded-stt-url-field" class="field">
+                              <span class="label">Base URL</span>
+                              <input
+                                id="cascaded-stt-base-url"
+                                type="text"
+                                spellcheck="false"
+                                placeholder="https://api.deepgram.com"
+                              />
+                            </label>
+                          </div>
+                        </details>
+                      </div>
+                    </div>
+
+                    <div class="subcard">
+                      <div class="stage-head">
+                        <span class="subcard-title-plain">2  Think<small>language model</small></span>
+                        <span id="cascaded-llm-badge" class="badge badge-warn">Needs a key</span>
+                      </div>
+                      <select id="cascaded-llm-provider" aria-label="Think provider">
+                        <option value="xai">xAI</option>
+                        <option value="gemini">Google Gemini</option>
+                        <option value="anthropic">Anthropic</option>
+                        <option value="openai">OpenAI</option>
+                        <option value="openrouter">OpenRouter</option>
+                        <option value="custom-openai">Custom OpenAI-compatible</option>
+                        <option value="local-llama">Local (llama-server)</option>
+                      </select>
+                      <div id="cascaded-llm-key-slot" class="field-stack" hidden></div>
+                      <div id="cascaded-llm-extra" class="field-stack">
+                        <label class="field">
+                          <span class="label">Model</span>
+                          <input
+                            id="cascaded-llm-model"
+                            type="text"
+                            spellcheck="false"
+                            placeholder="grok-3-mini-fast"
+                          />
+                        </label>
+                        <div id="cascaded-llm-url-open" class="field-stack" hidden></div>
+                        <details id="cascaded-llm-advanced" class="advanced">
+                          <summary>Advanced</summary>
+                          <div id="cascaded-llm-advanced-body" class="field-stack advanced-body">
+                            <label id="cascaded-llm-url-field" class="field">
+                              <span class="label">Base URL</span>
+                              <input
+                                id="cascaded-llm-base-url"
+                                type="text"
+                                spellcheck="false"
+                                placeholder="https://api.x.ai/v1"
+                              />
+                            </label>
+                          </div>
+                        </details>
+                      </div>
+                    </div>
+
+                    <div class="subcard">
+                      <div class="stage-head">
+                        <span class="subcard-title-plain">3  Speak<small>text to speech</small></span>
+                        <span id="cascaded-tts-badge" class="badge badge-muted">On this computer</span>
+                      </div>
+                      <select id="cascaded-tts-provider" aria-label="Speak provider">
+                        <option value="local-kokoro">Local (Kokoro)</option>
+                        <option value="openai">OpenAI</option>
+                        <option value="xai">xAI</option>
+                        <option value="gemini">Google Gemini</option>
+                        <option value="elevenlabs">ElevenLabs</option>
+                        <option value="custom-openai">Custom OpenAI-compatible</option>
+                      </select>
+                      <div id="cascaded-tts-key-slot" class="field-stack" hidden></div>
+                      <div id="cascaded-tts-extra" class="field-stack" hidden>
+                        <div id="cascaded-tts-voice-model-grid" class="field-grid tts-voice-model-grid">
+                          <label class="field">
+                            <span class="label">Voice</span>
+                            <input
+                              id="cascaded-tts-voice"
+                              type="text"
+                              spellcheck="false"
+                              placeholder="alloy"
+                            />
+                          </label>
+                          <label id="cascaded-tts-model-field" class="field">
+                            <span class="label">Model</span>
+                            <input
+                              id="cascaded-tts-model"
+                              type="text"
+                              spellcheck="false"
+                              placeholder="gpt-4o-mini-tts"
+                            />
+                          </label>
+                        </div>
+                        <div id="cascaded-tts-url-open" class="field-stack" hidden></div>
+                        <details id="cascaded-tts-advanced" class="advanced">
+                          <summary>Advanced</summary>
+                          <div id="cascaded-tts-advanced-body" class="field-stack advanced-body">
+                            <label id="cascaded-tts-url-field" class="field">
+                              <span class="label">Base URL</span>
+                              <input
+                                id="cascaded-tts-base-url"
+                                type="text"
+                                spellcheck="false"
+                                placeholder="https://api.openai.com/v1"
+                              />
+                            </label>
+                          </div>
+                        </details>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <p id="backend-ok" class="inline-ok" hidden></p>
+                <p id="backend-error" class="inline-error" hidden></p>
+              </section>
+            </div>
+          </section>
+
+          <!-- 3. Listening -->
+          <section
+            id="panel-listening"
+            class="panel"
+            role="tabpanel"
+            aria-labelledby="nav-tab-listening"
+            data-section="listening"
+            hidden
+          >
+            <div class="panel-inner">
+              <header class="panel-header">
+                <h1 id="heading-listening" tabindex="-1">Listening</h1>
+                <p class="panel-subtitle">What wakes it, and when you can interrupt.</p>
+              </header>
+
+              <section class="card">
+                <div class="card-head-row">
+                  <h2 class="section-title section-title-plain">Wake, sleep &amp; hibernate phrases</h2>
+                  <button id="btn-reset-phrases" class="btn-subtle" type="button">Restore defaults</button>
+                </div>
+                <p class="hint local-only-note">
+                  Wake and sleep always run locally on this computer.
+                </p>
+                <p class="hint">
+                  One phrase per line. Single words must be ≥ 6 letters and cannot be stop-words (e.g. hi, sleep).
+                </p>
+                <label class="field">
+                  <span class="label">Wake phrases</span>
+                  <textarea
+                    id="phrases-wake"
+                    rows="2"
+                    spellcheck="false"
+                    placeholder="hey softwake"
+                  ></textarea>
+                </label>
+                <label class="field">
+                  <span class="label">Sleep phrases</span>
+                  <textarea
+                    id="phrases-sleep"
+                    rows="2"
+                    spellcheck="false"
+                    placeholder="softwake sleep"
+                  ></textarea>
+                </label>
+                <label class="field">
+                  <span class="label">Hibernate phrases</span>
+                  <textarea
+                    id="phrases-hibernate"
+                    rows="2"
+                    spellcheck="false"
+                    placeholder="softwake hibernate"
+                  ></textarea>
+                </label>
+                <p id="phrases-ok" class="inline-ok" hidden></p>
+                <p id="phrases-error" class="inline-error" hidden></p>
+              </section>
+
+              <section class="card">
+                <div class="card-head-row">
+                  <h2 class="section-title section-title-plain">Barge-in</h2>
+                  <button id="btn-reset-barge-in" class="btn-subtle" type="button">Restore defaults</button>
+                </div>
+                <label class="checkbox-row">
+                  <input id="barge-in-enabled" type="checkbox" checked />
+                  <span>Enable speaker barge-in</span>
+                </label>
+                <div class="slider-row" id="barge-in-rms-row">
+                  <div class="slider-header">
+                    <label class="label" for="barge-in-rms">RMS floor (<code>min_rms</code>)</label>
+                    <span id="barge-in-rms-val" class="slider-value">0.015</span>
+                  </div>
+                  <input
+                    id="barge-in-rms"
+                    type="range"
+                    min="0.005"
+                    max="0.100"
+                    step="0.005"
+                    value="0.015"
+                  />
+                </div>
+                <div class="slider-row" id="barge-in-ms-row">
+                  <div class="slider-header">
+                    <label class="label" for="barge-in-ms">Hold duration (<code>hold_ms</code>)</label>
+                    <span id="barge-in-ms-val" class="slider-value">200 ms</span>
+                  </div>
+                  <input
+                    id="barge-in-ms"
+                    type="range"
+                    min="50"
+                    max="1000"
+                    step="25"
+                    value="200"
+                  />
+                </div>
+                <div class="slider-row" id="barge-in-threshold-row">
+                  <div class="slider-header">
+                    <label class="label" for="barge-in-threshold">VAD threshold (<code>vad_threshold</code>)</label>
+                    <span id="barge-in-threshold-val" class="slider-value">0.65</span>
+                  </div>
+                  <input
+                    id="barge-in-threshold"
+                    type="range"
+                    min="0.30"
+                    max="0.95"
+                    step="0.05"
+                    value="0.65"
+                  />
+                </div>
+                <div id="thinking-barge-in-group" class="toggle-group" hidden>
+                  <label class="checkbox-row">
+                    <input id="cascaded-thinking-barge-in" type="checkbox" checked />
+                    <span>Let me interrupt while it's thinking</span>
+                  </label>
+                  <p class="hint">Start talking to cancel a reply before it's spoken.</p>
+                </div>
+                <p id="barge-in-ok" class="inline-ok" hidden></p>
+                <p id="barge-in-error" class="inline-error" hidden></p>
+              </section>
+            </div>
+          </section>
+
+          <!-- 4. Tools -->
+          <section
+            id="panel-tools"
+            class="panel"
+            role="tabpanel"
+            aria-labelledby="nav-tab-tools"
+            data-section="tools"
+            hidden
+          >
+            <div class="panel-inner">
+              <header class="panel-header">
+                <h1 id="heading-tools" tabindex="-1">Tools</h1>
+                <p class="panel-subtitle">What the assistant can do on this computer, including screen capture.</p>
+              </header>
+
+              <section id="card-tools" class="card">
+                <div class="card-head-row">
+                  <h2 class="section-title section-title-plain">Guarded tools</h2>
+                  <button id="btn-tools-reset" class="btn-subtle" type="button">Restore defaults</button>
+                </div>
+
+                <label class="checkbox-row">
+                  <input id="tools-enabled" type="checkbox" checked />
+                  <span>Enable guarded voice tools</span>
+                </label>
+
+                <div class="slider-row" id="tools-confirm-timeout-row">
+                  <div class="slider-header">
+                    <label class="label" for="tools-confirm-timeout">Confirmation timeout</label>
+                    <span id="tools-confirm-timeout-val" class="slider-value">20 s</span>
+                  </div>
+                  <input
+                    id="tools-confirm-timeout"
+                    type="range"
+                    min="5"
+                    max="120"
+                    step="5"
+                    value="20"
+                  />
+                </div>
+
+                <div class="toggle-group">
+                  <label class="checkbox-row">
+                    <input id="tools-allow-all" type="checkbox" />
+                    <span>Run tools without asking</span>
+                  </label>
+                  <p class="hint">Shell commands still ask first.</p>
+                </div>
+
+                <div class="subcard">
+                  <div class="subcard-title subcard-title-plain">Per-tool rules</div>
+                  <div id="tools-policy-list" class="tool-policy-list"></div>
+                  <p class="hint tool-policy-taint-hint">
+                    In Taint-Aware YOLO, outbound tools (open_url, launch_app, clipboard_write, orca_send_message, MCP) still ask after external data is read.
+                  </p>
+                </div>
+
+                <div class="subcard">
+                  <div class="subcard-title subcard-title-plain">Orca bridge</div>
+                  <label class="checkbox-row">
+                    <input id="tools-orca-enabled" type="checkbox" checked />
+                    <span>Enable Orca bridge (<code>orca_status</code>, <code>orca_send_message</code>)</span>
                   </label>
                   <label class="field">
-                    <span class="label">Model</span>
+                    <span class="label">Orca environment (optional)</span>
                     <input
-                      id="cascaded-tts-model"
+                      id="tools-orca-env"
                       type="text"
                       spellcheck="false"
-                      placeholder="gpt-4o-mini-tts"
+                      placeholder="orca-bots"
                     />
                   </label>
                 </div>
-                <div id="cascaded-tts-url-open" class="field-stack" hidden></div>
-                <details id="cascaded-tts-advanced" class="advanced">
-                  <summary>Advanced</summary>
-                  <div id="cascaded-tts-advanced-body" class="field-stack advanced-body">
-                    <label id="cascaded-tts-url-field" class="field">
-                      <span class="label">Base URL</span>
-                      <input
-                        id="cascaded-tts-base-url"
-                        type="text"
-                        spellcheck="false"
-                        placeholder="https://api.openai.com/v1"
-                      />
-                    </label>
+
+                <div class="subcard">
+                  <div class="subcard-title subcard-title-plain">MCP servers</div>
+                  <div id="tools-mcp-list" class="mcp-list">
+                    <p class="hint">
+                      No external MCP servers configured yet. Add entries under <code>tools.mcp_servers</code> in <code>config.json</code>.
+                    </p>
                   </div>
-                </details>
-              </div>
+                </div>
+              </section>
+
+              <section id="card-vision" class="card">
+                <h2 class="section-title section-title-plain">Screen vision</h2>
+
+                <div class="toggle-group">
+                  <label class="checkbox-row">
+                    <input id="tools-screen-capture" type="checkbox" />
+                    <span>Allow on-demand screen capture</span>
+                  </label>
+                  <p class="hint">
+                    Single frame on request only while Awake. Flashes the Mini-Bar on every capture.
+                  </p>
+                </div>
+
+                <label class="field">
+                  <span class="label">Vision provider</span>
+                  <select id="tools-vision-provider">
+                    <option value="auto">Auto</option>
+                    <option value="xai">xAI</option>
+                    <option value="gemini">Google Gemini</option>
+                    <option value="local">Local</option>
+                  </select>
+                </label>
+
+                <div id="tools-vision-xai-fields" class="field-stack">
+                  <label class="field">
+                    <span class="label">xAI vision model</span>
+                    <input
+                      id="tools-vision-xai-model"
+                      type="text"
+                      spellcheck="false"
+                      placeholder="grok-2-vision-1212"
+                    />
+                  </label>
+                </div>
+
+                <div id="tools-vision-gemini-fields" class="field-stack">
+                  <label class="field">
+                    <span class="label">Gemini vision model</span>
+                    <input
+                      id="tools-vision-gemini-model"
+                      type="text"
+                      spellcheck="false"
+                      placeholder="gemini-4-neon"
+                    />
+                  </label>
+                  <p id="tools-vision-gemini-status" class="hint">
+                    Set GEMINI_API_KEY in your environment
+                  </p>
+                </div>
+
+                <div id="tools-vision-local-fields" class="field-stack">
+                  <label class="field">
+                    <span class="label">Local multimodal endpoint</span>
+                    <input
+                      id="tools-vision-local-endpoint"
+                      type="text"
+                      spellcheck="false"
+                      placeholder="http://127.0.0.1:8080/v1/chat/completions"
+                    />
+                  </label>
+                  <label class="field">
+                    <span class="label">Local multimodal model</span>
+                    <input
+                      id="tools-vision-local-model"
+                      type="text"
+                      spellcheck="false"
+                      placeholder="qwen2.5-vl"
+                    />
+                  </label>
+                </div>
+
+                <p id="tools-ok" class="inline-ok" hidden></p>
+                <p id="tools-error" class="inline-error" hidden></p>
+              </section>
             </div>
+          </section>
+
+          <!-- 5. Shell -->
+          <section
+            id="panel-shell"
+            class="panel"
+            role="tabpanel"
+            aria-labelledby="nav-tab-shell"
+            data-section="shell"
+            hidden
+          >
+            <div class="panel-inner">
+              <header class="panel-header">
+                <h1 id="heading-shell" tabindex="-1">Shell</h1>
+                <p class="panel-subtitle">Terminal commands. Off unless you turn it on.</p>
+              </header>
+
+              <section id="card-shell" class="card card-shell">
+                <div class="card-head-row">
+                  <h2 class="section-title section-title-plain">Shell commands</h2>
+                  <button id="btn-shell-reset" class="btn-subtle" type="button">Restore defaults</button>
+                </div>
+
+                <div class="toggle-group">
+                  <label class="checkbox-row">
+                    <input id="tools-shell-enabled" type="checkbox" />
+                    <span>Allow shell commands</span>
+                  </label>
+                  <p class="hint">The assistant can run terminal commands. Each one asks first.</p>
+                </div>
+
+                <div class="field">
+                  <span class="label">Shell confirmation mode</span>
+                  <div
+                    id="tools-shell-mode-group"
+                    class="segmented shell-mode-segmented"
+                    role="group"
+                    aria-label="Shell confirmation mode"
+                  >
+                    <button id="btn-shell-mode-ask" data-shell-mode="ask" type="button">Ask</button>
+                    <button id="btn-shell-mode-taint" data-shell-mode="taint_aware_yolo" type="button">Taint-Aware YOLO</button>
+                    <button id="btn-shell-mode-full" data-shell-mode="full_yolo" type="button">Full YOLO</button>
+                  </div>
+                  <p id="tools-shell-mode-desc" class="hint shell-mode-desc">
+                    Always ask before running any command.
+                  </p>
+                </div>
+
+                <label class="checkbox-row" id="tools-reset-yolo-row">
+                  <input id="tools-reset-yolo-on-sleep" type="checkbox" checked />
+                  <span>Reset Full YOLO to Ask when Softwake sleeps</span>
+                </label>
+
+                <label class="field" id="tools-shell-timeout-row">
+                  <span class="label">Command timeout (seconds)</span>
+                  <input
+                    id="tools-shell-timeout"
+                    type="number"
+                    min="1"
+                    max="300"
+                    step="1"
+                    value="30"
+                  />
+                </label>
+
+                <p id="shell-ok" class="inline-ok" hidden></p>
+                <p id="shell-error" class="inline-error" hidden></p>
+              </section>
+            </div>
+          </section>
+
+          <!-- 6. Accounts -->
+          <section
+            id="panel-accounts"
+            class="panel"
+            role="tabpanel"
+            aria-labelledby="nav-tab-accounts"
+            data-section="accounts"
+            hidden
+          >
+            <div class="panel-inner">
+              <header class="panel-header">
+                <h1 id="heading-accounts" tabindex="-1">Accounts</h1>
+                <p class="panel-subtitle">Keys and sign-ins. These save straight away.</p>
+              </header>
+
+              <section id="card-api-keys" class="card">
+                <div class="row">
+                  <h2 class="section-title section-title-plain">API keys</h2>
+                  <span id="all-api-keys-summary" class="badge badge-muted">0 of 8 set</span>
+                </div>
+                <div id="all-api-keys-list" class="field-stack"></div>
+              </section>
+
+              <section id="card-xai-account" class="card card-xai-account">
+                <div class="row">
+                  <h2 class="section-title section-title-plain">xAI account</h2>
+                  <span id="xai-auth-badge" class="badge badge-muted">Checking…</span>
+                </div>
+                <p id="xai-auth-hint" class="hint">
+                  Signing in to xAI powers xAI Realtime and any Cascaded part set to xAI. The wake and sleep check always runs offline.
+                </p>
+                <p id="xai-auth-detail" class="hint" hidden></p>
+
+                <div id="xai-oauth-box" class="oauth-box" hidden>
+                  <div class="oauth-code-row">
+                    <span class="label">Verification Code</span>
+                    <code id="xai-user-code" class="oauth-code">—</code>
+                  </div>
+                  <div class="oauth-actions">
+                    <button id="btn-open-xai-url" class="btn-primary" type="button">
+                      Open xAI sign-in
+                    </button>
+                    <span id="xai-oauth-status" class="hint">Waiting for authorization…</span>
+                  </div>
+                </div>
+
+                <div class="card-actions">
+                  <button id="btn-xai-signin" type="button">Sign in with xAI</button>
+                  <button id="btn-xai-signout" type="button" disabled>Sign out</button>
+                </div>
+              </section>
+            </div>
+          </section>
+        </main>
+
+        <footer class="apply-bar" aria-live="polite">
+          <div class="apply-status-wrap">
+            <span id="apply-status-dot" class="apply-dot" aria-hidden="true" hidden></span>
+            <span id="apply-status" class="apply-status">All changes applied</span>
+            <button id="btn-apply-jump" class="btn-link" type="button" hidden>Go to Voice</button>
           </div>
-
-          <details id="all-api-keys-details" class="subcard all-keys-details">
-            <summary id="all-api-keys-summary" class="all-keys-summary">
-              All API keys (0 of 7 set)
-            </summary>
-            <div id="all-api-keys-list" class="field-stack all-keys-list"></div>
-          </details>
-        </div>
-
-        <p id="backend-ok" class="inline-ok" hidden></p>
-        <p id="backend-error" class="inline-error" hidden></p>
-        <div class="card-actions">
-          <button id="btn-apply-backend" class="btn-primary" type="button">
-            Apply Backend
-          </button>
-        </div>
-      </section>
-
-      <section class="card">
-        <h2 class="section-title">Barge-In</h2>
-        <label class="checkbox-row">
-          <input id="barge-in-enabled" type="checkbox" checked />
-          <span>Enable speaker barge-in</span>
-        </label>
-        <div class="slider-row" id="barge-in-rms-row">
-          <div class="slider-header">
-            <label class="label" for="barge-in-rms">RMS floor (<code>min_rms</code>)</label>
-            <span id="barge-in-rms-val" class="slider-value">0.015</span>
+          <div class="apply-actions">
+            <button id="btn-discard-changes" type="button" disabled>Discard changes</button>
+            <button id="btn-apply-changes" class="btn-primary" type="button" disabled>Apply changes</button>
           </div>
-          <input
-            id="barge-in-rms"
-            type="range"
-            min="0.005"
-            max="0.100"
-            step="0.005"
-            value="0.015"
-          />
-        </div>
-        <div class="slider-row" id="barge-in-ms-row">
-          <div class="slider-header">
-            <label class="label" for="barge-in-ms">Hold duration (<code>hold_ms</code>)</label>
-            <span id="barge-in-ms-val" class="slider-value">200 ms</span>
-          </div>
-          <input
-            id="barge-in-ms"
-            type="range"
-            min="50"
-            max="1000"
-            step="25"
-            value="200"
-          />
-        </div>
-        <div class="slider-row" id="barge-in-threshold-row">
-          <div class="slider-header">
-            <label class="label" for="barge-in-threshold">VAD threshold (<code>vad_threshold</code>)</label>
-            <span id="barge-in-threshold-val" class="slider-value">0.65</span>
-          </div>
-          <input
-            id="barge-in-threshold"
-            type="range"
-            min="0.30"
-            max="0.95"
-            step="0.05"
-            value="0.65"
-          />
-        </div>
-        <div id="thinking-barge-in-group" class="toggle-group" hidden>
-          <label class="checkbox-row">
-            <input id="cascaded-thinking-barge-in" type="checkbox" checked />
-            <span>Let me interrupt while it's thinking</span>
-          </label>
-          <p class="hint">Start talking to cancel a reply before it's spoken.</p>
-        </div>
-        <p id="barge-in-ok" class="inline-ok" hidden></p>
-        <p id="barge-in-error" class="inline-error" hidden></p>
-        <div class="card-actions">
-          <button id="btn-apply-barge-in" class="btn-primary" type="button">Apply</button>
-          <button id="btn-reset-barge-in" type="button">Reset Defaults</button>
-        </div>
-      </section>
-
-      <section class="card">
-        <h2 class="section-title">Wake, Sleep &amp; Hibernate Phrases</h2>
-        <p class="hint">
-          One phrase per line. Single words must be ≥ 6 letters and cannot be stop-words (e.g. hi, sleep).
-        </p>
-        <label class="field">
-          <span class="label">Wake phrases</span>
-          <textarea
-            id="phrases-wake"
-            rows="2"
-            spellcheck="false"
-            placeholder="hey softwake"
-          ></textarea>
-        </label>
-        <label class="field">
-          <span class="label">Sleep phrases</span>
-          <textarea
-            id="phrases-sleep"
-            rows="2"
-            spellcheck="false"
-            placeholder="softwake sleep"
-          ></textarea>
-        </label>
-        <label class="field">
-          <span class="label">Hibernate phrases</span>
-          <textarea
-            id="phrases-hibernate"
-            rows="2"
-            spellcheck="false"
-            placeholder="softwake hibernate"
-          ></textarea>
-        </label>
-        <p id="phrases-ok" class="inline-ok" hidden></p>
-        <p id="phrases-error" class="inline-error" hidden></p>
-        <div class="card-actions">
-          <button id="btn-apply-phrases" class="btn-primary" type="button">
-            Apply &amp; Reload KWS
-          </button>
-          <button id="btn-reset-phrases" type="button">Reset Defaults</button>
-        </div>
-      </section>
-
-      <section id="card-tools" class="card">
-        <h2 class="section-title section-title-plain">Tools</h2>
-
-        <label class="checkbox-row">
-          <input id="tools-enabled" type="checkbox" checked />
-          <span>Enable guarded voice tools</span>
-        </label>
-
-        <div class="slider-row" id="tools-confirm-timeout-row">
-          <div class="slider-header">
-            <label class="label" for="tools-confirm-timeout">Confirmation timeout</label>
-            <span id="tools-confirm-timeout-val" class="slider-value">20 s</span>
-          </div>
-          <input
-            id="tools-confirm-timeout"
-            type="range"
-            min="5"
-            max="120"
-            step="5"
-            value="20"
-          />
-        </div>
-
-        <div class="toggle-group">
-          <label class="checkbox-row">
-            <input id="tools-allow-all" type="checkbox" />
-            <span>Run tools without asking</span>
-          </label>
-          <p class="hint">Shell commands still ask first.</p>
-        </div>
-
-        <div class="subcard">
-          <div class="subcard-title subcard-title-plain">Per-tool rules</div>
-          <div id="tools-policy-list" class="tool-policy-list"></div>
-          <p class="hint tool-policy-taint-hint">
-            In Taint-Aware YOLO, outbound tools (open_url, launch_app, clipboard_write, orca_send_message, MCP) still ask after external data is read.
-          </p>
-        </div>
-
-        <div class="subcard">
-          <div class="subcard-title subcard-title-plain">Orca bridge</div>
-          <label class="checkbox-row">
-            <input id="tools-orca-enabled" type="checkbox" checked />
-            <span>Enable Orca bridge (<code>orca_status</code>, <code>orca_send_message</code>)</span>
-          </label>
-          <label class="field">
-            <span class="label">Orca environment (optional)</span>
-            <input
-              id="tools-orca-env"
-              type="text"
-              spellcheck="false"
-              placeholder="orca-bots"
-            />
-          </label>
-        </div>
-
-        <div class="subcard">
-          <div class="subcard-title subcard-title-plain">MCP servers</div>
-          <div id="tools-mcp-list" class="mcp-list">
-            <p class="hint">
-              No external MCP servers configured yet. Add entries under <code>tools.mcp_servers</code> in <code>config.json</code>.
-            </p>
-          </div>
-        </div>
-      </section>
-
-      <section id="card-vision" class="card">
-        <h2 class="section-title section-title-plain">Screen vision</h2>
-
-        <div class="toggle-group">
-          <label class="checkbox-row">
-            <input id="tools-screen-capture" type="checkbox" />
-            <span>Allow on-demand screen capture</span>
-          </label>
-          <p class="hint">
-            Single frame on request only while Awake. Flashes the Mini-Bar on every capture.
-          </p>
-        </div>
-
-        <label class="field">
-          <span class="label">Vision provider</span>
-          <select id="tools-vision-provider">
-            <option value="auto">Auto</option>
-            <option value="xai">xAI</option>
-            <option value="gemini">Google Gemini</option>
-            <option value="local">Local</option>
-          </select>
-        </label>
-
-        <div id="tools-vision-xai-fields" class="field-stack">
-          <label class="field">
-            <span class="label">xAI vision model</span>
-            <input
-              id="tools-vision-xai-model"
-              type="text"
-              spellcheck="false"
-              placeholder="grok-2-vision-1212"
-            />
-          </label>
-        </div>
-
-        <div id="tools-vision-gemini-fields" class="field-stack">
-          <label class="field">
-            <span class="label">Gemini vision model</span>
-            <input
-              id="tools-vision-gemini-model"
-              type="text"
-              spellcheck="false"
-              placeholder="gemini-4-neon"
-            />
-          </label>
-          <p id="tools-vision-gemini-status" class="hint">
-            Set GEMINI_API_KEY in your environment
-          </p>
-        </div>
-
-        <div id="tools-vision-local-fields" class="field-stack">
-          <label class="field">
-            <span class="label">Local multimodal endpoint</span>
-            <input
-              id="tools-vision-local-endpoint"
-              type="text"
-              spellcheck="false"
-              placeholder="http://127.0.0.1:8080/v1/chat/completions"
-            />
-          </label>
-          <label class="field">
-            <span class="label">Local multimodal model</span>
-            <input
-              id="tools-vision-local-model"
-              type="text"
-              spellcheck="false"
-              placeholder="qwen2.5-vl"
-            />
-          </label>
-        </div>
-      </section>
-
-      <section id="card-shell" class="card card-shell">
-        <h2 class="section-title section-title-plain">Shell commands</h2>
-
-        <div class="toggle-group">
-          <label class="checkbox-row">
-            <input id="tools-shell-enabled" type="checkbox" />
-            <span>Allow shell commands</span>
-          </label>
-          <p class="hint">The assistant can run terminal commands. Each one asks first.</p>
-        </div>
-
-        <div class="field">
-          <span class="label">Shell confirmation mode</span>
-          <div id="tools-shell-mode-group" class="segmented shell-mode-segmented" role="group" aria-label="Shell confirmation mode">
-            <button id="btn-shell-mode-ask" data-shell-mode="ask" type="button">Ask</button>
-            <button id="btn-shell-mode-taint" data-shell-mode="taint_aware_yolo" type="button">Taint-Aware YOLO</button>
-            <button id="btn-shell-mode-full" data-shell-mode="full_yolo" type="button">Full YOLO</button>
-          </div>
-          <p id="tools-shell-mode-desc" class="hint shell-mode-desc">
-            Always ask before running any command.
-          </p>
-        </div>
-
-        <label class="checkbox-row" id="tools-reset-yolo-row">
-          <input id="tools-reset-yolo-on-sleep" type="checkbox" checked />
-          <span>Reset Full YOLO to Ask when Softwake sleeps</span>
-        </label>
-
-        <label class="field" id="tools-shell-timeout-row">
-          <span class="label">Command timeout (seconds)</span>
-          <input
-            id="tools-shell-timeout"
-            type="number"
-            min="1"
-            max="300"
-            step="1"
-            value="30"
-          />
-        </label>
-      </section>
-
-      <div class="tools-save-bar">
-        <p id="tools-ok" class="inline-ok" hidden></p>
-        <p id="tools-error" class="inline-error" hidden></p>
-        <div class="card-actions">
-          <button id="btn-tools-apply" class="btn-primary" type="button">Apply</button>
-          <button id="btn-tools-reset" type="button">Reset defaults</button>
-        </div>
+        </footer>
       </div>
-
-      <section id="card-xai-account" class="card card-xai-account">
-        <div class="row">
-          <h2 class="section-title">xAI Account</h2>
-          <span id="xai-auth-badge" class="badge badge-muted">Checking…</span>
-        </div>
-        <p id="xai-auth-hint" class="hint">
-          Signing in to xAI powers xAI Realtime and any Cascaded part set to xAI. The wake and sleep check always runs offline.
-        </p>
-        <p id="xai-auth-detail" class="hint" hidden></p>
-
-        <div id="xai-oauth-box" class="oauth-box" hidden>
-          <div class="oauth-code-row">
-            <span class="label">Verification Code</span>
-            <code id="xai-user-code" class="oauth-code">—</code>
-          </div>
-          <div class="oauth-actions">
-            <button id="btn-open-xai-url" class="btn-primary" type="button">
-              Open xAI sign-in
-            </button>
-            <span id="xai-oauth-status" class="hint">Waiting for authorization…</span>
-          </div>
-        </div>
-
-        <div class="card-actions">
-          <button id="btn-xai-signin" type="button">Sign in with xAI</button>
-          <button id="btn-xai-signout" type="button" disabled>Sign out</button>
-        </div>
-      </section>
-
-      <p id="error-banner" class="error" hidden></p>
-      <footer id="build-stamp" class="footer"></footer>
-    </main>
+    </div>
 
     <div
       id="yolo-confirm-dialog"

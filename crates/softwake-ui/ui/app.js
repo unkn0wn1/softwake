@@ -1,33 +1,80 @@
 const invoke = window.__TAURI__?.core?.invoke;
 const listen = window.__TAURI__?.event?.listen;
 
+// Header & Global Feedback
 const statePill = document.getElementById("state-pill");
 const phasePill = document.getElementById("phase-pill");
+const btnWake = document.getElementById("btn-wake");
+const btnSleep = document.getElementById("btn-sleep");
+const btnHibernate = document.getElementById("btn-hibernate");
+const btnResume = document.getElementById("btn-resume");
+const btnMute = document.getElementById("btn-mute");
+const errorBanner = document.getElementById("error-banner");
+const buildStamp = document.getElementById("build-stamp");
+
+// Left Navigation & Panels
+const navTablist = document.getElementById("nav-tablist");
+const navTabStatus = document.getElementById("nav-tab-status");
+const navTabVoice = document.getElementById("nav-tab-voice");
+const navTabListening = document.getElementById("nav-tab-listening");
+const navTabTools = document.getElementById("nav-tab-tools");
+const navTabShell = document.getElementById("nav-tab-shell");
+const navTabAccounts = document.getElementById("nav-tab-accounts");
+
+const navDotStatus = document.getElementById("nav-dot-status");
+const navDotVoice = document.getElementById("nav-dot-voice");
+const navDotListening = document.getElementById("nav-dot-listening");
+const navDotTools = document.getElementById("nav-dot-tools");
+const navDotShell = document.getElementById("nav-dot-shell");
+const navDotAccounts = document.getElementById("nav-dot-accounts");
+
+const navDirtySrStatus = document.getElementById("nav-dirty-sr-status");
+const navDirtySrVoice = document.getElementById("nav-dirty-sr-voice");
+const navDirtySrListening = document.getElementById("nav-dirty-sr-listening");
+const navDirtySrTools = document.getElementById("nav-dirty-sr-tools");
+const navDirtySrShell = document.getElementById("nav-dirty-sr-shell");
+const navDirtySrAccounts = document.getElementById("nav-dirty-sr-accounts");
+const navShellYoloBadge = document.getElementById("nav-shell-yolo-badge");
+
+const panelsScroll = document.getElementById("panels-scroll");
+const panelStatus = document.getElementById("panel-status");
+const panelVoice = document.getElementById("panel-voice");
+const panelListening = document.getElementById("panel-listening");
+const panelTools = document.getElementById("panel-tools");
+const panelShell = document.getElementById("panel-shell");
+const panelAccounts = document.getElementById("panel-accounts");
+
+const headingStatus = document.getElementById("heading-status");
+const headingVoice = document.getElementById("heading-voice");
+const headingListening = document.getElementById("heading-listening");
+const headingTools = document.getElementById("heading-tools");
+const headingShell = document.getElementById("heading-shell");
+const headingAccounts = document.getElementById("heading-accounts");
+
+// Pinned Apply Bar
+const applyStatusDot = document.getElementById("apply-status-dot");
+const applyStatus = document.getElementById("apply-status");
+const btnApplyJump = document.getElementById("btn-apply-jump");
+const btnDiscardChanges = document.getElementById("btn-discard-changes");
+const btnApplyChanges = document.getElementById("btn-apply-changes");
+
+// 1. Status Section
 const backendValue = document.getElementById("backend-value");
 const captureValue = document.getElementById("capture-value");
 const muteValue = document.getElementById("mute-value");
 const soulValue = document.getElementById("soul-value");
 const setupValue = document.getElementById("setup-value");
 const detailValue = document.getElementById("detail-value");
-const errorBanner = document.getElementById("error-banner");
-const buildStamp = document.getElementById("build-stamp");
-
-const btnWake = document.getElementById("btn-wake");
-const btnSleep = document.getElementById("btn-sleep");
-const btnHibernate = document.getElementById("btn-hibernate");
-const btnResume = document.getElementById("btn-resume");
-const btnMute = document.getElementById("btn-mute");
-
 const soulDirValue = document.getElementById("soul-dir-value");
 const soulOk = document.getElementById("soul-ok");
 const soulError = document.getElementById("soul-error");
 const btnOpenSoulFolder = document.getElementById("btn-open-soul-folder");
 const btnReloadSoul = document.getElementById("btn-reload-soul");
-
 const btnHudMini = document.getElementById("btn-hud-mini");
 const btnHudFull = document.getElementById("btn-hud-full");
 const btnHudHide = document.getElementById("btn-hud-hide");
 
+// 2. Voice Section
 const backendFieldGrid = document.getElementById("backend-field-grid");
 const backendSelect = document.getElementById("backend-select");
 const xaiVoiceField = document.getElementById("xai-voice-field");
@@ -65,7 +112,9 @@ const cascadedTtsBadge = document.getElementById("cascaded-tts-badge");
 const cascadedTtsProvider = document.getElementById("cascaded-tts-provider");
 const cascadedTtsKeySlot = document.getElementById("cascaded-tts-key-slot");
 const cascadedTtsExtra = document.getElementById("cascaded-tts-extra");
+const cascadedTtsVoiceModelGrid = document.getElementById("cascaded-tts-voice-model-grid");
 const cascadedTtsVoice = document.getElementById("cascaded-tts-voice");
+const cascadedTtsModelField = document.getElementById("cascaded-tts-model-field");
 const cascadedTtsModel = document.getElementById("cascaded-tts-model");
 const cascadedTtsUrlOpen = document.getElementById("cascaded-tts-url-open");
 const cascadedTtsAdvanced = document.getElementById("cascaded-tts-advanced");
@@ -73,12 +122,16 @@ const cascadedTtsAdvancedBody = document.getElementById("cascaded-tts-advanced-b
 const cascadedTtsUrlField = document.getElementById("cascaded-tts-url-field");
 const cascadedTtsBaseUrl = document.getElementById("cascaded-tts-base-url");
 
-const allApiKeysSummary = document.getElementById("all-api-keys-summary");
-const allApiKeysList = document.getElementById("all-api-keys-list");
-
 const backendOk = document.getElementById("backend-ok");
 const backendError = document.getElementById("backend-error");
-const btnApplyBackend = document.getElementById("btn-apply-backend");
+
+// 3. Listening Section
+const phrasesWake = document.getElementById("phrases-wake");
+const phrasesSleep = document.getElementById("phrases-sleep");
+const phrasesHibernate = document.getElementById("phrases-hibernate");
+const phrasesOk = document.getElementById("phrases-ok");
+const phrasesError = document.getElementById("phrases-error");
+const btnResetPhrases = document.getElementById("btn-reset-phrases");
 
 const bargeInEnabled = document.getElementById("barge-in-enabled");
 const bargeInRmsRow = document.getElementById("barge-in-rms-row");
@@ -94,18 +147,9 @@ const thinkingBargeInGroup = document.getElementById("thinking-barge-in-group");
 const cascadedThinkingBargeIn = document.getElementById("cascaded-thinking-barge-in");
 const bargeInOk = document.getElementById("barge-in-ok");
 const bargeInError = document.getElementById("barge-in-error");
-const btnApplyBargeIn = document.getElementById("btn-apply-barge-in");
 const btnResetBargeIn = document.getElementById("btn-reset-barge-in");
 
-const phrasesWake = document.getElementById("phrases-wake");
-const phrasesSleep = document.getElementById("phrases-sleep");
-const phrasesHibernate = document.getElementById("phrases-hibernate");
-const phrasesOk = document.getElementById("phrases-ok");
-const phrasesError = document.getElementById("phrases-error");
-const btnApplyPhrases = document.getElementById("btn-apply-phrases");
-const btnResetPhrases = document.getElementById("btn-reset-phrases");
-
-const cardShell = document.getElementById("card-shell");
+// 4. Tools Section
 const toolsEnabled = document.getElementById("tools-enabled");
 const toolsConfirmTimeout = document.getElementById("tools-confirm-timeout");
 const toolsConfirmTimeoutVal = document.getElementById("tools-confirm-timeout-val");
@@ -124,6 +168,12 @@ const toolsVisionLocalModel = document.getElementById("tools-vision-local-model"
 const toolsOrcaEnabled = document.getElementById("tools-orca-enabled");
 const toolsOrcaEnv = document.getElementById("tools-orca-env");
 const toolsMcpList = document.getElementById("tools-mcp-list");
+const toolsOk = document.getElementById("tools-ok");
+const toolsError = document.getElementById("tools-error");
+const btnToolsReset = document.getElementById("btn-tools-reset");
+
+// 5. Shell Section
+const cardShell = document.getElementById("card-shell");
 const toolsShellEnabled = document.getElementById("tools-shell-enabled");
 const btnShellModeAsk = document.getElementById("btn-shell-mode-ask");
 const btnShellModeTaint = document.getElementById("btn-shell-mode-taint");
@@ -133,14 +183,16 @@ const toolsResetYoloRow = document.getElementById("tools-reset-yolo-row");
 const toolsResetYoloOnSleep = document.getElementById("tools-reset-yolo-on-sleep");
 const toolsShellTimeoutRow = document.getElementById("tools-shell-timeout-row");
 const toolsShellTimeout = document.getElementById("tools-shell-timeout");
-const toolsOk = document.getElementById("tools-ok");
-const toolsError = document.getElementById("tools-error");
-const btnToolsApply = document.getElementById("btn-tools-apply");
-const btnToolsReset = document.getElementById("btn-tools-reset");
+const shellOk = document.getElementById("shell-ok");
+const shellError = document.getElementById("shell-error");
+const btnShellReset = document.getElementById("btn-shell-reset");
 const yoloConfirmDialog = document.getElementById("yolo-confirm-dialog");
 const btnYoloConfirmCancel = document.getElementById("btn-yolo-confirm-cancel");
 const btnYoloConfirmArm = document.getElementById("btn-yolo-confirm-arm");
 
+// 6. Accounts Section
+const allApiKeysSummary = document.getElementById("all-api-keys-summary");
+const allApiKeysList = document.getElementById("all-api-keys-list");
 const cardXaiAccount = document.getElementById("card-xai-account");
 const xaiAuthBadge = document.getElementById("xai-auth-badge");
 const xaiAuthDetail = document.getElementById("xai-auth-detail");
@@ -150,6 +202,61 @@ const btnOpenXaiUrl = document.getElementById("btn-open-xai-url");
 const xaiOauthStatus = document.getElementById("xai-oauth-status");
 const btnXaiSignin = document.getElementById("btn-xai-signin");
 const btnXaiSignout = document.getElementById("btn-xai-signout");
+
+const ACTIVE_SECTION_STORAGE_KEY = "softwake.controls.activeSection";
+const SECTION_ORDER = ["status", "voice", "listening", "tools", "shell", "accounts"];
+const SECTION_LABELS = {
+  status: "Status",
+  voice: "Voice",
+  listening: "Listening",
+  tools: "Tools",
+  shell: "Shell",
+  accounts: "Accounts",
+};
+const SECTION_UI = {
+  status: {
+    tab: navTabStatus,
+    dot: navDotStatus,
+    sr: navDirtySrStatus,
+    panel: panelStatus,
+    heading: headingStatus,
+  },
+  voice: {
+    tab: navTabVoice,
+    dot: navDotVoice,
+    sr: navDirtySrVoice,
+    panel: panelVoice,
+    heading: headingVoice,
+  },
+  listening: {
+    tab: navTabListening,
+    dot: navDotListening,
+    sr: navDirtySrListening,
+    panel: panelListening,
+    heading: headingListening,
+  },
+  tools: {
+    tab: navTabTools,
+    dot: navDotTools,
+    sr: navDirtySrTools,
+    panel: panelTools,
+    heading: headingTools,
+  },
+  shell: {
+    tab: navTabShell,
+    dot: navDotShell,
+    sr: navDirtySrShell,
+    panel: panelShell,
+    heading: headingShell,
+  },
+  accounts: {
+    tab: navTabAccounts,
+    dot: navDotAccounts,
+    sr: navDirtySrAccounts,
+    panel: panelAccounts,
+    heading: headingAccounts,
+  },
+};
 
 const BACKEND_DESCRIPTIONS = {
   local: "Private. Nothing leaves this computer. The language model needs a GPU.",
@@ -203,10 +310,11 @@ const PROVIDER_KEYS_META = [
     name: "Google Gemini",
     article: "a",
     envVar: "GEMINI_API_KEY",
-    extraHint: "Also used by Screen vision.",
+    extraHint: "Used by Gemini LLM, speech-to-text, text-to-speech, and Screen vision.",
   },
   { id: "openrouter", name: "OpenRouter", article: "an", envVar: "OPENROUTER_API_KEY" },
   { id: "xai", name: "xAI", article: "an", envVar: "XAI_API_KEY" },
+  { id: "groq", name: "Groq", article: "a", envVar: "GROQ_API_KEY" },
   { id: "deepgram", name: "Deepgram", article: "a", envVar: "DEEPGRAM_API_KEY" },
   { id: "elevenlabs", name: "ElevenLabs", article: "an", envVar: "ELEVENLABS_API_KEY" },
 ];
@@ -218,9 +326,17 @@ const PROVIDER_META_BY_ID = Object.fromEntries(
 const LOCAL_STAGE_PROVIDERS = new Set(["local-moonshine", "local-kokoro", "local-llama"]);
 
 const STT_PLACEHOLDERS = {
-  deepgram: { model: "nova-3", baseUrl: "https://api.deepgram.com/v1" },
+  deepgram: { model: "nova-3", baseUrl: "https://api.deepgram.com" },
   openai: { model: "gpt-4o-mini-transcribe", baseUrl: "https://api.openai.com/v1" },
-  xai: { model: "whisper-1", baseUrl: "https://api.x.ai/v1" },
+  xai: { model: "grok-voice-transcribe-2.0", baseUrl: "https://api.x.ai/v1" },
+  gemini: {
+    model: "gemini-4-neon",
+    baseUrl: "https://generativelanguage.googleapis.com",
+  },
+  groq: {
+    model: "whisper-large-v3-turbo",
+    baseUrl: "https://api.groq.com/openai/v1",
+  },
   "custom-openai": { model: "whisper-1", baseUrl: "http://127.0.0.1:8080/v1" },
 };
 
@@ -246,7 +362,12 @@ const TTS_PLACEHOLDERS = {
     model: "gpt-4o-mini-tts",
     baseUrl: "https://api.openai.com/v1",
   },
-  xai: { voice: "eve", model: "tts-1", baseUrl: "https://api.x.ai/v1" },
+  xai: { voice: "eve", model: "", baseUrl: "https://api.x.ai/v1" },
+  gemini: {
+    voice: "Kore",
+    model: "gemini-3.8-flash-tts",
+    baseUrl: "https://generativelanguage.googleapis.com",
+  },
   elevenlabs: {
     voice: "JBFqnCBsd6RMkjVDRZzb",
     model: "eleven_flash_v2_5",
@@ -310,19 +431,46 @@ const DEFAULT_TOOLS = {
   shell_timeout_secs: 30,
 };
 
+let activeSection = "status";
+const panelScrollTops = {
+  status: 0,
+  voice: 0,
+  listening: 0,
+  tools: 0,
+  shell: 0,
+  accounts: 0,
+};
+
 let lastStatus = null;
+let lastAppliedBargeIn = { ...DEFAULT_BARGE_IN };
+let lastAppliedPhrases = {
+  wake: [...DEFAULT_PHRASES.wake],
+  sleep: [...DEFAULT_PHRASES.sleep],
+  hibernate: [...DEFAULT_PHRASES.hibernate],
+};
+let lastAppliedTools = { ...DEFAULT_TOOLS, mcp_servers: [] };
+
 let backendDirty = false;
 let cascadedDirty = false;
 let thinkingBargeInDirty = false;
 let bargeInDirty = false;
 let phrasesDirty = false;
 let toolsDirty = false;
+let toolsPanelDirty = false;
+let shellPanelDirty = false;
+
+let isApplying = false;
+let applyTransientState = null; // null | { kind: "ok" } | { kind: "error", section: string, message: string }
+let applyOkTimer = null;
+let applyJumpTarget = null;
+
 let currentMcpServers = [];
 let currentPerToolOverrides = {};
 let currentGeminiConfigured = false;
 const dirtyOverrideTools = new Set();
 let selectedShellMode = "ask";
 let persistedShellMode = "ask";
+let persistedShellEnabled = false;
 let currentAecDelayMs = null;
 let currentVerificationUrl = null;
 let oauthPollTimer = null;
@@ -345,6 +493,187 @@ const allKeysUiState = new Map();
 const keyInlineErrors = new Map();
 let lastStageKeySignature = "";
 let lastAllKeysSignature = "";
+
+function readSavedSection() {
+  try {
+    const saved = window.localStorage?.getItem(ACTIVE_SECTION_STORAGE_KEY);
+    if (saved && SECTION_ORDER.includes(saved)) {
+      return saved;
+    }
+  } catch {
+    // Ignore storage failures in restricted contexts.
+  }
+  return "status";
+}
+
+function saveActiveSection(section) {
+  try {
+    window.localStorage?.setItem(ACTIVE_SECTION_STORAGE_KEY, section);
+  } catch {
+    // Ignore storage failures in restricted contexts.
+  }
+}
+
+function setActiveSection(section, { focusTab = false, focusHeading = false, resetScroll = false } = {}) {
+  const target = SECTION_ORDER.includes(section) ? section : "status";
+  if (panelsScroll && SECTION_ORDER.includes(activeSection)) {
+    panelScrollTops[activeSection] = panelsScroll.scrollTop || 0;
+  }
+
+  activeSection = target;
+  saveActiveSection(target);
+
+  for (const key of SECTION_ORDER) {
+    const ui = SECTION_UI[key];
+    const isActive = key === target;
+    ui.tab.classList.toggle("is-active", isActive);
+    ui.tab.setAttribute("aria-selected", String(isActive));
+    ui.tab.tabIndex = isActive ? 0 : -1;
+    ui.panel.hidden = !isActive;
+  }
+
+  if (panelsScroll) {
+    if (resetScroll) {
+      panelScrollTops[target] = 0;
+      panelsScroll.scrollTop = 0;
+    } else {
+      panelsScroll.scrollTop = panelScrollTops[target] || 0;
+    }
+  }
+
+  if (focusTab) {
+    SECTION_UI[target].tab.focus();
+  } else if (focusHeading) {
+    SECTION_UI[target].heading.focus();
+  }
+}
+
+function focusSectionFromEvent(section) {
+  const normalized = typeof section === "string" ? section.trim().toLowerCase() : "";
+  if (!SECTION_ORDER.includes(normalized)) return;
+  setActiveSection(normalized, { focusHeading: true, resetScroll: true });
+  if (normalized === "shell" && cardShell) {
+    cardShell.classList.remove("section-focus-highlight");
+    void cardShell.offsetWidth;
+    cardShell.classList.add("section-focus-highlight");
+  }
+}
+
+function formatListEnglish(names) {
+  if (names.length === 0) return "";
+  if (names.length === 1) return names[0];
+  if (names.length === 2) return `${names[0]} and ${names[1]}`;
+  return `${names.slice(0, -1).join(", ")}, and ${names[names.length - 1]}`;
+}
+
+function getDirtySections() {
+  const dirty = [];
+  if (backendDirty || cascadedDirty) dirty.push("voice");
+  if (phrasesDirty || bargeInDirty || thinkingBargeInDirty) dirty.push("listening");
+  if (toolsPanelDirty) dirty.push("tools");
+  if (shellPanelDirty) dirty.push("shell");
+  return dirty;
+}
+
+function hasAnyDirtyChanges() {
+  return (
+    backendDirty ||
+    cascadedDirty ||
+    phrasesDirty ||
+    bargeInDirty ||
+    thinkingBargeInDirty ||
+    toolsDirty ||
+    toolsPanelDirty ||
+    shellPanelDirty
+  );
+}
+
+function clearApplyOkTimer() {
+  if (applyOkTimer !== null) {
+    clearTimeout(applyOkTimer);
+    applyOkTimer = null;
+  }
+}
+
+function updateNavShellBadge() {
+  if (!navShellYoloBadge) return;
+  const activeMode = persistedShellEnabled ? persistedShellMode : "ask";
+  if (activeMode === "full_yolo") {
+    navShellYoloBadge.textContent = "YOLO";
+    navShellYoloBadge.classList.remove("is-taint");
+    navShellYoloBadge.hidden = false;
+  } else if (activeMode === "taint_aware_yolo") {
+    navShellYoloBadge.textContent = "TAINT-YOLO";
+    navShellYoloBadge.classList.add("is-taint");
+    navShellYoloBadge.hidden = false;
+  } else {
+    navShellYoloBadge.hidden = true;
+  }
+}
+
+function updateDirtyAndApplyBar() {
+  const dirtySections = getDirtySections();
+  const dirtySet = new Set(dirtySections);
+
+  for (const sec of SECTION_ORDER) {
+    const ui = SECTION_UI[sec];
+    const isDirty = dirtySet.has(sec);
+    ui.dot.hidden = !isDirty;
+    ui.sr.textContent = isDirty ? ", unsaved changes" : "";
+  }
+
+  const anyDirty = dirtySections.length > 0;
+  btnDiscardChanges.disabled = isApplying || !anyDirty;
+  btnApplyChanges.disabled = isApplying || !anyDirty;
+
+  applyStatusDot.classList.remove("is-dirty", "is-ok", "is-error");
+  applyStatus.classList.remove("is-dirty", "is-ok", "is-error");
+  btnApplyJump.hidden = true;
+  applyJumpTarget = null;
+
+  if (isApplying) {
+    applyStatusDot.hidden = true;
+    applyStatus.textContent = "Applying…";
+    return;
+  }
+
+  if (applyTransientState?.kind === "error") {
+    applyStatusDot.hidden = false;
+    applyStatusDot.classList.add("is-error");
+    applyStatus.classList.add("is-error");
+    const label = SECTION_LABELS[applyTransientState.section] || "Changes";
+    applyStatus.textContent = `${label} didn't apply: ${applyTransientState.message}`;
+    applyJumpTarget = applyTransientState.section;
+    btnApplyJump.textContent = `Go to ${label}`;
+    btnApplyJump.hidden = false;
+    return;
+  }
+
+  if (anyDirty) {
+    applyStatusDot.hidden = false;
+    applyStatusDot.classList.add("is-dirty");
+    applyStatus.classList.add("is-dirty");
+    const names = dirtySections.map((sec) => SECTION_LABELS[sec]);
+    applyStatus.textContent = `Unsaved changes in ${formatListEnglish(names)}`;
+    return;
+  }
+
+  if (applyTransientState?.kind === "ok") {
+    applyStatusDot.hidden = false;
+    applyStatusDot.classList.add("is-ok");
+    applyStatus.classList.add("is-ok");
+    applyStatus.textContent = "Applied";
+    return;
+  }
+
+  applyStatusDot.hidden = true;
+  applyStatus.textContent = "All changes applied";
+}
+
+function clearApplyTransient() {
+  clearApplyOkTimer();
+  applyTransientState = null;
+}
 
 function setError(message) {
   if (!message) {
@@ -433,10 +762,11 @@ function applyBargeInToInputs(bargeIn) {
 
 function syncBargeInFromDaemon(bargeIn) {
   if (!bargeIn) return;
+  lastAppliedBargeIn = { ...DEFAULT_BARGE_IN, ...bargeIn };
   currentAecDelayMs =
     typeof bargeIn.aec_delay_ms === "number" ? bargeIn.aec_delay_ms : null;
   if (bargeInDirty) return;
-  applyBargeInToInputs(bargeIn);
+  applyBargeInToInputs(lastAppliedBargeIn);
 }
 
 function applyPhrasesToInputs(phrases) {
@@ -448,8 +778,16 @@ function applyPhrasesToInputs(phrases) {
 }
 
 function syncPhrasesFromDaemon(phrases) {
-  if (!phrases || phrasesDirty) return;
-  applyPhrasesToInputs(phrases);
+  if (!phrases) return;
+  lastAppliedPhrases = {
+    wake: Array.isArray(phrases.wake) ? [...phrases.wake] : [...DEFAULT_PHRASES.wake],
+    sleep: Array.isArray(phrases.sleep) ? [...phrases.sleep] : [...DEFAULT_PHRASES.sleep],
+    hibernate: Array.isArray(phrases.hibernate)
+      ? [...phrases.hibernate]
+      : [...DEFAULT_PHRASES.hibernate],
+  };
+  if (phrasesDirty) return;
+  applyPhrasesToInputs(lastAppliedPhrases);
 }
 
 function parsePhraseLines(raw) {
@@ -531,7 +869,7 @@ function renderPerToolPolicyRows() {
       btn.addEventListener("click", () => {
         currentPerToolOverrides[item.name] = choice.value;
         dirtyOverrideTools.add(item.name);
-        markToolsDirty();
+        markToolsPanelDirty();
       });
       seg.appendChild(btn);
     }
@@ -584,8 +922,11 @@ function requiredKeyForStageProvider(provider) {
 }
 
 function focusXaiAccountCard() {
+  setActiveSection("accounts", { resetScroll: false });
   if (!cardXaiAccount) return;
-  cardXaiAccount.scrollIntoView({ behavior: "smooth", block: "center" });
+  if (typeof cardXaiAccount.scrollIntoView === "function") {
+    cardXaiAccount.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
   cardXaiAccount.classList.remove("section-focus-highlight");
   void cardXaiAccount.offsetWidth;
   cardXaiAccount.classList.add("section-focus-highlight");
@@ -663,7 +1004,11 @@ async function refreshProviderKeyStatuses() {
   }
 }
 
-function buildPasswordKeyRow(providerId, scopeKey, { showCancel = false, onCancel = null, autoFocus = false } = {}) {
+function buildPasswordKeyRow(
+  providerId,
+  scopeKey,
+  { showCancel = false, onCancel = null, autoFocus = false } = {},
+) {
   const meta = PROVIDER_META_BY_ID[providerId];
   const row = document.createElement("div");
   row.className = "key-row";
@@ -823,7 +1168,7 @@ function renderInlineKeySlot(slotEl, providerId, alreadyShownAbove) {
   if (status.source === "oauth") {
     const hint = document.createElement("p");
     hint.className = "hint";
-    hint.textContent = "Manage this in xAI Account below.";
+    hint.textContent = "Manage this in Accounts.";
     slotEl.appendChild(hint);
   } else if (status.source === "env") {
     const hint = document.createElement("p");
@@ -879,7 +1224,6 @@ function renderInlineKeySlot(slotEl, providerId, alreadyShownAbove) {
       slotEl.appendChild(row);
     }
   } else {
-    // status.source === "none"
     if (providerId === "xai") {
       const xaiRow = document.createElement("div");
       xaiRow.className = "key-xai-signin-row";
@@ -956,7 +1300,7 @@ function renderCascadedKeyControls(force = false) {
 
 function renderAllApiKeysList(force = false) {
   const configuredCount = providerKeyStatuses.filter((item) => item.configured).length;
-  allApiKeysSummary.textContent = `All API keys (${configuredCount} of ${PROVIDER_KEYS_META.length} set)`;
+  allApiKeysSummary.textContent = `${configuredCount} of ${PROVIDER_KEYS_META.length} set`;
 
   const activeNeeded = new Set(
     [
@@ -1068,7 +1412,7 @@ function renderAllApiKeysList(force = false) {
     if (status.source === "oauth") {
       const hint = document.createElement("p");
       hint.className = "hint";
-      hint.textContent = "Manage this in xAI Account below.";
+      hint.textContent = "Manage this in xAI account below.";
       row.appendChild(hint);
     } else if (status.source === "env") {
       const hint = document.createElement("p");
@@ -1258,9 +1602,12 @@ function updateCascadedStageLayout() {
     placeholder: llmPh.baseUrl,
   });
 
-  // Speak progressive disclosure
+  // Speak progressive disclosure (xAI /v1/tts uses voice_id only, no model field)
   const ttsIsLocal = ttsProv === "local-kokoro";
+  const ttsHasModel = ttsProv !== "xai";
   cascadedTtsExtra.hidden = ttsIsLocal;
+  cascadedTtsModelField.hidden = !ttsHasModel;
+  cascadedTtsVoiceModelGrid.classList.toggle("is-single", !ttsHasModel);
   if (!ttsIsLocal) {
     const ph = TTS_PLACEHOLDERS[ttsProv] || TTS_PLACEHOLDERS["custom-openai"];
     cascadedTtsVoice.placeholder = ph.voice;
@@ -1368,6 +1715,7 @@ function buildCascadedPayload() {
 
   const sttIsLocal = sttProv === "local-moonshine";
   const ttsIsLocal = ttsProv === "local-kokoro";
+  const ttsHasModel = ttsProv !== "xai";
 
   return {
     stt_provider: sttProv,
@@ -1378,7 +1726,7 @@ function buildCascadedPayload() {
     llm_model: trimOrNull(cascadedLlmModel.value),
     llm_base_url: trimOrNull(cascadedLlmBaseUrl.value),
     tts_provider: ttsProv,
-    tts_model: ttsIsLocal ? null : trimOrNull(cascadedTtsModel.value),
+    tts_model: ttsIsLocal || !ttsHasModel ? null : trimOrNull(cascadedTtsModel.value),
     tts_voice: ttsIsLocal ? null : trimOrNull(cascadedTtsVoice.value),
     tts_base_url: ttsIsLocal ? null : trimOrNull(cascadedTtsBaseUrl.value),
     allow_thinking_barge_in: cascadedThinkingBargeIn.checked,
@@ -1432,12 +1780,12 @@ function updateGeminiStatusHint(configured) {
   const geminiStatus = getProviderKeyStatus("gemini");
   if (geminiStatus.source === "file") {
     toolsVisionGeminiStatus.textContent =
-      "Google Gemini key saved (shared with Cascaded).";
+      "Google Gemini key saved (shared with Voice and Screen vision).";
   } else if (geminiStatus.source === "env" || currentGeminiConfigured) {
     toolsVisionGeminiStatus.textContent = "Set from GEMINI_API_KEY in your environment.";
   } else {
     toolsVisionGeminiStatus.textContent =
-      "Needs a Google Gemini key. Add one under Voice Backend → All API keys, or set GEMINI_API_KEY.";
+      "Needs a Google Gemini key. Add one under Accounts, or set GEMINI_API_KEY.";
   }
 }
 
@@ -1475,7 +1823,7 @@ function renderMcpServersList() {
     checkbox.checked = Boolean(srv.enabled);
     checkbox.addEventListener("change", () => {
       srv.enabled = checkbox.checked;
-      markToolsDirty();
+      markToolsPanelDirty();
     });
 
     const idSpan = document.createElement("span");
@@ -1507,7 +1855,7 @@ function renderMcpServersList() {
   }
 }
 
-function applyToolsToInputs(tools) {
+function applyToolsFieldsToInputs(tools) {
   toolsEnabled.checked = Boolean(tools.enabled);
   const timeout =
     typeof tools.confirm_timeout_secs === "number"
@@ -1552,6 +1900,19 @@ function applyToolsToInputs(tools) {
   toolsOrcaEnv.value =
     typeof tools.orca_environment === "string" ? tools.orca_environment : "";
 
+  if (Array.isArray(tools.mcp_servers)) {
+    currentMcpServers = tools.mcp_servers.map((srv) => ({
+      id: String(srv.id || ""),
+      enabled: Boolean(srv.enabled),
+      transport: srv.transport === "http" ? "http" : "stdio",
+      default_tier:
+        srv.default_tier === "read_only" ? "read_only" : "confirm_required",
+    }));
+  }
+  renderMcpServersList();
+}
+
+function applyShellFieldsToInputs(tools) {
   toolsShellEnabled.checked = Boolean(tools.shell_enabled);
   selectedShellMode = toolsShellEnabled.checked
     ? normalizeShellMode(tools.shell_mode)
@@ -1565,31 +1926,39 @@ function applyToolsToInputs(tools) {
       ? tools.shell_timeout_secs
       : DEFAULT_TOOLS.shell_timeout_secs;
   toolsShellTimeout.value = String(Math.max(1, Math.min(300, Math.round(shellTimeout))));
+}
 
-  if (Array.isArray(tools.mcp_servers)) {
-    currentMcpServers = tools.mcp_servers.map((srv) => ({
-      id: String(srv.id || ""),
-      enabled: Boolean(srv.enabled),
-      transport: srv.transport === "http" ? "http" : "stdio",
-      default_tier:
-        srv.default_tier === "read_only" ? "read_only" : "confirm_required",
-    }));
-  }
-  renderMcpServersList();
+function applyToolsToInputs(tools) {
+  applyToolsFieldsToInputs(tools);
+  applyShellFieldsToInputs(tools);
   updateToolsUiState();
 }
 
 function syncToolsFromDaemon(tools) {
   if (!tools) return;
+  lastAppliedTools = {
+    ...DEFAULT_TOOLS,
+    ...tools,
+    per_tool_overrides:
+      tools.per_tool_overrides && typeof tools.per_tool_overrides === "object"
+        ? { ...tools.per_tool_overrides }
+        : {},
+    mcp_servers: Array.isArray(tools.mcp_servers)
+      ? tools.mcp_servers.map((srv) => ({ ...srv }))
+      : [],
+  };
   if (typeof tools.vision_gemini_configured === "boolean") {
     updateGeminiStatusHint(tools.vision_gemini_configured);
   }
-  persistedShellMode = tools.shell_enabled
+  persistedShellEnabled = Boolean(tools.shell_enabled);
+  persistedShellMode = persistedShellEnabled
     ? normalizeShellMode(tools.shell_mode)
     : "ask";
+  updateNavShellBadge();
+
   if (!toolsDirty) {
     dirtyOverrideTools.clear();
-    applyToolsToInputs(tools);
+    applyToolsToInputs(lastAppliedTools);
     return;
   }
   if (tools.per_tool_overrides && typeof tools.per_tool_overrides === "object") {
@@ -1624,8 +1993,9 @@ function renderHudModeButtons(mode) {
 function renderStatus(status) {
   if (!status) return;
   lastStatus = status;
-  statePill.textContent = status.state;
-  statePill.className = `pill pill-${status.state}`;
+  const st = status.state || "sleep";
+  statePill.textContent = st;
+  statePill.className = `pill pill-${st}`;
   renderPhase(status.turn_phase);
 
   const backend = status.backend || "local";
@@ -1660,11 +2030,20 @@ function renderStatus(status) {
   }
   detailValue.textContent = status.detail || "—";
 
-  btnWake.disabled = status.state !== "sleep";
-  btnSleep.disabled = status.state !== "awake";
-  btnHibernate.disabled = status.state === "hibernate";
-  btnResume.disabled = status.state !== "hibernate";
-  btnMute.textContent = status.mic_muted ? "Unmute Mic" : "Mute Mic";
+  // State-aware header quick action buttons
+  btnWake.hidden = st !== "sleep";
+  btnWake.disabled = st !== "sleep";
+  btnSleep.hidden = st !== "awake";
+  btnSleep.disabled = st !== "awake";
+  btnResume.hidden = st !== "hibernate";
+  btnResume.disabled = st !== "hibernate";
+  btnHibernate.hidden = st === "hibernate";
+  btnHibernate.disabled = st === "hibernate";
+
+  const muted = Boolean(status.mic_muted);
+  btnMute.textContent = muted ? "Unmute mic" : "Mute mic";
+  btnMute.setAttribute("aria-pressed", String(muted));
+  btnMute.classList.toggle("is-muted", muted);
 
   if (status.soul_dir) {
     syncSoulDir(status.soul_dir);
@@ -1802,6 +2181,34 @@ async function runCommand(cmd, args = {}) {
   }
 }
 
+// Left-nav tab clicks & vertical keyboard navigation
+for (const key of SECTION_ORDER) {
+  SECTION_UI[key].tab.addEventListener("click", () => {
+    setActiveSection(key, { focusTab: false });
+  });
+}
+
+navTablist.addEventListener("keydown", (e) => {
+  const currentIdx = SECTION_ORDER.indexOf(activeSection);
+  if (e.key === "ArrowDown") {
+    e.preventDefault();
+    const next = SECTION_ORDER[(currentIdx + 1) % SECTION_ORDER.length];
+    setActiveSection(next, { focusTab: true });
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    const prev =
+      SECTION_ORDER[(currentIdx - 1 + SECTION_ORDER.length) % SECTION_ORDER.length];
+    setActiveSection(prev, { focusTab: true });
+  } else if (e.key === "Home") {
+    e.preventDefault();
+    setActiveSection(SECTION_ORDER[0], { focusTab: true });
+  } else if (e.key === "End") {
+    e.preventDefault();
+    setActiveSection(SECTION_ORDER[SECTION_ORDER.length - 1], { focusTab: true });
+  }
+});
+
+// Immediate header actions (never touch dirty flags or Apply bar)
 btnWake.addEventListener("click", () => runCommand("wake"));
 btnSleep.addEventListener("click", () => runCommand("sleep"));
 btnHibernate.addEventListener("click", () => runCommand("hibernate"));
@@ -1810,6 +2217,7 @@ btnMute.addEventListener("click", () =>
   runCommand("set_mic_mute", { muted: !(lastStatus && lastStatus.mic_muted) }),
 );
 
+// Immediate Status actions
 btnOpenSoulFolder.addEventListener("click", async () => {
   if (!invoke) return;
   btnOpenSoulFolder.disabled = true;
@@ -1889,15 +2297,20 @@ btnHudHide.addEventListener("click", async () => {
   }
 });
 
+// Voice dirty tracking
 function markBackendDirty() {
   backendDirty = true;
+  clearApplyTransient();
   clearInlineFeedback(backendOk, backendError, "backend");
+  updateDirtyAndApplyBar();
 }
 
 function markCascadedDirty() {
   backendDirty = true;
   cascadedDirty = true;
+  clearApplyTransient();
   clearInlineFeedback(backendOk, backendError, "backend");
+  updateDirtyAndApplyBar();
 }
 
 backendSelect.addEventListener("change", () => {
@@ -1957,65 +2370,13 @@ for (const [stage, el] of [
   });
 }
 
-btnApplyBackend.addEventListener("click", async () => {
-  if (!invoke) return;
-  const backend = backendSelect.value;
-  clearInlineFeedback(backendOk, backendError, "backend");
-  btnApplyBackend.disabled = true;
-  try {
-    if (backend === "cascaded") {
-      await refreshProviderKeyStatuses();
-      const cascadedPayload = buildCascadedPayload();
-      const precheckErr = validateCascadedBeforeApply(cascadedPayload);
-      if (precheckErr) {
-        showInlineError(backendOk, backendError, "backend", precheckErr);
-        return;
-      }
-      const wasCascaded = (lastStatus?.backend || "local") === "cascaded";
-      const prevCascaded = { ...persistedCascaded };
-      await invoke("set_cascaded_settings", { settings: cascadedPayload });
-      let status;
-      try {
-        status = await invoke("set_backend", { backend: "cascaded", voice: null });
-      } catch (backendErr) {
-        if (!wasCascaded) {
-          try {
-            await invoke("set_cascaded_settings", { settings: prevCascaded });
-            persistedCascaded = { ...prevCascaded };
-          } catch {
-            // Best-effort rollback only; surface the original set_backend error.
-          }
-        }
-        throw backendErr;
-      }
-      backendDirty = false;
-      cascadedDirty = false;
-      thinkingBargeInDirty = false;
-      setError(null);
-      renderStatus(status);
-      showInlineOk(backendOk, backendError, "backend", "Saved");
-    } else {
-      const voice = backend === "xai-s2s" ? xaiVoiceSelect.value : null;
-      const status = await invoke("set_backend", { backend, voice });
-      backendDirty = false;
-      cascadedDirty = false;
-      thinkingBargeInDirty = false;
-      setError(null);
-      renderStatus(status);
-      applyCascadedToInputs(status?.cascaded_settings || persistedCascaded);
-      showInlineOk(backendOk, backendError, "backend", "Saved");
-    }
-  } catch (err) {
-    showInlineError(backendOk, backendError, "backend", err);
-  } finally {
-    btnApplyBackend.disabled = false;
-  }
-});
-
+// Listening dirty tracking
 function markBargeInDirty() {
   bargeInDirty = true;
+  clearApplyTransient();
   updateBargeInReadouts();
   clearInlineFeedback(bargeInOk, bargeInError, "barge-in");
+  updateDirtyAndApplyBar();
 }
 
 bargeInEnabled.addEventListener("change", markBargeInDirty);
@@ -2024,111 +2385,62 @@ bargeInMs.addEventListener("input", markBargeInDirty);
 bargeInThreshold.addEventListener("input", markBargeInDirty);
 cascadedThinkingBargeIn.addEventListener("change", () => {
   thinkingBargeInDirty = true;
+  clearApplyTransient();
   clearInlineFeedback(bargeInOk, bargeInError, "barge-in");
+  updateDirtyAndApplyBar();
 });
 
-async function submitBargeIn() {
-  if (!invoke) return;
-  const payload = {
-    enabled: bargeInEnabled.checked,
-    hold_ms: Math.round(Number(bargeInMs.value)),
-    min_rms: Number(bargeInRms.value),
-    vad_threshold: Number(bargeInThreshold.value),
-  };
-  if (typeof currentAecDelayMs === "number") {
-    payload.aec_delay_ms = currentAecDelayMs;
-  }
-  btnApplyBargeIn.disabled = true;
-  btnResetBargeIn.disabled = true;
-  try {
-    let status = await invoke("set_barge_in", { bargeIn: payload });
-    bargeInDirty = false;
-
-    const desiredThinking = cascadedThinkingBargeIn.checked;
-    const shouldSaveThinking =
-      thinkingBargeInDirty ||
-      (backendSelect.value === "cascaded" &&
-        desiredThinking !== Boolean(persistedCascaded.allow_thinking_barge_in));
-    if (shouldSaveThinking) {
-      const nextCascaded = {
-        ...persistedCascaded,
-        allow_thinking_barge_in: desiredThinking,
-      };
-      status = await invoke("set_cascaded_settings", { settings: nextCascaded });
-      thinkingBargeInDirty = false;
-    }
-
-    setError(null);
-    renderStatus(status);
-    showInlineOk(bargeInOk, bargeInError, "barge-in", "Saved");
-  } catch (err) {
-    showInlineError(bargeInOk, bargeInError, "barge-in", err);
-  } finally {
-    btnApplyBargeIn.disabled = false;
-    btnResetBargeIn.disabled = false;
-  }
-}
-
-btnApplyBargeIn.addEventListener("click", submitBargeIn);
-btnResetBargeIn.addEventListener("click", async () => {
-  bargeInDirty = true;
+btnResetBargeIn.addEventListener("click", () => {
   applyBargeInToInputs(DEFAULT_BARGE_IN);
+  bargeInDirty = true;
   if (backendSelect.value === "cascaded") {
     cascadedThinkingBargeIn.checked = DEFAULT_CASCADED.allow_thinking_barge_in;
     thinkingBargeInDirty = true;
   }
-  await submitBargeIn();
+  clearApplyTransient();
+  clearInlineFeedback(bargeInOk, bargeInError, "barge-in");
+  updateDirtyAndApplyBar();
 });
 
 function markPhrasesDirty() {
   phrasesDirty = true;
+  clearApplyTransient();
   clearInlineFeedback(phrasesOk, phrasesError, "phrases");
+  updateDirtyAndApplyBar();
 }
 
 phrasesWake.addEventListener("input", markPhrasesDirty);
 phrasesSleep.addEventListener("input", markPhrasesDirty);
 phrasesHibernate.addEventListener("input", markPhrasesDirty);
 
-async function submitPhrases() {
-  if (!invoke) return;
-  const payload = {
-    wake: parsePhraseLines(phrasesWake.value),
-    sleep: parsePhraseLines(phrasesSleep.value),
-    hibernate: parsePhraseLines(phrasesHibernate.value),
-  };
-  btnApplyPhrases.disabled = true;
-  btnResetPhrases.disabled = true;
-  try {
-    const status = await invoke("set_phrases", { phrases: payload });
-    phrasesDirty = false;
-    setError(null);
-    renderStatus(status);
-    showInlineOk(phrasesOk, phrasesError, "phrases", "Saved & KWS reloaded");
-  } catch (err) {
-    showInlineError(phrasesOk, phrasesError, "phrases", err);
-  } finally {
-    btnApplyPhrases.disabled = false;
-    btnResetPhrases.disabled = false;
-  }
-}
-
-btnApplyPhrases.addEventListener("click", submitPhrases);
-btnResetPhrases.addEventListener("click", async () => {
-  phrasesDirty = true;
+btnResetPhrases.addEventListener("click", () => {
   applyPhrasesToInputs(DEFAULT_PHRASES);
-  await submitPhrases();
+  markPhrasesDirty();
 });
 
-function markToolsDirty() {
+// Tools & Shell dirty tracking (both persist via set_tools_settings)
+function markToolsPanelDirty() {
   toolsDirty = true;
+  toolsPanelDirty = true;
+  clearApplyTransient();
   updateToolsUiState();
   clearInlineFeedback(toolsOk, toolsError, "tools");
+  updateDirtyAndApplyBar();
 }
 
-toolsEnabled.addEventListener("change", markToolsDirty);
-toolsConfirmTimeout.addEventListener("input", markToolsDirty);
-toolsAllowAll.addEventListener("change", markToolsDirty);
-toolsScreenCapture.addEventListener("change", markToolsDirty);
+function markShellPanelDirty() {
+  toolsDirty = true;
+  shellPanelDirty = true;
+  clearApplyTransient();
+  updateToolsUiState();
+  clearInlineFeedback(shellOk, shellError, "shell");
+  updateDirtyAndApplyBar();
+}
+
+toolsEnabled.addEventListener("change", markToolsPanelDirty);
+toolsConfirmTimeout.addEventListener("input", markToolsPanelDirty);
+toolsAllowAll.addEventListener("change", markToolsPanelDirty);
+toolsScreenCapture.addEventListener("change", markToolsPanelDirty);
 toolsVisionProvider.addEventListener("change", () => {
   const provider = toolsVisionProvider.value;
   if (provider === "xai") {
@@ -2142,31 +2454,48 @@ toolsVisionProvider.addEventListener("change", () => {
       toolsVisionGeminiModel.value = DEFAULT_TOOLS.vision_gemini_model;
     }
   }
-  markToolsDirty();
+  markToolsPanelDirty();
 });
-toolsVisionXaiModel.addEventListener("input", markToolsDirty);
-toolsVisionGeminiModel.addEventListener("input", markToolsDirty);
-toolsVisionLocalEndpoint.addEventListener("input", markToolsDirty);
-toolsVisionLocalModel.addEventListener("input", markToolsDirty);
-toolsOrcaEnabled.addEventListener("change", markToolsDirty);
-toolsOrcaEnv.addEventListener("input", markToolsDirty);
+toolsVisionXaiModel.addEventListener("input", markToolsPanelDirty);
+toolsVisionGeminiModel.addEventListener("input", markToolsPanelDirty);
+toolsVisionLocalEndpoint.addEventListener("input", markToolsPanelDirty);
+toolsVisionLocalModel.addEventListener("input", markToolsPanelDirty);
+toolsOrcaEnabled.addEventListener("change", markToolsPanelDirty);
+toolsOrcaEnv.addEventListener("input", markToolsPanelDirty);
+
+btnToolsReset.addEventListener("click", () => {
+  dirtyOverrideTools.clear();
+  applyToolsFieldsToInputs({
+    ...DEFAULT_TOOLS,
+    vision_gemini_configured: currentGeminiConfigured,
+    mcp_servers: currentMcpServers,
+  });
+  markToolsPanelDirty();
+});
+
 toolsShellEnabled.addEventListener("change", () => {
   if (!toolsShellEnabled.checked) {
     selectedShellMode = "ask";
   }
-  markToolsDirty();
+  markShellPanelDirty();
 });
-toolsResetYoloOnSleep.addEventListener("change", markToolsDirty);
-toolsShellTimeout.addEventListener("input", markToolsDirty);
+toolsResetYoloOnSleep.addEventListener("change", markShellPanelDirty);
+toolsShellTimeout.addEventListener("input", markShellPanelDirty);
 
 for (const btn of [btnShellModeAsk, btnShellModeTaint, btnShellModeFull]) {
   btn.addEventListener("click", () => {
     if (!toolsShellEnabled.checked) return;
     selectedShellMode = normalizeShellMode(btn.dataset.shellMode);
-    markToolsDirty();
+    markShellPanelDirty();
   });
 }
 
+btnShellReset.addEventListener("click", () => {
+  applyShellFieldsToInputs(DEFAULT_TOOLS);
+  markShellPanelDirty();
+});
+
+// 2-step Full YOLO dialog
 function openYoloConfirmDialog() {
   yoloConfirmDialog.hidden = false;
   requestAnimationFrame(() => {
@@ -2184,14 +2513,43 @@ yoloConfirmDialog.addEventListener("click", (e) => {
     closeYoloConfirmDialog();
   }
 });
-window.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !yoloConfirmDialog.hidden) {
-    closeYoloConfirmDialog();
-  }
-});
 
-async function submitTools() {
-  if (!invoke) return;
+// Unified Discard & Sequential Apply
+function discardAllChanges() {
+  clearApplyTransient();
+  backendDirty = false;
+  cascadedDirty = false;
+  thinkingBargeInDirty = false;
+  bargeInDirty = false;
+  phrasesDirty = false;
+  toolsDirty = false;
+  toolsPanelDirty = false;
+  shellPanelDirty = false;
+  dirtyOverrideTools.clear();
+
+  clearInlineFeedback(backendOk, backendError, "backend");
+  clearInlineFeedback(bargeInOk, bargeInError, "barge-in");
+  clearInlineFeedback(phrasesOk, phrasesError, "phrases");
+  clearInlineFeedback(toolsOk, toolsError, "tools");
+  clearInlineFeedback(shellOk, shellError, "shell");
+
+  const backend = lastStatus?.backend || "local";
+  const voice = lastStatus?.xai_voice || "eve";
+  backendSelect.value =
+    backend === "cascaded" || backend === "xai-s2s" ? backend : "local";
+  if (["eve", "ara", "rex", "sal", "leo"].includes(voice)) {
+    xaiVoiceSelect.value = voice;
+  }
+  applyCascadedToInputs(persistedCascaded);
+  updateBackendUiState();
+
+  applyBargeInToInputs(lastAppliedBargeIn);
+  applyPhrasesToInputs(lastAppliedPhrases);
+  applyToolsToInputs(lastAppliedTools);
+  updateDirtyAndApplyBar();
+}
+
+function buildToolsPayload() {
   const localEndpoint = toolsVisionLocalEndpoint.value.trim();
   const localModel = toolsVisionLocalModel.value.trim();
   const orcaEnv = toolsOrcaEnv.value.trim();
@@ -2219,7 +2577,7 @@ async function submitTools() {
   const shellEnabled = toolsShellEnabled.checked;
   const shellMode = shellEnabled ? normalizeShellMode(selectedShellMode) : "ask";
 
-  const payload = {
+  return {
     enabled: toolsEnabled.checked,
     confirm_timeout_secs: Math.round(Number(toolsConfirmTimeout.value)),
     screen_capture_enabled: toolsScreenCapture.checked,
@@ -2243,32 +2601,198 @@ async function submitTools() {
     reset_yolo_on_sleep: toolsResetYoloOnSleep.checked,
     shell_timeout_secs: shellTimeoutSecs,
   };
+}
 
-  btnToolsApply.disabled = true;
-  btnToolsReset.disabled = true;
-  try {
-    const status = await invoke("set_tools_settings", { tools: payload });
-    toolsDirty = false;
-    dirtyOverrideTools.clear();
-    persistedShellMode = shellMode;
-    setError(null);
+async function applyToolsGroup() {
+  const payload = buildToolsPayload();
+  const status = await invoke("set_tools_settings", { tools: payload });
+  toolsDirty = false;
+  toolsPanelDirty = false;
+  shellPanelDirty = false;
+  dirtyOverrideTools.clear();
+  persistedShellEnabled = payload.shell_enabled;
+  persistedShellMode = payload.shell_mode;
+  updateNavShellBadge();
+  clearInlineFeedback(toolsOk, toolsError, "tools");
+  clearInlineFeedback(shellOk, shellError, "shell");
+  renderStatus(status);
+}
+
+async function applyVoiceGroup() {
+  const backend = backendSelect.value;
+  let thinkingSavedByVoice = false;
+  if (backend === "cascaded") {
+    await refreshProviderKeyStatuses();
+    const cascadedPayload = buildCascadedPayload();
+    const precheckErr = validateCascadedBeforeApply(cascadedPayload);
+    if (precheckErr) {
+      throw new Error(precheckErr);
+    }
+    const wasCascaded = (lastStatus?.backend || "local") === "cascaded";
+    const prevCascaded = { ...persistedCascaded };
+    await invoke("set_cascaded_settings", { settings: cascadedPayload });
+    let status;
+    try {
+      status = await invoke("set_backend", { backend: "cascaded", voice: null });
+    } catch (backendErr) {
+      if (!wasCascaded) {
+        try {
+          await invoke("set_cascaded_settings", { settings: prevCascaded });
+          persistedCascaded = { ...prevCascaded };
+        } catch {
+          // Best-effort rollback only; surface the original set_backend error.
+        }
+      }
+      throw backendErr;
+    }
+    backendDirty = false;
+    cascadedDirty = false;
+    thinkingBargeInDirty = false;
+    thinkingSavedByVoice = true;
+    clearInlineFeedback(backendOk, backendError, "backend");
     renderStatus(status);
-    showInlineOk(toolsOk, toolsError, "tools", "Saved");
-  } catch (err) {
-    showInlineError(toolsOk, toolsError, "tools", err);
-  } finally {
-    btnToolsApply.disabled = false;
-    btnToolsReset.disabled = false;
+  } else {
+    const voice = backend === "xai-s2s" ? xaiVoiceSelect.value : null;
+    const status = await invoke("set_backend", { backend, voice });
+    backendDirty = false;
+    cascadedDirty = false;
+    clearInlineFeedback(backendOk, backendError, "backend");
+    renderStatus(status);
+    applyCascadedToInputs(status?.cascaded_settings || persistedCascaded);
+  }
+  return thinkingSavedByVoice;
+}
+
+async function applyBargeInGroup(thinkingAlreadySaved) {
+  let latestStatus = null;
+  if (bargeInDirty) {
+    const payload = {
+      enabled: bargeInEnabled.checked,
+      hold_ms: Math.round(Number(bargeInMs.value)),
+      min_rms: Number(bargeInRms.value),
+      vad_threshold: Number(bargeInThreshold.value),
+    };
+    if (typeof currentAecDelayMs === "number") {
+      payload.aec_delay_ms = currentAecDelayMs;
+    }
+    latestStatus = await invoke("set_barge_in", { bargeIn: payload });
+    bargeInDirty = false;
+  }
+
+  if (thinkingBargeInDirty && !thinkingAlreadySaved) {
+    const nextCascaded = {
+      ...persistedCascaded,
+      allow_thinking_barge_in: cascadedThinkingBargeIn.checked,
+    };
+    latestStatus = await invoke("set_cascaded_settings", { settings: nextCascaded });
+    thinkingBargeInDirty = false;
+  }
+
+  clearInlineFeedback(bargeInOk, bargeInError, "barge-in");
+  if (latestStatus) {
+    renderStatus(latestStatus);
   }
 }
 
-btnYoloConfirmArm.addEventListener("click", async () => {
-  closeYoloConfirmDialog();
-  await submitTools();
-});
+async function applyPhrasesGroup() {
+  const payload = {
+    wake: parsePhraseLines(phrasesWake.value),
+    sleep: parsePhraseLines(phrasesSleep.value),
+    hibernate: parsePhraseLines(phrasesHibernate.value),
+  };
+  const status = await invoke("set_phrases", { phrases: payload });
+  phrasesDirty = false;
+  clearInlineFeedback(phrasesOk, phrasesError, "phrases");
+  renderStatus(status);
+}
 
-btnToolsApply.addEventListener("click", () => {
+async function executeApplyAll() {
+  if (!invoke || isApplying || !hasAnyDirtyChanges()) return;
+
+  isApplying = true;
+  clearApplyTransient();
+  updateDirtyAndApplyBar();
+
+  const failures = [];
+  let thinkingSavedInVoice = false;
+
+  // 1. set_tools_settings (Tools + Screen vision + Shell)
+  if (toolsDirty) {
+    const firstToolsSection = toolsPanelDirty ? "tools" : "shell";
+    try {
+      await applyToolsGroup();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (toolsPanelDirty) {
+        showInlineError(toolsOk, toolsError, "tools", msg);
+      }
+      if (shellPanelDirty) {
+        showInlineError(shellOk, shellError, "shell", msg);
+      }
+      failures.push({ section: firstToolsSection, message: msg });
+    }
+  }
+
+  // 2. set_cascaded_settings / set_backend (Voice)
+  if (backendDirty || cascadedDirty) {
+    try {
+      thinkingSavedInVoice = await applyVoiceGroup();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showInlineError(backendOk, backendError, "backend", msg);
+      failures.push({ section: "voice", message: msg });
+    }
+  }
+
+  // 3. set_barge_in (+ set_cascaded_settings if thinkingBargeInDirty and not already sent)
+  if (bargeInDirty || (thinkingBargeInDirty && !thinkingSavedInVoice)) {
+    try {
+      await applyBargeInGroup(thinkingSavedInVoice);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showInlineError(bargeInOk, bargeInError, "barge-in", msg);
+      failures.push({ section: "listening", message: msg });
+    }
+  }
+
+  // 4. set_phrases (Listening phrases)
+  if (phrasesDirty) {
+    try {
+      await applyPhrasesGroup();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showInlineError(phrasesOk, phrasesError, "phrases", msg);
+      failures.push({ section: "listening", message: msg });
+    }
+  }
+
+  isApplying = false;
+
+  if (failures.length > 0) {
+    applyTransientState = {
+      kind: "error",
+      section: failures[0].section,
+      message: failures[0].message,
+    };
+    updateDirtyAndApplyBar();
+  } else {
+    setError(null);
+    applyTransientState = { kind: "ok" };
+    updateDirtyAndApplyBar();
+    applyOkTimer = setTimeout(() => {
+      applyOkTimer = null;
+      if (applyTransientState?.kind === "ok") {
+        applyTransientState = null;
+        updateDirtyAndApplyBar();
+      }
+    }, 2000);
+  }
+}
+
+function requestApplyChanges() {
+  if (isApplying || !hasAnyDirtyChanges()) return;
   const armingFullYolo =
+    toolsDirty &&
     toolsShellEnabled.checked &&
     selectedShellMode === "full_yolo" &&
     persistedShellMode !== "full_yolo";
@@ -2276,20 +2800,37 @@ btnToolsApply.addEventListener("click", () => {
     openYoloConfirmDialog();
     return;
   }
-  submitTools();
+  executeApplyAll();
+}
+
+btnYoloConfirmArm.addEventListener("click", async () => {
+  closeYoloConfirmDialog();
+  await executeApplyAll();
 });
 
-btnToolsReset.addEventListener("click", async () => {
-  toolsDirty = true;
-  dirtyOverrideTools.clear();
-  applyToolsToInputs({
-    ...DEFAULT_TOOLS,
-    vision_gemini_configured: currentGeminiConfigured,
-    mcp_servers: currentMcpServers,
-  });
-  await submitTools();
+btnApplyChanges.addEventListener("click", requestApplyChanges);
+btnDiscardChanges.addEventListener("click", discardAllChanges);
+btnApplyJump.addEventListener("click", () => {
+  if (applyJumpTarget) {
+    setActiveSection(applyJumpTarget, { focusHeading: true, resetScroll: false });
+  }
 });
 
+// Global keyboard shortcuts (Escape for YOLO dialog, Ctrl/Cmd+S for Apply changes)
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !yoloConfirmDialog.hidden) {
+    closeYoloConfirmDialog();
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+    e.preventDefault();
+    if (hasAnyDirtyChanges() && !isApplying) {
+      requestApplyChanges();
+    }
+  }
+});
+
+// Immediate Accounts xAI OAuth controls
 btnXaiSignin.addEventListener("click", async () => {
   if (!invoke) return;
   stopOauthPolling();
@@ -2337,6 +2878,8 @@ btnXaiSignout.addEventListener("click", async () => {
 window.addEventListener("beforeunload", stopOauthPolling);
 
 async function init() {
+  setActiveSection(readSavedSection());
+
   if (listen) {
     await listen("softwake://status", (e) => {
       setError(null);
@@ -2347,12 +2890,7 @@ async function init() {
       if (typeof e.payload === "string") renderHudModeButtons(e.payload);
     });
     await listen("softwake://focus-section", (e) => {
-      if (e.payload === "shell" && cardShell) {
-        cardShell.scrollIntoView({ behavior: "smooth", block: "center" });
-        cardShell.classList.remove("section-focus-highlight");
-        void cardShell.offsetWidth;
-        cardShell.classList.add("section-focus-highlight");
-      }
+      focusSectionFromEvent(e.payload);
     });
     await listen("softwake://xai-auth", (e) => {
       renderXaiAuth(e.payload);
@@ -2436,6 +2974,9 @@ async function init() {
   updateBackendUiState();
   updateBargeInReadouts();
   updateToolsUiState();
+  renderAllApiKeysList();
+  updateNavShellBadge();
+  updateDirtyAndApplyBar();
 
   if (invoke) {
     invoke("app_build_info")

@@ -96,13 +96,24 @@ Softwake supports three swappable awake engines while keeping the local Sleep Ga
 
 - **Hybrid (default):** local `Moonshine` STT (`local-moonshine`) -> cloud frontier LLM (`xai`) -> local `Kokoro-82M` TTS (`local-kokoro`). Listens and speaks on this computer, thinks in the cloud.
 - **Cloud fast:** cloud STT (`deepgram`) -> cloud LLM (`xai`) -> streaming cloud TTS (`elevenlabs`). Runs comfortably on laptops without a GPU.
-- **Custom:** set each stage independently in **Controls -> Voice Backend** or `config.json`.
+- **Custom:** set each stage independently in **Controls -> Voice** or `config.json`.
 
-| Stage | Supported Providers |
-|-------|---------------------|
-| **1 Listen (STT)** | `local-moonshine`, `openai` (`gpt-4o-mini-transcribe`), `xai` (`whisper-1`), `deepgram` (`nova-3`), `custom-openai` |
-| **2 Think (LLM)** | `xai` (`grok-3-mini-fast`), `gemini` (`gemini-4-neon`), `anthropic` (`claude-sonnet-4-5`), `openai` (`gpt-4o-mini`), `openrouter` (`openai/gpt-4o-mini`), `custom-openai`, `local-llama` |
-| **3 Speak (TTS)** | `local-kokoro`, `openai` (`gpt-4o-mini-tts` / `alloy`), `xai` (`tts-1` / `eve`), `elevenlabs` (`eleven_flash_v2_5`), `custom-openai` |
+| Stage | Provider ID | Endpoint & Auth | Default Model / Voice |
+|-------|-------------|-----------------|-----------------------|
+| **1 Listen (STT)** | `local-moonshine` | Local CPU ONNX (`sherpa-onnx`, zero network) | Moonshine Tiny/Base / Parakeet |
+| | `openai` | `POST https://api.openai.com/v1/audio/transcriptions` (`Authorization: Bearer`, multipart text fields before `file`) | `gpt-4o-mini-transcribe` |
+| | `xai` | `POST https://api.x.ai/v1/stt` (`Authorization: Bearer`, multipart `model` / `language` / `format=true` before `file`) | `grok-voice-transcribe-2.0` |
+| | `gemini` | `POST https://generativelanguage.googleapis.com/v1beta/models/<model>:generateContent` (`x-goog-api-key`, inline WAV + `thought` filtering) | `gemini-4-neon` |
+| | `groq` | `POST https://api.groq.com/openai/v1/audio/transcriptions` (`Authorization: Bearer`, multipart text fields before `file`) | `whisper-large-v3-turbo` |
+| | `deepgram` | `POST https://api.deepgram.com/v1/listen?model=<model>&smart_format=true` (`Authorization: Token`, raw WAV) | `nova-3` |
+| | `custom-openai` | `POST <stt_base_url>/audio/transcriptions` (multipart WAV) | `gpt-4o-mini-transcribe` |
+| **2 Think (LLM)** | `xai`, `gemini`, `anthropic`, `openai`, `openrouter`, `custom-openai`, `local-llama` | Streaming SSE (`Authorization: Bearer`, `x-goog-api-key`, or `x-api-key`) | `grok-3-mini-fast`, `gemini-4-neon`, `claude-sonnet-4-5`, `gpt-4o-mini`, `openai/gpt-4o-mini` |
+| **3 Speak (TTS)** | `local-kokoro` | Local CPU ONNX (`sherpa-onnx`, zero network) | Kokoro-82M |
+| | `openai` | `POST https://api.openai.com/v1/audio/speech` (`Authorization: Bearer`, streaming `24 kHz` `pcm`) | `gpt-4o-mini-tts` / `alloy` |
+| | `xai` | `POST https://api.x.ai/v1/tts` (`Authorization: Bearer`, streaming `16 kHz` `pcm`) | `eve` (`ara`, `rex`, `sal`, `leo`) |
+| | `gemini` | `POST https://generativelanguage.googleapis.com/v1beta/models/<model>:streamGenerateContent?alt=sse` (`x-goog-api-key`, streaming `24 kHz` `audio/L16` PCM) | `gemini-3.8-flash-tts` / `Kore` (`Puck`, `Aoede`, `Fenrir`, `Orus`, `Charon`, `Leda`, `Zephyr`) |
+| | `elevenlabs` | `POST https://api.elevenlabs.io/v1/text-to-speech/<voice_id>/stream?output_format=pcm_16000` (`xi-api-key`) | `eleven_flash_v2_5` / `JBFqnCBsd6RMkjVDRZzb` |
+| | `custom-openai` | `POST <tts_base_url>/audio/speech` (`response_format: "pcm"`) | `gpt-4o-mini-tts` / `alloy` |
 
 ### CLI Usage (`cascaded` & Provider Keys)
 
@@ -126,9 +137,9 @@ softwaked doctor
 ### Security Model & Thinking-Phase Barge-In
 
 - **Atomic `0600` key store:** Saved provider keys live in `<state_dir>/softwake/provider-keys.json` (Linux: `$XDG_STATE_HOME/softwake/provider-keys.json` or `~/.local/state/softwake/provider-keys.json`; Windows: `%LOCALAPPDATA%\softwake\provider-keys.json`), written atomically inside a `0700` directory with `0600` permissions before writing secret bytes and rejecting symlink targets.
-- **Credential precedence:** **`xai-auth.json` OAuth** (for `xai`) **>** **`provider-keys.json`** **>** **environment variables** (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `XAI_API_KEY`, `DEEPGRAM_API_KEY`, `ELEVENLABS_API_KEY`). A saved Google Gemini key is also shared with **Screen vision**.
+- **Credential precedence (8 providers):** **`xai-auth.json` OAuth** (for `xai`) **>** **`provider-keys.json`** **>** **environment variables** (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `XAI_API_KEY`, `GROQ_API_KEY`, `DEEPGRAM_API_KEY`, `ELEVENLABS_API_KEY`). A single **Google Gemini** key is shared across Gemini LLM, Gemini STT, Gemini TTS, and **Screen vision** (always sent via the `x-goog-api-key` header, never in URLs).
 - **Zero secret exposure:** Secrets are never stored in `config.json`, never returned over IPC or to the UI webview, never refilled into password inputs, and never logged.
-- **Zero network I/O in `Sleep` / `Hibernate`:** Cloud STT, LLM, and TTS clients perform zero network calls until Softwake is `Awake`, and return synchronously to zero-network `Sleep` on `"Softwake sleep"`.
+- **Strictly local wake & sleep / zero network I/O in `Sleep` & `Hibernate`:** The local CPU Sleep Gate (`Silero VAD v5` + `sherpa-onnx` Zipformer KWS) **always** handles wake (`"Hey Softwake"`), sleep (`"Softwake sleep"`), and hibernate phrases locally on this computer. Cloud STT, LLM, and TTS clients make strictly **zero** HTTP requests during `Sleep`, `Hibernate`, or wake/sleep phrase detection, and return synchronously to zero-network `Sleep` when you say `"Softwake sleep"`.
 - **Thinking-phase barge-in (`allow_thinking_barge_in`, default `true`):** Speaking while a cloud STT/LLM turn is in flight cancels the active request cleanly so you can redirect mid-thought, while preserving Tier 2 tool confirmation safety and sticky awake-session `TurnTaint`.
 
 ---
@@ -330,7 +341,16 @@ Launch `softwaked serve` and `softwake-ui`:
 - **Status & quick actions:** Left status toggle switches `Sleep <-> Awake` (or `Resume` from `Hibernate`) with expressive state colors and animated pulse rings (`Listening`, `Thinking`, `Speaking`); right icons toggle mic mute, expand to Full HUD, or hide to the system tray.
 - **Drag persistence (Windows/X11 vs Wayland):** Drag the pill or HUD header anywhere on screen. On Windows and Linux X11, coordinates and mode persist atomically to `$XDG_CONFIG_HOME/softwake/hud-position.json` (clamped to monitor bounds, bottom-right anchored across mode toggles). On Linux Wayland, compositor-managed placement is respected gracefully without errors while persisting your chosen mode (`mini` / `full`).
 - **System tray:** Left-click the tray icon to hide/restore the bar in its current mode; right-click for `Show Mini-Bar`, `Show Full HUD`, `Hide Bar`, `Wake`, `Sleep`, `Controls…`, and `Quit`.
-- **Controls window:** Switch awake engines (`local` / `cascaded` / `xai-s2s`), configure Cascaded presets (**Hybrid**, **Cloud fast**, **Custom**), per-stage **Listen / Think / Speak** providers and models, and write-only provider API keys (plus **All API keys** overview and shared Gemini key for Screen vision), select xAI voice (`eve`, `ara`, `rex`, `sal`, `leo`), toggle HUD view, view the resolved soul directory with **Open Soul Folder** and **Reload Soul**, tune playback **Barge-In** sliders (`min_rms`, `hold_ms`, `vad_threshold`) and the Cascaded **thinking-phase barge-in** toggle, edit and live-reload **Wake, Sleep & Hibernate Phrases**, manage three dedicated tool cards (**Tools** with confirmation timeout, `"Run tools without asking"`, per-tool `[Ask | Always | Off]` rules for built-in tools plus overridden `mcp__*` tools, Orca bridge, and MCP server toggles; **Screen vision** with `capture_screen` opt-in and Vision provider/models; and **Shell commands** with `run_shell` opt-in, 3-way `Ask` / `Taint-Aware YOLO` / `Full YOLO` selector with 2-step Full YOLO confirmation, `reset_yolo_on_sleep`, and command timeout), and run xAI Device-Code OAuth sign-in / sign-out directly from the desktop UI.
+- **Controls window (`860×620` compact left-nav layout):**
+  - **Pinned header:** Live `state` and `phase` pills plus state-aware quick actions (`Wake` / `Sleep` / `Resume`, `Hibernate`, and `Mute mic` / `Unmute mic`), with a full-width error banner directly underneath when needed.
+  - **Six vertical-tab sections** (`ArrowUp`/`ArrowDown`/`Home`/`End` keyboard navigation, per-panel scroll persistence, `localStorage` active-section memory):
+    1. **Status:** Live daemon telemetry, HUD view selector (`Mini-Bar`, `Full HUD`, `Hide to Tray`), and **Soul pack** path with `Open soul folder` and `Reload soul` (all immediate).
+    2. **Voice:** Awake engine (`local` / `cascaded` / `xai-s2s`), xAI voice, Cascaded presets (**Hybrid**, **Cloud fast**, **Custom**), and **1 Listen / 2 Think / 3 Speak** stage pickers (including xAI `/v1/stt` + `/v1/tts`, Google Gemini STT/LLM/TTS, Groq STT, OpenAI, Deepgram, ElevenLabs, and custom OpenAI-compatible endpoints) with inline write-only key slots.
+    3. **Listening:** **Wake, sleep & hibernate phrases** (explicitly noting wake and sleep always run locally) and **Barge-in** sliders (`min_rms`, `hold_ms`, `vad_threshold`) plus Cascaded thinking-phase barge-in toggle, each with `Restore defaults`.
+    4. **Tools:** Guarded tools master switch, confirmation timeout, `"Run tools without asking"`, per-tool `[Ask | Always | Off]` rules, Orca bridge, MCP server toggles, and **Screen vision** opt-in & provider/model settings.
+    5. **Shell:** Rose-accented nav item with live `TAINT-YOLO` / `YOLO` badge when armed, `run_shell` opt-in, 3-way `Ask` / `Taint-Aware YOLO` / `Full YOLO` selector with 2-step Full YOLO confirmation, `reset_yolo_on_sleep`, and command timeout.
+    6. **Accounts:** All **8** API keys shown directly (live-synced with Voice inline slots, with the single Google Gemini key shared across LLM, STT, TTS, and Screen vision) plus xAI Device-Code OAuth sign-in / sign-out (all immediate).
+  - **Pinned Apply bar:** Always visible at the bottom of the right pane with live unsaved section summary, amber nav dots, `Discard changes`, sequential `Apply changes` (`Ctrl+S` / `Cmd+S`), and `[Go to <Section>]` error jump links.
 
 ### CLI Controls
 

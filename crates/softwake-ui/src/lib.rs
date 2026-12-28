@@ -1138,4 +1138,434 @@ assert.ok(detail.textContent.includes("Silero VAD v5"), detail.textContent);
             Err(err) => panic!("failed to spawn node for HUD banner test: {err}"),
         }
     }
+
+    const CONTROLS_LEFTNAV_HARNESS: &str = r#"
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const htmlPath = process.argv[1];
+const jsPath = process.argv[2];
+const html = fs.readFileSync(htmlPath, "utf8");
+const js = fs.readFileSync(jsPath, "utf8");
+
+// Parse initial hidden/checked/value/options/dataset from index.html so selectors match real DOM.
+const elements = new Map();
+function makeEl(id, tag = "div") {
+  const classes = new Set();
+  const attrs = new Map();
+  const listeners = new Map();
+  const el = {
+    id,
+    tagName: tag.toUpperCase(),
+    hidden: false,
+    disabled: false,
+    checked: false,
+    required: false,
+    tabIndex: 0,
+    value: "",
+    placeholder: "",
+    type: "",
+    autocomplete: "",
+    spellcheck: false,
+    scrollTop: 0,
+    offsetWidth: 0,
+    parentElement: null,
+    children: [],
+    dataset: {},
+    style: {},
+    focused: false,
+    _text: "",
+    get textContent() { return el._text; },
+    set textContent(val) {
+      el._text = String(val ?? "");
+      if (el._text === "") el.children.length = 0;
+    },
+    get className() {
+      return Array.from(classes).join(" ");
+    },
+    set className(val) {
+      classes.clear();
+      String(val || "").split(/\s+/).filter(Boolean).forEach((c) => classes.add(c));
+    },
+    classList: {
+      add(...xs) { xs.forEach((x) => classes.add(x)); },
+      remove(...xs) { xs.forEach((x) => classes.delete(x)); },
+      toggle(x, force) {
+        if (force === undefined) {
+          if (classes.has(x)) classes.delete(x); else classes.add(x);
+        } else if (force) { classes.add(x); } else { classes.delete(x); }
+      },
+      contains(x) { return classes.has(x); },
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.get(k) ?? null; },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    dispatch(type, event = {}) {
+      const evt = { preventDefault() {}, ...event, target: event.target || el };
+      for (const fn of listeners.get(type) || []) fn(evt);
+    },
+    appendChild(child) {
+      if (child.parentElement) {
+        const idx = child.parentElement.children.indexOf(child);
+        if (idx >= 0) child.parentElement.children.splice(idx, 1);
+      }
+      child.parentElement = el;
+      el.children.push(child);
+      return child;
+    },
+    focus() { el.focused = true; },
+    scrollIntoView() {},
+  };
+  return el;
+}
+
+// Seed elements with id="..." from index.html
+const tagRegex = /<([a-z0-9]+)\b([^>]*)>/gi;
+let m;
+while ((m = tagRegex.exec(html)) !== null) {
+  const tag = m[1].toLowerCase();
+  const attrStr = m[2];
+  const idMatch = attrStr.match(/\bid="([^"]+)"/);
+  if (!idMatch) continue;
+  const id = idMatch[1];
+  const el = makeEl(id, tag);
+  if (/\bhidden\b/.test(attrStr)) el.hidden = true;
+  if (/\bdisabled\b/.test(attrStr)) el.disabled = true;
+  if (/\bchecked\b/.test(attrStr)) el.checked = true;
+  const valMatch = attrStr.match(/\bvalue="([^"]*)"/);
+  if (valMatch) el.value = valMatch[1];
+  const dataSection = attrStr.match(/\bdata-section="([^"]*)"/);
+  if (dataSection) el.dataset.section = dataSection[1];
+  const dataShellMode = attrStr.match(/\bdata-shell-mode="([^"]*)"/);
+  if (dataShellMode) el.dataset.shellMode = dataShellMode[1];
+  elements.set(id, el);
+}
+
+// Verify Gemini/Groq/xAI options exist in index.html
+assert.ok(html.includes('<option value="gemini">Google Gemini</option>'), "Gemini option present");
+assert.ok(html.includes('<option value="groq">Groq</option>'), "Groq option present");
+assert.ok(html.includes("Wake and sleep always run locally on this computer."), "local-only wake/sleep note present");
+
+const storage = new Map();
+const ipcCalls = [];
+const tauriListeners = new Map();
+let failNextVoice = false;
+
+const initialStatus = {
+  state: "sleep",
+  turn_phase: "idle",
+  backend: "cascaded",
+  xai_voice: "eve",
+  capture_running: true,
+  mic_muted: false,
+  soul: { ok: true },
+  soul_dir: "/home/user/.config/softwake/soul",
+  detail: "ready",
+  barge_in: { enabled: true, hold_ms: 200, min_rms: 0.015, vad_threshold: 0.65 },
+  phrases: { wake: ["hey softwake"], sleep: ["softwake sleep"], hibernate: ["softwake hibernate"] },
+  tools: {
+    enabled: true,
+    confirm_timeout_secs: 20,
+    screen_capture_enabled: false,
+    vision_provider: "auto",
+    vision_xai_model: "grok-2-vision-1212",
+    vision_gemini_model: "gemini-4-neon",
+    vision_gemini_configured: true,
+    orca_enabled: true,
+    mcp_servers: [],
+    per_tool_overrides: {},
+    allow_all_standard_tools: false,
+    shell_enabled: false,
+    shell_mode: "ask",
+    reset_yolo_on_sleep: true,
+    shell_timeout_secs: 30,
+  },
+  cascaded_settings: {
+    stt_provider: "local-moonshine",
+    llm_provider: "xai",
+    tts_provider: "local-kokoro",
+    allow_thinking_barge_in: true,
+  },
+  provider_keys: [
+    { provider: "openai", configured: false, source: "none" },
+    { provider: "anthropic", configured: false, source: "none" },
+    { provider: "gemini", configured: true, source: "file" },
+    { provider: "openrouter", configured: false, source: "none" },
+    { provider: "xai", configured: true, source: "oauth" },
+    { provider: "groq", configured: true, source: "file" },
+    { provider: "deepgram", configured: false, source: "none" },
+    { provider: "elevenlabs", configured: false, source: "none" },
+  ],
+};
+
+let currentStatus = JSON.parse(JSON.stringify(initialStatus));
+
+const windowListeners = new Map();
+const winObj = {
+  __TAURI__: {
+    core: {
+      async invoke(cmd, args) {
+        ipcCalls.push({ cmd, args });
+        if (cmd === "app_build_info") return { label: "0.1.0" };
+        if (cmd === "get_hud_mode") return "mini";
+        if (cmd === "xai_auth_status") return { source: "oauth", expires_at_ms: Date.now() + 3600000 };
+        if (cmd === "status") return currentStatus;
+        if (cmd === "setup_status") return { ready: true, soul_dir: currentStatus.soul_dir };
+        if (cmd === "get_provider_key_statuses") return currentStatus.provider_keys;
+        if (cmd === "set_tools_settings") {
+          currentStatus = { ...currentStatus, tools: { ...currentStatus.tools, ...args.tools } };
+          return currentStatus;
+        }
+        if (cmd === "set_cascaded_settings") {
+          if (failNextVoice) {
+            failNextVoice = false;
+            throw new Error("Voice backend rejected");
+          }
+          currentStatus = { ...currentStatus, cascaded_settings: { ...args.settings } };
+          return currentStatus;
+        }
+        if (cmd === "set_backend") {
+          currentStatus = { ...currentStatus, backend: args.backend };
+          return currentStatus;
+        }
+        if (cmd === "set_barge_in") {
+          currentStatus = { ...currentStatus, barge_in: { ...args.bargeIn } };
+          return currentStatus;
+        }
+        if (cmd === "set_phrases") {
+          currentStatus = { ...currentStatus, phrases: { ...args.phrases } };
+          return currentStatus;
+        }
+        return currentStatus;
+      },
+    },
+    event: {
+      async listen(name, cb) {
+        tauriListeners.set(name, cb);
+        return () => {};
+      },
+    },
+  },
+  localStorage: {
+    getItem(k) { return storage.get(k) ?? null; },
+    setItem(k, v) { storage.set(k, String(v)); },
+  },
+  addEventListener(type, fn) {
+    if (!windowListeners.has(type)) windowListeners.set(type, []);
+    windowListeners.get(type).push(fn);
+  },
+};
+
+const context = vm.createContext({
+  window: winObj,
+  document: {
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, makeEl(id));
+      return elements.get(id);
+    },
+    createElement(tag) { return makeEl("", tag); },
+    createTextNode(text) { return { nodeType: 3, textContent: String(text) }; },
+  },
+  requestAnimationFrame(fn) { fn(); },
+  setTimeout(fn) { return 1; },
+  clearTimeout() {},
+  Date, Math, Set, Map, Array, String, Number, Boolean, Object, JSON, Error, console,
+});
+
+const flushMicrotasks = async () => {
+  for (let i = 0; i < 6; i++) {
+    await new Promise((r) => setImmediate(r));
+  }
+};
+
+(async () => {
+  vm.runInContext(js, context);
+  await flushMicrotasks();
+
+  const el = (id) => elements.get(id);
+
+  // 1. Default active section is "status", persisted to localStorage.
+  assert.strictEqual(el("panel-status").hidden, false);
+  assert.strictEqual(el("panel-voice").hidden, true);
+  assert.strictEqual(el("nav-tab-status").getAttribute("aria-selected"), "true");
+  assert.strictEqual(el("nav-tab-status").tabIndex, 0);
+  assert.strictEqual(el("nav-tab-voice").tabIndex, -1);
+  assert.strictEqual(storage.get("softwake.controls.activeSection"), "status");
+
+  // Header state-aware buttons (sleep -> Wake visible, Sleep/Resume hidden)
+  assert.strictEqual(el("btn-wake").hidden, false);
+  assert.strictEqual(el("btn-sleep").hidden, true);
+  assert.strictEqual(el("btn-resume").hidden, true);
+  assert.strictEqual(el("btn-hibernate").hidden, false);
+
+  // 2. Vertical keyboard tab nav (ArrowDown -> voice, End -> accounts, Home -> status) + scrollTop preservation.
+  el("panels-scroll").scrollTop = 120;
+  el("nav-tablist").dispatch("keydown", { key: "ArrowDown" });
+  assert.strictEqual(el("panel-voice").hidden, false);
+  assert.strictEqual(el("panel-status").hidden, true);
+  assert.strictEqual(el("nav-tab-voice").getAttribute("aria-selected"), "true");
+  assert.strictEqual(el("nav-tab-voice").focused, true);
+  assert.strictEqual(el("panels-scroll").scrollTop, 0);
+
+  el("nav-tablist").dispatch("keydown", { key: "End" });
+  assert.strictEqual(el("panel-accounts").hidden, false);
+  assert.strictEqual(el("all-api-keys-list").children.length, 8, "all 8 API key rows rendered directly");
+
+  el("nav-tablist").dispatch("keydown", { key: "Home" });
+  assert.strictEqual(el("panel-status").hidden, false);
+  assert.strictEqual(el("panels-scroll").scrollTop, 120, "per-panel scrollTop restored");
+
+  // 3. Gemini, Groq, and xAI selectors & placeholders in Voice + unsaved edits preserved across switches.
+  el("nav-tab-voice").dispatch("click");
+  el("cascaded-stt-provider").value = "groq";
+  el("cascaded-stt-provider").dispatch("change");
+  assert.strictEqual(el("cascaded-stt-model").placeholder, "whisper-large-v3-turbo");
+
+  el("cascaded-stt-provider").value = "xai";
+  el("cascaded-stt-provider").dispatch("change");
+  assert.strictEqual(el("cascaded-stt-model").placeholder, "grok-voice-transcribe-2.0");
+
+  el("cascaded-stt-provider").value = "gemini";
+  el("cascaded-stt-provider").dispatch("change");
+  assert.strictEqual(el("cascaded-stt-model").placeholder, "gemini-4-neon");
+
+  el("cascaded-tts-provider").value = "xai";
+  el("cascaded-tts-provider").dispatch("change");
+  assert.strictEqual(el("cascaded-tts-voice").placeholder, "eve");
+  assert.strictEqual(el("cascaded-tts-model-field").hidden, true, "xAI TTS hides fake model field");
+
+  el("cascaded-tts-provider").value = "gemini";
+  el("cascaded-tts-provider").dispatch("change");
+  assert.strictEqual(el("cascaded-tts-voice").placeholder, "Kore");
+  assert.strictEqual(el("cascaded-tts-model").placeholder, "gemini-3.8-flash-tts");
+  assert.strictEqual(el("cascaded-tts-model-field").hidden, false);
+
+  // Switch away to Listening and back -> Voice unsaved changes & dirty dot preserved!
+  el("nav-tab-listening").dispatch("click");
+  assert.strictEqual(el("nav-dot-voice").hidden, false);
+  assert.strictEqual(el("nav-dirty-sr-voice").textContent, ", unsaved changes");
+  assert.strictEqual(el("apply-status").textContent, "Unsaved changes in Voice");
+  assert.strictEqual(el("btn-apply-changes").disabled, false);
+  assert.strictEqual(el("btn-discard-changes").disabled, false);
+
+  // Edit Listening phrases too -> Apply bar names both in nav order.
+  el("phrases-wake").value = "hey computer";
+  el("phrases-wake").dispatch("input");
+  assert.strictEqual(el("apply-status").textContent, "Unsaved changes in Voice and Listening");
+
+  // 4. Discard changes reverts ALL dirty fields back to last applied values!
+  el("btn-discard-changes").dispatch("click");
+  assert.strictEqual(el("cascaded-stt-provider").value, "local-moonshine");
+  assert.strictEqual(el("phrases-wake").value, "hey softwake");
+  assert.strictEqual(el("nav-dot-voice").hidden, true);
+  assert.strictEqual(el("nav-dot-listening").hidden, true);
+  assert.strictEqual(el("apply-status").textContent, "All changes applied");
+  assert.strictEqual(el("btn-apply-changes").disabled, true);
+
+  // 5. Partial failure during sequential Apply: Voice fails, Listening succeeds!
+  ipcCalls.length = 0;
+  el("cascaded-stt-provider").value = "groq";
+  el("cascaded-stt-provider").dispatch("change");
+  el("phrases-wake").value = "hey aurora";
+  el("phrases-wake").dispatch("input");
+  failNextVoice = true;
+  el("btn-apply-changes").dispatch("click");
+  await flushMicrotasks();
+
+  // Listening succeeded (dot cleared), Voice stayed dirty with inline error & jump button!
+  assert.strictEqual(el("nav-dot-listening").hidden, true, "Listening succeeded so dot cleared");
+  assert.strictEqual(el("nav-dot-voice").hidden, false, "Voice failed so dot stays");
+  assert.strictEqual(el("backend-error").hidden, false);
+  assert.ok(el("apply-status").textContent.startsWith("Voice didn't apply:"), el("apply-status").textContent);
+  assert.strictEqual(el("btn-apply-jump").hidden, false);
+  assert.strictEqual(el("btn-apply-jump").textContent, "Go to Voice");
+
+  // Clicking [Go to Voice] switches directly to Voice panel!
+  el("nav-tab-status").dispatch("click");
+  el("btn-apply-jump").dispatch("click");
+  assert.strictEqual(el("panel-voice").hidden, false);
+
+  // Clean up dirty state via Discard, then test sequential order (Tools -> Voice -> Barge-in -> Phrases) + YOLO gate!
+  el("btn-discard-changes").dispatch("click");
+  ipcCalls.length = 0;
+
+  // Arm Full YOLO + edit Voice + edit Barge-in + edit Phrases -> Cancel YOLO dialog aborts whole Apply!
+  el("tools-shell-enabled").checked = true;
+  el("tools-shell-enabled").dispatch("change");
+  el("btn-shell-mode-full").dispatch("click");
+  el("cascaded-stt-provider").value = "groq";
+  el("cascaded-stt-provider").dispatch("change");
+  el("barge-in-ms").value = "250";
+  el("barge-in-ms").dispatch("input");
+  el("phrases-wake").value = "hey atlas";
+  el("phrases-wake").dispatch("input");
+
+  el("btn-apply-changes").dispatch("click");
+  assert.strictEqual(el("yolo-confirm-dialog").hidden, false, "YOLO dialog opens first");
+  assert.strictEqual(ipcCalls.length, 0, "no IPC sent before YOLO confirm");
+
+  el("btn-yolo-confirm-cancel").dispatch("click");
+  assert.strictEqual(el("yolo-confirm-dialog").hidden, true);
+  assert.strictEqual(ipcCalls.length, 0, "Cancel sends nothing");
+  assert.strictEqual(el("nav-dot-shell").hidden, false, "everything stays dirty after YOLO cancel");
+  assert.strictEqual(el("nav-dot-voice").hidden, false);
+
+  // Now confirm YOLO -> exact sequential order!
+  el("btn-apply-changes").dispatch("click");
+  el("btn-yolo-confirm-arm").dispatch("click");
+  await flushMicrotasks();
+
+  const callOrder = ipcCalls.map((c) => c.cmd).filter((c) => c !== "get_provider_key_statuses");
+  assert.deepStrictEqual(
+    callOrder,
+    ["set_tools_settings", "set_cascaded_settings", "set_backend", "set_barge_in", "set_phrases"],
+    "exact sequential Apply order: " + JSON.stringify(callOrder),
+  );
+  assert.strictEqual(el("apply-status").textContent, "Applied");
+  assert.strictEqual(el("nav-shell-yolo-badge").hidden, false);
+  assert.strictEqual(el("nav-shell-yolo-badge").textContent, "YOLO");
+
+  // 6. softwake://focus-section "shell" activates Shell, resets scrollTop, focuses heading, highlights card!
+  el("panels-scroll").scrollTop = 90;
+  el("nav-tab-status").dispatch("click");
+  tauriListeners.get("softwake://focus-section")({ payload: "shell" });
+  assert.strictEqual(el("panel-shell").hidden, false);
+  assert.strictEqual(el("panels-scroll").scrollTop, 0);
+  assert.strictEqual(el("heading-shell").focused, true);
+  assert.ok(el("card-shell").classList.contains("section-focus-highlight"));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+
+    #[test]
+    fn controls_ui_leftnav_apply_bar_and_providers_behavior() {
+        let ui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let html_path = ui_dir.join("index.html");
+        let js_path = ui_dir.join("app.js");
+
+        match std::process::Command::new("node")
+            .arg("-e")
+            .arg(CONTROLS_LEFTNAV_HARNESS)
+            .arg(&html_path)
+            .arg(&js_path)
+            .output()
+        {
+            Ok(output) => {
+                assert!(
+                    output.status.success(),
+                    "Controls UI Node behavior test failed:\nstdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => panic!("failed to spawn node for Controls UI test: {err}"),
+        }
+    }
 }
