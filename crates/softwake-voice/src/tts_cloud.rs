@@ -2018,7 +2018,7 @@ mod tests {
             let mut chunks_seen = 0usize;
 
             let mut on_chunk = |pcm: &[f32]| -> Result<(), VoiceError> {
-                assert!(!pcm.is_empty());
+                assert!(!pcm.is_empty(), "TTS chunk must be non-empty");
                 chunks_seen += 1;
                 if chunks_seen == 1 {
                     let trigger = cancel_trigger.clone();
@@ -2609,7 +2609,7 @@ mod tests {
                 let mut chunks_seen = 0usize;
 
                 let mut on_chunk = |pcm: &[f32]| -> Result<(), VoiceError> {
-                    assert!(!pcm.is_empty());
+                    assert!(!pcm.is_empty(), "TTS chunk must be non-empty");
                     chunks_seen += 1;
                     if chunks_seen == 1 {
                         let trigger = cancel_trigger.clone();

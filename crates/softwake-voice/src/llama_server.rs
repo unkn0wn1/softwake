@@ -532,6 +532,21 @@ impl LlmBackend for ManagedLlmBackend {
             .stream_chat_with_tools(messages, tools, cancel, on_delta)
     }
 
+    fn stream_chat_with_tool_choice(
+        &mut self,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        tool_choice: crate::llm::ToolChoice,
+        cancel: &CancelToken,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<LlmStepOutput, VoiceError> {
+        cancel.check()?;
+        let endpoint = self.manager.ensure_started()?;
+        self.client.set_endpoint(endpoint);
+        self.client
+            .stream_chat_with_tool_choice(messages, tools, tool_choice, cancel, on_delta)
+    }
+
     fn shutdown(&mut self) {
         if self.stop_on_shutdown {
             self.manager.shutdown();

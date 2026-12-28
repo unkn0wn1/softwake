@@ -18,7 +18,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use softwake_tools::{
     CaptureScreenTool, ClipboardBackend, ConfirmNotifier, ConfirmOutcome, ConfirmationHub,
@@ -26,8 +26,8 @@ use softwake_tools::{
     OrcaCommandRunner, OsClipboard, OsLauncher, OsOrcaRunner, OsScreenCapturer, OsShellRunner,
     PendingConfirmInfo, ScreenCaptureConfig, ScreenCapturer, ShellRunner, ShellToolConfig,
     ToolError, ToolHandler, ToolOutput, ToolRegistry, ToolSpec, ToolTier, TurnTaint,
-    VisionAnalyzer, register_clipboard_tools, register_launcher_tools, register_orca_tools,
-    register_shell_tool,
+    VisionAnalyzer, format_tool_output_detail, format_tool_start_details, register_clipboard_tools,
+    register_launcher_tools, register_orca_tools, register_shell_tool,
 };
 use softwake_voice::{
     CancelToken, GeminiVisionConfig, LocalVisionConfig, OpenAiVisionClient, ToolDefinition,
@@ -500,12 +500,15 @@ impl ToolsRuntime {
             )
         });
 
+        let (command_preview, args_detail) = format_tool_start_details(name, arguments_json, &[]);
         let _ = self
             .supervisor_tx
             .send(SupervisorMsg::ToolExecutionStarted {
                 call_id: call_id.to_owned(),
                 tool_name: name.to_owned(),
                 tier: tool_tier_to_wire(effective_tier),
+                command_preview,
+                args_detail,
             });
 
         let flash_fired = AtomicBool::new(false);
@@ -531,11 +534,27 @@ impl ToolsRuntime {
             .with_screen_capture_hook(&on_screen_capture)
             .with_turn_taint(active_taint);
 
+        let started = Instant::now();
         let result = registry.execute(call_id, name, arguments_json, &ctx);
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-        let (ok, summary) = match &result {
-            Ok(out) => (out.ok, out.summary.clone()),
-            Err(err) => (false, err.to_string()),
+        let (ok, summary, output_detail, exit_code) = match &result {
+            Ok(out) => (
+                out.ok,
+                out.summary.clone(),
+                format_tool_output_detail(&out.content, &[]),
+                out.exit_code,
+            ),
+            Err(err) => {
+                let err_text = err.to_string();
+                let scrubbed_summary = softwake_tools::scrub_tool_text(&err_text, &[]);
+                (
+                    false,
+                    scrubbed_summary,
+                    format_tool_output_detail(&err_text, &[]),
+                    None,
+                )
+            }
         };
         let _ = self
             .supervisor_tx
@@ -544,6 +563,9 @@ impl ToolsRuntime {
                 tool_name: name.to_owned(),
                 ok,
                 summary,
+                output_detail,
+                exit_code,
+                duration_ms: Some(duration_ms),
             });
 
         result
@@ -978,6 +1000,114 @@ mod tests {
                 assert_eq!(local.expect("local").model, "qwen2.5-vl");
             }
             other => panic!("expected Auto backend, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_shell_emits_scrubbed_preview_args_output_exit_code_and_duration() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use softwake_tools::{ShellCommandOutput, ShellMode, ShellRunner};
+
+        use crate::supervisor::SupervisorMsg;
+
+        struct FakeShellRunner;
+        impl ShellRunner for FakeShellRunner {
+            fn run(
+                &self,
+                _command: &str,
+                _cwd: Option<&std::path::Path>,
+                _timeout: Duration,
+                _is_awake: &dyn Fn() -> bool,
+                _is_cancelled: &dyn Fn() -> bool,
+            ) -> Result<ShellCommandOutput, ToolError> {
+                Ok(ShellCommandOutput {
+                    exit_code: 7,
+                    stdout: "ok token=sk-live-secret-12345678\n".to_owned(),
+                    stderr: "err Authorization: Bearer supersecrettoken\n".to_owned(),
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                })
+            }
+        }
+
+        let (tx, rx) = mpsc::sync_channel(16);
+        let cfg = PersistedToolsConfig {
+            enabled: true,
+            shell_enabled: true,
+            shell_mode: ShellMode::FullYolo,
+            ..PersistedToolsConfig::default()
+        };
+        let backends = ToolsBackends {
+            shell_runner: Arc::new(FakeShellRunner),
+            ..ToolsBackends::default()
+        };
+        let is_awake = Arc::new(AtomicBool::new(true));
+        let rt = ToolsRuntime::new(cfg, is_awake, tx, backends);
+
+        let out = rt
+            .execute_checked_with_taint(
+                "call-sh-1",
+                "run_shell",
+                r#"{"command":"OPENAI_API_KEY=sk-proj-secret-99999999 echo test","cwd":"/tmp"}"#,
+                &CancelToken::new(),
+                None,
+            )
+            .expect("shell execution returns ToolOutput");
+        assert!(!out.ok);
+        assert_eq!(out.exit_code, Some(7));
+
+        let msgs: Vec<_> = rx.try_iter().collect();
+        let started = msgs
+            .iter()
+            .find(|m| matches!(m, SupervisorMsg::ToolExecutionStarted { .. }))
+            .expect("ToolExecutionStarted");
+        match started {
+            SupervisorMsg::ToolExecutionStarted {
+                call_id,
+                tool_name,
+                command_preview,
+                args_detail,
+                ..
+            } => {
+                assert_eq!(call_id, "call-sh-1");
+                assert_eq!(tool_name, "run_shell");
+                let prev = command_preview.as_deref().expect("preview");
+                assert!(!prev.contains("sk-proj-secret-99999999"), "{prev}");
+                assert!(prev.contains("[REDACTED]"), "{prev}");
+                let detail = args_detail.as_deref().expect("args_detail");
+                assert!(!detail.contains("sk-proj-secret-99999999"), "{detail}");
+                assert!(detail.contains("(cwd: /tmp)"), "{detail}");
+            }
+            _ => unreachable!(),
+        }
+
+        let finished = msgs
+            .iter()
+            .find(|m| matches!(m, SupervisorMsg::ToolExecutionFinished { .. }))
+            .expect("ToolExecutionFinished");
+        match finished {
+            SupervisorMsg::ToolExecutionFinished {
+                call_id,
+                tool_name,
+                ok,
+                output_detail,
+                exit_code,
+                duration_ms,
+                ..
+            } => {
+                assert_eq!(call_id, "call-sh-1");
+                assert_eq!(tool_name, "run_shell");
+                assert!(!ok);
+                assert_eq!(*exit_code, Some(7));
+                assert!(duration_ms.is_some());
+                let detail = output_detail.as_deref().expect("output_detail");
+                assert!(!detail.contains("sk-live-secret-12345678"), "{detail}");
+                assert!(!detail.contains("supersecrettoken"), "{detail}");
+                assert!(detail.contains("[REDACTED]"), "{detail}");
+            }
+            _ => unreachable!(),
         }
     }
 }

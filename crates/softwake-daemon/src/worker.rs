@@ -449,6 +449,18 @@ impl LlmBackend for BoxLlm {
             .stream_chat_with_tools(messages, tools, cancel, on_delta)
     }
 
+    fn stream_chat_with_tool_choice(
+        &mut self,
+        messages: &[softwake_voice::ChatMessage],
+        tools: &[softwake_voice::ToolDefinition],
+        tool_choice: softwake_voice::ToolChoice,
+        cancel: &CancelToken,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<softwake_voice::LlmStepOutput, VoiceError> {
+        self.0
+            .stream_chat_with_tool_choice(messages, tools, tool_choice, cancel, on_delta)
+    }
+
     fn shutdown(&mut self) {
         self.0.shutdown();
     }

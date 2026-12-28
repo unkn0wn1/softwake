@@ -51,10 +51,12 @@ pub use orca::{
     OsOrcaRunner, register_orca_tools,
 };
 pub use policy::{
-    DEFAULT_CONFIRM_TIMEOUT, ORCA_SEND_MESSAGE_TOOL_NAME, SHELL_TOOL_NAME, ShellMode, ToolError,
+    DEFAULT_CONFIRM_TIMEOUT, ORCA_SEND_MESSAGE_TOOL_NAME, SHELL_TOOL_NAME, ShellMode,
+    TOOL_ARGS_DETAIL_MAX_BYTES, TOOL_OUTPUT_DETAIL_MAX_BYTES, TOOL_PREVIEW_MAX_BYTES, ToolError,
     ToolOutput, ToolPolicy, ToolPolicyOverride, ToolSpec, ToolTier, TurnTaint,
-    allow_always_allowed, compose_instructions, is_shell_tool, is_taint_downgraded_tool,
-    is_taint_source, sanitize_preview, truncate_utf8,
+    allow_always_allowed, collapse_preview_utf8, compose_instructions, format_tool_output_detail,
+    format_tool_start_details, is_shell_tool, is_taint_downgraded_tool, is_taint_source,
+    sanitize_preview, scrub_tool_text, truncate_utf8,
 };
 pub use registry::{ExecutionContext, ToolHandler, ToolRegistry};
 pub use screen::{

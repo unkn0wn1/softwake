@@ -75,6 +75,17 @@ impl From<&softwake_tools::ToolSpec> for ToolDefinition {
     }
 }
 
+/// Controls whether the LLM may invoke tools on a given step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolChoice {
+    /// Allow the model to decide whether to call any provided tool.
+    #[default]
+    Auto,
+    /// Keep tool definitions in scope for valid tool-history replay while
+    /// forbidding any further tool calls on this step.
+    None,
+}
+
 /// Output of a single LLM chat completion step (content + optional tool calls).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LlmStepOutput {
@@ -258,6 +269,32 @@ pub trait LlmBackend {
         })
     }
 
+    /// Stream a chat completion with explicit [`ToolChoice`] control.
+    ///
+    /// Cloud providers that require `tools` to remain present when `messages`
+    /// contains prior tool calls/results override this to send provider-native
+    /// `tool_choice: "none"` / `functionCallingConfig.mode = "NONE"`.
+    /// The default implementation omits `tools` when [`ToolChoice::None`] is requested.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VoiceError::Cancelled`] when cancelled mid-generation, or
+    /// [`VoiceError::Llm`] on transport/server failure.
+    fn stream_chat_with_tool_choice(
+        &mut self,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        tool_choice: ToolChoice,
+        cancel: &CancelToken,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<LlmStepOutput, VoiceError> {
+        let effective_tools = match tool_choice {
+            ToolChoice::Auto => tools,
+            ToolChoice::None => &[],
+        };
+        self.stream_chat_with_tools(messages, effective_tools, cancel, on_delta)
+    }
+
     /// Synchronous teardown hook (e.g. stopping a managed `llama-server` on `Sleep`).
     fn shutdown(&mut self) {}
 }
@@ -275,7 +312,7 @@ pub struct OpenAiCompatLlmConfig {
     /// Set to `None` to omit `"temperature"` from the request JSON (required by
     /// reasoning models such as `OpenAI` `o1`/`o3`/`o4-mini`).
     pub temperature: Option<f32>,
-    /// Optional response token cap (default: `Some(512)`).
+    /// Optional response token cap (default: `Some(1024)`).
     pub max_tokens: Option<u32>,
     /// Send `max_completion_tokens` instead of `max_tokens` (default: `false`).
     ///
@@ -328,7 +365,7 @@ impl Default for OpenAiCompatLlmConfig {
             endpoint: "http://127.0.0.1:8080/v1/chat/completions".to_owned(),
             model: "local-model".to_owned(),
             temperature: Some(0.7),
-            max_tokens: Some(512),
+            max_tokens: Some(1024),
             use_max_completion_tokens: false,
             api_key: None,
             bearer_resolver: None,
@@ -681,9 +718,20 @@ impl LlmBackend for OpenAiCompatLlmClient {
         cancel: &CancelToken,
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<LlmStepOutput, VoiceError> {
+        self.stream_chat_with_tool_choice(messages, tools, ToolChoice::Auto, cancel, on_delta)
+    }
+
+    fn stream_chat_with_tool_choice(
+        &mut self,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        tool_choice: ToolChoice,
+        cancel: &CancelToken,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<LlmStepOutput, VoiceError> {
         cancel.check()?;
 
-        let (wire_tools, tool_choice) = if tools.is_empty() {
+        let (wire_tools, wire_tool_choice) = if tools.is_empty() {
             (None, None)
         } else {
             let specs = tools
@@ -697,7 +745,11 @@ impl LlmBackend for OpenAiCompatLlmClient {
                     },
                 })
                 .collect();
-            (Some(specs), Some("auto"))
+            let choice = match tool_choice {
+                ToolChoice::Auto => "auto",
+                ToolChoice::None => "none",
+            };
+            (Some(specs), Some(choice))
         };
 
         let (max_tokens, max_completion_tokens) = if self.config.use_max_completion_tokens {
@@ -714,7 +766,7 @@ impl LlmBackend for OpenAiCompatLlmClient {
             max_tokens,
             max_completion_tokens,
             tools: wire_tools,
-            tool_choice,
+            tool_choice: wire_tool_choice,
         };
         let body = serde_json::to_string(&payload)?;
 
@@ -1538,6 +1590,78 @@ mod tests {
         assert!(msg.contains("401"), "{msg}");
         assert!(!msg.contains("sk-secret-401-leak"), "{msg}");
         assert!(msg.contains("<redacted>"), "{msg}");
+    }
+
+    #[test]
+    fn openai_compat_tool_choice_none_sends_tools_with_none_and_defaults_1024_tokens() {
+        let cfg_default = super::OpenAiCompatLlmConfig::default();
+        assert_eq!(cfg_default.max_tokens, Some(1024));
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let handle = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let req = read_http_request(&mut stream);
+                captured_srv.lock().expect("lock").push(req);
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Summary.\"}}]}\n\ndata: [DONE]\n\n";
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(http.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let mut client = super::OpenAiCompatLlmClient::new(
+            super::OpenAiCompatLlmConfig::for_endpoint(format!("http://{addr}")),
+        );
+        let tools = vec![ToolDefinition {
+            name: "orca_status".to_owned(),
+            description: "Inspect status".to_owned(),
+            parameters: serde_json::json!({"type": "object", "properties": {}}),
+        }];
+        let cancel = CancelToken::new();
+
+        let out1 = client
+            .stream_chat_with_tool_choice(
+                &[ChatMessage::user("hi")],
+                &tools,
+                super::ToolChoice::None,
+                &cancel,
+                &mut |_| {},
+            )
+            .expect("none with tools");
+        assert_eq!(out1.content, "Summary.");
+
+        let out2 = client
+            .stream_chat_with_tool_choice(
+                &[ChatMessage::user("hi")],
+                &[],
+                super::ToolChoice::None,
+                &cancel,
+                &mut |_| {},
+            )
+            .expect("none with empty tools");
+        assert_eq!(out2.content, "Summary.");
+        handle.join().expect("server");
+
+        let reqs = captured.lock().expect("lock");
+        let (_, body1) = reqs[0].split_once("\r\n\r\n").expect("body1");
+        let json1: serde_json::Value = serde_json::from_str(body1).expect("json1");
+        assert_eq!(json1["max_tokens"], 1024);
+        assert_eq!(json1["tools"][0]["function"]["name"], "orca_status");
+        assert_eq!(json1["tool_choice"], "none");
+
+        let (_, body2) = reqs[1].split_once("\r\n\r\n").expect("body2");
+        let json2: serde_json::Value = serde_json::from_str(body2).expect("json2");
+        assert!(json2.get("tools").is_none());
+        assert!(json2.get("tool_choice").is_none());
     }
 
     #[cfg(not(feature = "https"))]

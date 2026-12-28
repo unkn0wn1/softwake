@@ -28,6 +28,7 @@ const miniHideBtn = document.getElementById("mini-hide");
 
 // Full HUD elements
 const fullHud = document.getElementById("full-hud");
+const hudHeader = document.getElementById("hud-header");
 const hudOrb = document.getElementById("hud-orb");
 const hudState = document.getElementById("hud-state");
 const hudPhase = document.getElementById("hud-phase");
@@ -40,6 +41,9 @@ const hudSetupBanner = document.getElementById("hud-setup-banner");
 const hudSetupTitle = document.getElementById("hud-setup-title");
 const hudSetupDetail = document.getElementById("hud-setup-detail");
 const hudFeed = document.getElementById("hud-feed");
+const hudNewActivity = document.getElementById("hud-new-activity");
+const hudToolLive = document.getElementById("hud-tool-live");
+const hudResizeGrip = document.getElementById("hud-resize-grip");
 const hudConfirmCard = document.getElementById("hud-confirm-card");
 const hudConfirmTool = document.getElementById("hud-confirm-tool");
 const hudConfirmTitle = document.getElementById("hud-confirm-title");
@@ -61,6 +65,7 @@ const btnHibernate = document.getElementById("hud-btn-hibernate");
 const btnResume = document.getElementById("hud-btn-resume");
 const btnMute = document.getElementById("hud-btn-mute");
 const btnMinimize = document.getElementById("hud-minimize");
+const btnMaximize = document.getElementById("hud-maximize");
 const btnHide = document.getElementById("hud-hide");
 const btnControls = document.getElementById("hud-controls");
 
@@ -136,6 +141,109 @@ let micMuted = false;
 let connected = true;
 let lastSetup = null;
 let activeAssistantBubble = null;
+let feedPinned = true;
+let isMaximized = false;
+let toolPillSeq = 0;
+const toolPillsByCallId = new Map();
+
+function getCurrentTauriWindow() {
+  try {
+    return window.__TAURI__?.window?.getCurrentWindow?.() || null;
+  } catch {
+    return null;
+  }
+}
+
+function createSvgElement(tag) {
+  return typeof document.createElementNS === "function"
+    ? document.createElementNS("http://www.w3.org/2000/svg", tag)
+    : document.createElement(tag);
+}
+
+function buildMaximizeIconSvg(maximized) {
+  const svg = createSvgElement("svg");
+  svg.setAttribute("viewBox", "0 0 14 14");
+  svg.setAttribute("width", "14");
+  svg.setAttribute("height", "14");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.4");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+
+  if (maximized) {
+    const rect = createSvgElement("rect");
+    rect.setAttribute("x", "2.5");
+    rect.setAttribute("y", "4.5");
+    rect.setAttribute("width", "7");
+    rect.setAttribute("height", "7");
+    rect.setAttribute("rx", "1.2");
+    svg.appendChild(rect);
+
+    const path = createSvgElement("path");
+    path.setAttribute(
+      "d",
+      "M5 4.5V3.2c0-.4.3-.7.7-.7h4.6c.4 0 .7.3.7.7v4.6c0 .4-.3.7-.7.7H9.5",
+    );
+    svg.appendChild(path);
+  } else {
+    const rect = createSvgElement("rect");
+    rect.setAttribute("x", "2.5");
+    rect.setAttribute("y", "2.5");
+    rect.setAttribute("width", "9");
+    rect.setAttribute("height", "9");
+    rect.setAttribute("rx", "1.5");
+    svg.appendChild(rect);
+  }
+  return svg;
+}
+
+function applyMaximizedUi(maximized) {
+  isMaximized = Boolean(maximized);
+  if (fullHud) {
+    fullHud.classList.toggle("is-maximized", isMaximized);
+  }
+  if (btnMaximize) {
+    const label = isMaximized ? "Restore size" : "Maximize";
+    btnMaximize.title = label;
+    btnMaximize.setAttribute("aria-label", label);
+    btnMaximize.setAttribute("aria-pressed", isMaximized ? "true" : "false");
+    while (btnMaximize.children.length > 0) {
+      btnMaximize.removeChild(btnMaximize.children[0]);
+    }
+    btnMaximize.appendChild(buildMaximizeIconSvg(isMaximized));
+  }
+}
+
+async function syncMaximizedState() {
+  if (currentMode !== "full") {
+    applyMaximizedUi(false);
+    return;
+  }
+  const win = getCurrentTauriWindow();
+  if (!win || typeof win.isMaximized !== "function") {
+    return;
+  }
+  try {
+    const maximized = await win.isMaximized();
+    applyMaximizedUi(Boolean(maximized));
+  } catch {
+    // Ignore transient window query errors.
+  }
+}
+
+async function toggleMaximizeHud() {
+  if (currentMode !== "full") return;
+  const win = getCurrentTauriWindow();
+  if (!win || typeof win.toggleMaximize !== "function") return;
+  try {
+    await win.toggleMaximize();
+    await syncMaximizedState();
+  } catch {
+    // Ignore window toggle errors.
+  }
+}
 
 // Live speech-to-input tracking for Mini-Bar
 let userDirty = false;
@@ -168,8 +276,13 @@ function setMode(mode) {
   const normalized = mode === "full" ? "full" : "mini";
   currentMode = normalized;
   document.body.dataset.mode = normalized;
-  if (normalized === "mini" && activeConfirm) {
-    syncMiniConfirmExpansion(true, activeConfirm.tall);
+  if (normalized === "mini") {
+    applyMaximizedUi(false);
+    if (activeConfirm) {
+      syncMiniConfirmExpansion(true, activeConfirm.tall);
+    }
+  } else {
+    syncMaximizedState();
   }
   if (activeConfirm && activeConfirm.isShell) {
     requestAnimationFrame(() => {
@@ -865,16 +978,388 @@ function applyAudioLevel(rms, speechActive) {
   hudOrb.style.transform = `scale(${scale.toFixed(3)})`;
 }
 
+function isFeedNearBottom() {
+  return hudFeed.scrollHeight - hudFeed.scrollTop - hudFeed.clientHeight < 48;
+}
+
+function updateFeedPinnedFromScroll() {
+  feedPinned = isFeedNearBottom();
+  if (feedPinned && hudNewActivity) {
+    hudNewActivity.hidden = true;
+  }
+}
+
+function scrollFeedIfPinned() {
+  if (feedPinned) {
+    hudFeed.scrollTop = hudFeed.scrollHeight;
+    if (hudNewActivity) {
+      hudNewActivity.hidden = true;
+    }
+  } else if (hudNewActivity) {
+    hudNewActivity.hidden = false;
+  }
+}
+
+function cleanupToolPillRecord(rec) {
+  if (!rec) return;
+  if (rec.timerId !== null) {
+    clearInterval(rec.timerId);
+    rec.timerId = null;
+  }
+  if (rec.cmdCopyTimer !== null) {
+    clearTimeout(rec.cmdCopyTimer);
+    rec.cmdCopyTimer = null;
+  }
+  if (rec.outCopyTimer !== null) {
+    clearTimeout(rec.outCopyTimer);
+    rec.outCopyTimer = null;
+  }
+}
+
+function pruneFeedIfNeeded() {
+  while (hudFeed.children.length > MAX_FEED_ITEMS) {
+    const oldest = hudFeed.children[0];
+    if (!oldest) break;
+    const oldCallId = oldest.dataset?.callId;
+    if (oldCallId && toolPillsByCallId.has(oldCallId)) {
+      const rec = toolPillsByCallId.get(oldCallId);
+      if (rec && rec.el === oldest) {
+        cleanupToolPillRecord(rec);
+        toolPillsByCallId.delete(oldCallId);
+      }
+    }
+    hudFeed.removeChild(oldest);
+  }
+}
+
 function appendBubble(role, text) {
   const el = document.createElement("div");
   el.className = `bubble bubble-${role}`;
   el.textContent = text;
   hudFeed.appendChild(el);
-  while (hudFeed.children.length > MAX_FEED_ITEMS) {
-    hudFeed.removeChild(hudFeed.firstChild);
-  }
-  hudFeed.scrollTop = hudFeed.scrollHeight;
+  pruneFeedIfNeeded();
+  scrollFeedIfPinned();
   return el;
+}
+
+function formatToolDuration(durationMs) {
+  if (
+    typeof durationMs !== "number" ||
+    !Number.isFinite(durationMs) ||
+    durationMs < 0
+  ) {
+    return "";
+  }
+  if (durationMs < 1000) {
+    return `${Math.round(durationMs)}ms`;
+  }
+  return `${(durationMs / 1000).toFixed(1)}s`;
+}
+
+function formatFinishedMeta(toolName, ok, exitCode, durationMs) {
+  const dur = formatToolDuration(durationMs);
+  if (toolName === "run_shell" && typeof exitCode === "number") {
+    return dur ? `exit ${exitCode} · ${dur}` : `exit ${exitCode}`;
+  }
+  if (ok) {
+    return dur || "done";
+  }
+  return dur ? `failed · ${dur}` : "failed";
+}
+
+function buildToolPillAriaLabel(rec, expanded) {
+  const toggleText = expanded ? "Hide details" : "Show details";
+  if (rec.state === "running") {
+    return `${rec.toolName}, running. ${toggleText}`;
+  }
+  const statusWord = rec.state === "ok" ? "finished" : "failed";
+  const exitSuffix =
+    typeof rec.exitCode === "number" ? `, exit ${rec.exitCode}` : "";
+  return `${rec.toolName}, ${statusWord}${exitSuffix}. ${toggleText}`;
+}
+
+function updateToolPillAccessibility(rec) {
+  const expanded = !rec.drawer.hidden;
+  rec.head.setAttribute("aria-expanded", expanded ? "true" : "false");
+  rec.head.setAttribute("aria-label", buildToolPillAriaLabel(rec, expanded));
+}
+
+function wireCopyButton(btn, preEl, rec, timerField) {
+  btn.addEventListener("click", () => {
+    const text = preEl.textContent || "";
+    const clipboard =
+      typeof navigator !== "undefined" ? navigator.clipboard : null;
+    if (clipboard && typeof clipboard.writeText === "function") {
+      Promise.resolve(clipboard.writeText(text)).catch(() => {});
+    }
+    btn.textContent = "Copied";
+    if (rec[timerField] !== null) {
+      clearTimeout(rec[timerField]);
+    }
+    rec[timerField] = setTimeout(() => {
+      btn.textContent = "Copy";
+      rec[timerField] = null;
+    }, 1500);
+  });
+}
+
+function createToolPillRecord(callId, toolName, state) {
+  toolPillSeq += 1;
+  const safeId = String(callId || `call_${toolPillSeq}`).replace(
+    /[^A-Za-z0-9_-]/g,
+    "_",
+  );
+  const drawerId = `tp-${safeId}-${toolPillSeq}`;
+
+  const pill = document.createElement("div");
+  pill.className = "tool-pill";
+  pill.dataset.state = state;
+  pill.dataset.callId = callId;
+  pill.setAttribute("data-state", state);
+  pill.setAttribute("data-call-id", callId);
+
+  const head = document.createElement("button");
+  head.type = "button";
+  head.className = "tool-pill-head";
+  head.setAttribute("aria-expanded", "false");
+  head.setAttribute("aria-controls", drawerId);
+
+  const glyph = document.createElement("span");
+  glyph.className = "tp-glyph";
+  glyph.setAttribute("aria-hidden", "true");
+
+  const nameEl = document.createElement("span");
+  nameEl.className = "tp-name";
+  nameEl.textContent = toolName;
+
+  const previewEl = document.createElement("span");
+  previewEl.className = "tp-preview";
+  previewEl.hidden = true;
+
+  const metaEl = document.createElement("span");
+  metaEl.className = "tp-meta";
+
+  const chev = createSvgElement("svg");
+  chev.className = "tp-chev";
+  chev.setAttribute("class", "tp-chev");
+  chev.setAttribute("width", "10");
+  chev.setAttribute("height", "10");
+  chev.setAttribute("viewBox", "0 0 10 10");
+  chev.setAttribute("aria-hidden", "true");
+  const chevPath = createSvgElement("path");
+  chevPath.setAttribute("d", "M3 2l4 3-4 3");
+  chevPath.setAttribute("fill", "none");
+  chevPath.setAttribute("stroke", "currentColor");
+  chevPath.setAttribute("stroke-width", "1.5");
+  chev.appendChild(chevPath);
+
+  head.appendChild(glyph);
+  head.appendChild(nameEl);
+  head.appendChild(previewEl);
+  head.appendChild(metaEl);
+  head.appendChild(chev);
+
+  const drawer = document.createElement("div");
+  drawer.className = "tp-drawer";
+  drawer.id = drawerId;
+  drawer.hidden = true;
+
+  const cmdLabel = document.createElement("div");
+  cmdLabel.className = "tp-label";
+  cmdLabel.textContent = toolName === "run_shell" ? "Command" : "Arguments";
+
+  const cmdWrap = document.createElement("div");
+  cmdWrap.className = "tp-block-wrap";
+  const cmdPre = document.createElement("pre");
+  cmdPre.className = "tp-block tp-cmd is-empty";
+  cmdPre.textContent =
+    toolName === "run_shell" ? "(no command)" : "(no arguments)";
+  const cmdCopy = document.createElement("button");
+  cmdCopy.type = "button";
+  cmdCopy.className = "tp-copy";
+  cmdCopy.textContent = "Copy";
+  cmdWrap.appendChild(cmdPre);
+  cmdWrap.appendChild(cmdCopy);
+
+  const outLabel = document.createElement("div");
+  outLabel.className = "tp-label";
+  outLabel.textContent = "Output";
+
+  const outWrap = document.createElement("div");
+  outWrap.className = "tp-block-wrap";
+  const outPre = document.createElement("pre");
+  outPre.className = "tp-block tp-out is-empty";
+  outPre.textContent = state === "running" ? "(running…)" : "(no output)";
+  const outCopy = document.createElement("button");
+  outCopy.type = "button";
+  outCopy.className = "tp-copy";
+  outCopy.textContent = "Copy";
+  outWrap.appendChild(outPre);
+  outWrap.appendChild(outCopy);
+
+  drawer.appendChild(cmdLabel);
+  drawer.appendChild(cmdWrap);
+  drawer.appendChild(outLabel);
+  drawer.appendChild(outWrap);
+
+  pill.appendChild(head);
+  pill.appendChild(drawer);
+
+  const rec = {
+    callId,
+    toolName,
+    state,
+    exitCode: null,
+    startedAt: Date.now(),
+    timerId: null,
+    cmdCopyTimer: null,
+    outCopyTimer: null,
+    el: pill,
+    head,
+    glyph,
+    nameEl,
+    previewEl,
+    metaEl,
+    drawer,
+    cmdLabel,
+    cmdPre,
+    outPre,
+    cmdCopy,
+    outCopy,
+  };
+
+  wireCopyButton(cmdCopy, cmdPre, rec, "cmdCopyTimer");
+  wireCopyButton(outCopy, outPre, rec, "outCopyTimer");
+
+  head.addEventListener("click", () => {
+    const expanding = drawer.hidden;
+    drawer.hidden = !expanding;
+    updateToolPillAccessibility(rec);
+    if (expanding && typeof pill.scrollIntoView === "function") {
+      pill.scrollIntoView({ block: "nearest" });
+    }
+  });
+
+  hudFeed.appendChild(pill);
+  if (callId) {
+    toolPillsByCallId.set(callId, rec);
+  }
+  pruneFeedIfNeeded();
+  scrollFeedIfPinned();
+  return rec;
+}
+
+function setToolPillCommandContent(rec, commandPreview, argsDetail) {
+  const previewText =
+    typeof commandPreview === "string" ? commandPreview.trim() : "";
+  if (previewText) {
+    rec.previewEl.textContent = previewText;
+    rec.previewEl.hidden = false;
+  } else {
+    rec.previewEl.textContent = "";
+    rec.previewEl.hidden = true;
+  }
+
+  const detailText =
+    typeof argsDetail === "string" && argsDetail.trim().length > 0
+      ? argsDetail
+      : previewText;
+  if (detailText) {
+    rec.cmdPre.textContent = detailText;
+    rec.cmdPre.classList.remove("is-empty");
+  } else {
+    rec.cmdPre.textContent =
+      rec.toolName === "run_shell" ? "(no command)" : "(no arguments)";
+    rec.cmdPre.classList.add("is-empty");
+  }
+}
+
+function handleToolStartedPill(ev) {
+  const callId = ev.call_id || `anon_${Date.now()}_${toolPillSeq + 1}`;
+  const name = ev.tool_name || "tool";
+  let rec = toolPillsByCallId.get(callId);
+  if (!rec) {
+    rec = createToolPillRecord(callId, name, "running");
+  } else {
+    rec.toolName = name;
+    rec.nameEl.textContent = name;
+    rec.cmdLabel.textContent = name === "run_shell" ? "Command" : "Arguments";
+  }
+
+  rec.state = "running";
+  rec.exitCode = null;
+  rec.startedAt = Date.now();
+  rec.el.dataset.state = "running";
+  rec.el.setAttribute("data-state", "running");
+  rec.glyph.textContent = "";
+  rec.metaEl.textContent = "running";
+  setToolPillCommandContent(rec, ev.command_preview, ev.args_detail);
+  rec.outPre.textContent = "(running…)";
+  rec.outPre.classList.add("is-empty");
+  updateToolPillAccessibility(rec);
+
+  if (rec.timerId !== null) {
+    clearInterval(rec.timerId);
+  }
+  rec.timerId = setInterval(() => {
+    if (rec.state !== "running") {
+      clearInterval(rec.timerId);
+      rec.timerId = null;
+      return;
+    }
+    const elapsedSec = Math.floor((Date.now() - rec.startedAt) / 1000);
+    if (elapsedSec >= 3) {
+      rec.metaEl.textContent = `running ${elapsedSec}s`;
+    }
+  }, 1000);
+}
+
+function handleToolFinishedPill(ev) {
+  const callId = ev.call_id || `anon_${Date.now()}_${toolPillSeq + 1}`;
+  const name = ev.tool_name || "tool";
+  const finalState = ev.ok ? "ok" : "error";
+  let rec = toolPillsByCallId.get(callId);
+  if (!rec) {
+    rec = createToolPillRecord(callId, name, finalState);
+  } else {
+    rec.toolName = name;
+    rec.nameEl.textContent = name;
+    rec.cmdLabel.textContent = name === "run_shell" ? "Command" : "Arguments";
+  }
+
+  if (rec.timerId !== null) {
+    clearInterval(rec.timerId);
+    rec.timerId = null;
+  }
+
+  rec.state = finalState;
+  rec.exitCode = typeof ev.exit_code === "number" ? ev.exit_code : null;
+  rec.el.dataset.state = finalState;
+  rec.el.setAttribute("data-state", finalState);
+  rec.glyph.textContent = ev.ok ? "✓" : "✕";
+
+  const metaText = formatFinishedMeta(
+    name,
+    Boolean(ev.ok),
+    rec.exitCode,
+    ev.duration_ms,
+  );
+  rec.metaEl.textContent = metaText;
+
+  if (typeof ev.output_detail === "string" && ev.output_detail.trim().length > 0) {
+    rec.outPre.textContent = ev.output_detail;
+    rec.outPre.classList.remove("is-empty");
+  } else {
+    rec.outPre.textContent = "(no output)";
+    rec.outPre.classList.add("is-empty");
+  }
+
+  updateToolPillAccessibility(rec);
+  scrollFeedIfPinned();
+
+  if (hudToolLive) {
+    hudToolLive.textContent = `${name} ${ev.ok ? "finished" : "failed"}${metaText ? `, ${metaText}` : ""}`;
+  }
 }
 
 function handleDaemonEvent(ev) {
@@ -943,7 +1428,7 @@ function handleDaemonEvent(ev) {
         activeAssistantBubble = appendBubble("assistant", "");
       }
       activeAssistantBubble.textContent += ev.text || "";
-      hudFeed.scrollTop = hudFeed.scrollHeight;
+      scrollFeedIfPinned();
       if (currentPhase !== "speaking") {
         miniPhaseDot.title = "Receiving reply…";
       }
@@ -980,18 +1465,17 @@ function handleDaemonEvent(ev) {
     }
 
     case "tool_execution_started": {
-      const tierLabel = ev.tier === "read_only" ? "Tier 1" : "Tier 2";
       const name = ev.tool_name || "tool";
+      activeAssistantBubble = null;
       hudDetail.textContent = `Running ${name}…`;
-      appendBubble("tool", `Running ${name} (${tierLabel})…`);
+      handleToolStartedPill(ev);
       break;
     }
 
     case "tool_execution_finished": {
       const name = ev.tool_name || "tool";
-      const summary = ev.summary || (ev.ok ? "completed" : "failed");
       hudDetail.textContent = ev.ok ? `${name} done` : `${name} failed`;
-      appendBubble(ev.ok ? "tool" : "error", `${ev.ok ? "✓" : "✕"} ${name}: ${summary}`);
+      handleToolFinishedPill(ev);
       break;
     }
 
@@ -1132,7 +1616,54 @@ window.addEventListener("resize", () => {
   if (activeConfirm && activeConfirm.isShell) {
     requestAnimationFrame(evaluateShellScrollGate);
   }
+  if (currentMode === "full") {
+    syncMaximizedState();
+  }
 });
+
+if (hudFeed) {
+  hudFeed.addEventListener("scroll", updateFeedPinnedFromScroll);
+}
+
+if (hudNewActivity) {
+  hudNewActivity.addEventListener("click", () => {
+    feedPinned = true;
+    hudFeed.scrollTop = hudFeed.scrollHeight;
+    hudNewActivity.hidden = true;
+  });
+}
+
+if (btnMaximize) {
+  btnMaximize.addEventListener("click", () => {
+    toggleMaximizeHud();
+  });
+}
+
+if (hudHeader) {
+  hudHeader.addEventListener("dblclick", (e) => {
+    const target = e?.target;
+    if (
+      target &&
+      typeof target.closest === "function" &&
+      target.closest("button, input, a")
+    ) {
+      return;
+    }
+    toggleMaximizeHud();
+  });
+}
+
+if (hudResizeGrip) {
+  hudResizeGrip.addEventListener("mousedown", (e) => {
+    if (e && typeof e.preventDefault === "function") {
+      e.preventDefault();
+    }
+    const win = getCurrentTauriWindow();
+    if (win && typeof win.startResizeDragging === "function") {
+      Promise.resolve(win.startResizeDragging("SouthEast")).catch(() => {});
+    }
+  });
+}
 
 function openShellControls() {
   if (invoke) {
@@ -1152,6 +1683,10 @@ hudYoloBadge.addEventListener("animationend", () => {
 window.addEventListener("beforeunload", () => {
   stopConfirmTimer();
   clearScreenCaptureFlashNow();
+  for (const rec of toolPillsByCallId.values()) {
+    cleanupToolPillRecord(rec);
+  }
+  toolPillsByCallId.clear();
 });
 
 // Full HUD interactions

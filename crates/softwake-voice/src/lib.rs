@@ -53,17 +53,17 @@ pub use llama_server::{
 pub use llm::{
     BearerResolver, ChatMessage, ChatRole, LlmBackend, LlmStepOutput, LocalLlmClient,
     LocalLlmConfig, MockLlm, MockLlmStep, OpenAiCompatLlmClient, OpenAiCompatLlmConfig,
-    OpenAiToolCall, OpenAiToolCallFunction, ToolCall, ToolDefinition,
+    OpenAiToolCall, OpenAiToolCallFunction, ToolCall, ToolChoice, ToolDefinition,
     normalize_chat_completions_url,
 };
 pub use llm_anthropic::{
     ANTHROPIC_API_BASE, ANTHROPIC_API_VERSION, AnthropicLlmClient, AnthropicLlmConfig,
     DEFAULT_ANTHROPIC_MAX_TOKENS, DEFAULT_ANTHROPIC_MODEL, build_anthropic_request_json,
-    normalize_anthropic_messages_url,
+    build_anthropic_request_json_with_tool_choice, normalize_anthropic_messages_url,
 };
 pub use llm_gemini::{
     DEFAULT_GEMINI_LLM_MODEL, DEFAULT_GEMINI_MAX_OUTPUT_TOKENS, GeminiLlmClient, GeminiLlmConfig,
-    build_gemini_request_json, build_gemini_stream_url,
+    build_gemini_request_json, build_gemini_request_json_with_tool_choice, build_gemini_stream_url,
 };
 pub use models::{
     KOKORO_EN_V0_19, KOKORO_MULTI_LANG_V1_0, MOONSHINE_BASE_EN, MOONSHINE_TINY_EN, ModelFile,
@@ -94,15 +94,15 @@ pub use smart_turn::{
 pub use stt::SherpaStt;
 pub use stt::{MockStt, SherpaSttConfig, SttEngine, SttModelKind};
 pub use stt_cloud::{
-    DEEPGRAM_API_BASE, DEFAULT_DEEPGRAM_STT_MODEL, DEFAULT_GEMINI_STT_MODEL,
-    DEFAULT_GROQ_STT_MODEL, DEFAULT_OPENAI_STT_MODEL, DEFAULT_XAI_STT_MODEL, DeepgramStt,
-    DeepgramSttConfig, GROQ_STT_API_BASE, GeminiStt, GeminiSttConfig, MAX_STT_RESPONSE_BYTES,
-    OPENAI_STT_API_BASE, OpenAiCompatStt, OpenAiCompatSttConfig, XaiStt, XaiSttConfig,
-    build_deepgram_listen_url, build_gemini_stt_request_json, build_gemini_stt_url,
-    build_multipart_transcription_body, build_xai_multipart_stt_body,
-    normalize_audio_transcriptions_url, normalize_xai_stt_url, parse_deepgram_stt_response,
-    parse_gemini_stt_response, parse_openai_stt_response, percent_encode_query_value,
-    validate_deepgram_param, validate_openai_stt_field,
+    DEEPGRAM_API_BASE, DEFAULT_DEEPGRAM_STT_MODEL, DEFAULT_GEMINI_STT_MAX_OUTPUT_TOKENS,
+    DEFAULT_GEMINI_STT_MODEL, DEFAULT_GROQ_STT_MODEL, DEFAULT_OPENAI_STT_MODEL,
+    DEFAULT_XAI_STT_MODEL, DeepgramStt, DeepgramSttConfig, GROQ_STT_API_BASE, GeminiStt,
+    GeminiSttConfig, MAX_STT_RESPONSE_BYTES, OPENAI_STT_API_BASE, OpenAiCompatStt,
+    OpenAiCompatSttConfig, XaiStt, XaiSttConfig, build_deepgram_listen_url,
+    build_gemini_stt_request_json, build_gemini_stt_url, build_multipart_transcription_body,
+    build_xai_multipart_stt_body, normalize_audio_transcriptions_url, normalize_xai_stt_url,
+    parse_deepgram_stt_response, parse_gemini_stt_response, parse_openai_stt_response,
+    percent_encode_query_value, validate_deepgram_param, validate_openai_stt_field,
 };
 pub use traits::{
     AudioSink, CancelToken, ConversationEngine, MockAudioSink, ToolTurnDispatcher, TurnEvent,
@@ -126,13 +126,14 @@ pub use tts_cloud::{
 };
 pub use turn::{TurnDecision, TurnDetector, VadSilenceConfig, VadSilenceTurnDetector};
 pub use vision::{
-    DEFAULT_GEMINI_VISION_MODEL, DEFAULT_VISION_MAX_TOKENS, DEFAULT_XAI_VISION_MODEL,
-    GEMINI_API_BASE, GEMINI_API_KEY_ENV, GeminiVisionConfig, LocalVisionConfig, OpenAiVisionClient,
-    UreqVisionTransport, VISION_CONNECT_TIMEOUT, VISION_READ_TIMEOUT, VisionAuthHeader,
-    VisionBackendConfig, VisionHttpResponse, VisionHttpTransport, XaiVisionConfig,
-    build_gemini_vision_request_json, build_vision_request_json, env_gemini_api_key,
-    has_gemini_credentials, has_xai_credentials, is_gemini_model_id, is_xai_model_id,
-    parse_gemini_vision_response_text, parse_vision_response_text, validate_gemini_model_id,
+    DEFAULT_GEMINI_VISION_MAX_TOKENS, DEFAULT_GEMINI_VISION_MODEL, DEFAULT_VISION_MAX_TOKENS,
+    DEFAULT_XAI_VISION_MODEL, GEMINI_API_BASE, GEMINI_API_KEY_ENV, GeminiVisionConfig,
+    LocalVisionConfig, OpenAiVisionClient, UreqVisionTransport, VISION_CONNECT_TIMEOUT,
+    VISION_READ_TIMEOUT, VisionAuthHeader, VisionBackendConfig, VisionHttpResponse,
+    VisionHttpTransport, XaiVisionConfig, build_gemini_vision_request_json,
+    build_vision_request_json, env_gemini_api_key, has_gemini_credentials, has_xai_credentials,
+    is_gemini_model_id, is_xai_model_id, parse_gemini_vision_response_text,
+    parse_vision_response_text, validate_gemini_model_id,
 };
 pub use xai_oauth::{
     DeviceCodeStart, DevicePoll, UreqXaiTransport, XAI_API_BASE, XAI_OAUTH_CLIENT_ID,

@@ -237,6 +237,10 @@ pub enum SupervisorMsg {
         tool_name: String,
         /// Effective execution tier.
         tier: ToolTierWire,
+        /// Optional single-line scrubbed preview (`<= 160` bytes).
+        command_preview: Option<String>,
+        /// Optional scrubbed arguments/command detail (`<= 4 KiB`).
+        args_detail: Option<String>,
     },
     /// Guarded tool execution completed.
     ToolExecutionFinished {
@@ -248,6 +252,12 @@ pub enum SupervisorMsg {
         ok: bool,
         /// Concise result summary.
         summary: String,
+        /// Optional scrubbed bounded output detail (`<= 16 KiB`).
+        output_detail: Option<String>,
+        /// Optional process exit code (`run_shell`).
+        exit_code: Option<i32>,
+        /// Optional execution duration in milliseconds.
+        duration_ms: Option<u64>,
     },
     /// On-demand single-frame screen capture UI indicator update.
     ScreenCaptureIndicator {
@@ -1294,12 +1304,16 @@ impl SupervisorActor {
                 call_id,
                 tool_name,
                 tier,
+                command_preview,
+                args_detail,
             } => {
                 self.last_detail = Some(format!("running tool: {tool_name}"));
                 self.broadcast(&DaemonEvent::ToolExecutionStarted {
                     call_id,
                     tool_name,
                     tier,
+                    command_preview,
+                    args_detail,
                 });
             }
             SupervisorMsg::ToolExecutionFinished {
@@ -1307,6 +1321,9 @@ impl SupervisorActor {
                 tool_name,
                 ok,
                 summary,
+                output_detail,
+                exit_code,
+                duration_ms,
             } => {
                 self.last_detail = Some(if ok {
                     format!("tool finished: {tool_name}")
@@ -1318,6 +1335,9 @@ impl SupervisorActor {
                     tool_name,
                     ok,
                     summary,
+                    output_detail,
+                    exit_code,
+                    duration_ms,
                 });
                 let current_taint = self.tools_runtime.session_taint().sources();
                 if current_taint != self.last_prompt_taint_sources {

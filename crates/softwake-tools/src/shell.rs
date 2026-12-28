@@ -686,9 +686,9 @@ impl ToolHandler for RunShellTool {
 
         let summary = format!("Shell command exited with code {}", out.exit_code);
         if out.exit_code == 0 {
-            Ok(ToolOutput::success(content, summary))
+            Ok(ToolOutput::success(content, summary).with_exit_code(out.exit_code))
         } else {
-            Ok(ToolOutput::failure(content, summary))
+            Ok(ToolOutput::failure(content, summary).with_exit_code(out.exit_code))
         }
     }
 }
